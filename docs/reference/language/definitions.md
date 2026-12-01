@@ -108,6 +108,11 @@ firstOf a b =
 -- | [2, 3]
 increments : List Int
 increments = List.map (\x -> x + 1) [1, 2]
+
+-- | >>> oddSquares [1, 2, 3]
+-- | [1, 9]
+oddSquares : List Int -> List Int
+oddSquares xs = [y | x <- xs, x % 2 == 1, let y = x * x]
 ```
 
 - `case e of` matches `e` against patterns, one arm a line.
@@ -123,6 +128,13 @@ increments = List.map (\x -> x + 1) [1, 2]
   They can use the equation's arguments.
 - `\x -> e` is a function; `\(x : T) -> e` gives its argument a type;
   `\(a, b) -> e` takes its argument apart.
+- `[e | x <- xs, c, let y = f x]` is the list of `e` for each `x` of the
+  list `xs` where `c` holds, `y` named in the clauses after it and in
+  `e`; a clause sees the names of those before it, so `[(x, y) | x <-
+  xs, y <- f x]` goes through `f x` for each `x`. `x <- xs` is
+  `List.map` or `List.concatMap` of a lambda, so `(a, b) <- ps` takes
+  each pair apart, and a pattern that can fail is non-exhaustive
+  (E0317), as a lambda's.
 - A lambda whose type is not known where it is written waits until the
   rest of the definition says it. Where nothing ever does, it is taken
   as an explicit function, `a -> b`:

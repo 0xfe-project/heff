@@ -56,6 +56,7 @@ data E
   -- | `(a, b)`, or `[a, b]`, or a binary, `b[a, b]` (its brackets say
   -- | which)
   | Tup T (List E) (List T) T
+  | Compr T E T (List E) (List T) T
   -- | `e::spec`, a segment of a binary: the value, `::`, the spec's
   -- | tokens (words, numbers, `-`, `size(n)`'s)
   | Seg E T (List T)
@@ -914,48 +915,6 @@ segmentF g = do
     pure (Seg v cc spec)
   else pure v
 
-atomBase : Gram -> T -> P E
-atomBase g t =
-  if List.elem
-       t.kind
-       ["var", "con", "int", "float", "str", "rune"]
-     || (isKind t "kw"
-         && (List.elem
-               t.text
-               ["Type", "Int", "Float64", "String", "Rune", "Array", "abandon"]
-             || Fixed.isFixedName t.text))
-  then do
-    a <- next
-    pure (Atom a)
-  else if isKw t "data" then anonymousSumF g
-  else if isKind t "neg"
-  then do
-    m <- next
-    e <- g.atom
-    pure (ENeg m e)
-  else if isKind t "lazy"
-  then do
-    m <- next
-    e <- g.atom
-    pure (ETilde m e)
-  else if isKind t "punct" && isText t "(" then parensF g
-  else if isKind t "punct" && isText t "{" then bracesF g
-  else if isKind t "punct" && isText t "[" then listOfF g.expr mkTup
-  else if isKind t "punct" && isText t "b[" then listOfF (segmentF g) mkTup
-  else throwP (diag (spanOf t) ("expected an expression, not " ^ shown t))
-
--- | the arguments of an application, with fields: `x`, `C`, `3`, `"s"`,
--- | `(e)`, `{...}`, `p.x`
-atomF : Gram -> P E
-atomF g = do
-  t <- peek
-  b <- atBoundary
-  if b || not (startsAtom t)
-  then throwP (diag (spanOf t) ("expected an expression, not " ^ shown t))
-  else do
-    base <- atomBase g t
-    fieldsGo base
-
 -- | `x`, `{x}`, `(x : T)`, and a pattern in parentheses, `(a, b)`
 lamBinderF : Gram -> P E
 lamBinderF g = do
@@ -1418,6 +1377,101 @@ bindRhsF g = do
   if isKw t "for" then forF g
   else if isKw t "with" then withF g
   else g.expr
+
+mkCompr : T -> E -> T -> Sep E -> T -> E
+mkCompr o x bar (MkSep clauses commas) c = Compr o x bar clauses commas c
+
+clauseF : Gram -> P E
+clauseF g = do
+  t <- peek
+  t2 <- peekAt 1
+  if isKw t "let"
+  then do
+    kw <- next
+    h <- letHeadF g
+    pure (letOf kw h Nothing)
+  else if isKind t "var" && isText t2 "<-"
+  then do
+    x <- next
+    arrow <- next
+    e <- g.expr
+    pure (ESBind (PAtom x) arrow e)
+  else if isKind t "punct" && isText t "("
+  then do
+    bindsP <- parenBinds
+    if bindsP
+    then do
+      p <- g.patAtom
+      arrow <- expectSym "<-"
+      e <- g.expr
+      pure (ESBind p arrow e)
+    else g.expr
+  else g.expr
+
+listExprF : Gram -> P E
+listExprF g = do
+  o <- next
+  inBrackets (do
+    t <- peek
+    if isText t "]"
+    then do
+      c <- next
+      pure (Tup o Nil Nil c)
+    else do
+      x <- g.expr
+      t2 <- peek
+      if isKind t2 "sym" && isText t2 "|"
+      then do
+        bar <- next
+        cs <- sepBy1 "," (clauseF g)
+        c <- expectPunct "]"
+        pure (mkCompr o x bar cs c)
+      else do
+        xs <- sepGo "," g.expr [x] Nil
+        c <- expectPunct "]"
+        pure (mkTup o xs c))
+
+atomBase : Gram -> T -> P E
+atomBase g t =
+  if List.elem
+       t.kind
+       ["var", "con", "int", "float", "str", "rune"]
+     || (isKind t "kw"
+         && (List.elem
+               t.text
+               ["Type", "Int", "Float64", "String", "Rune", "Array", "abandon"]
+             || Fixed.isFixedName t.text))
+  then do
+    a <- next
+    pure (Atom a)
+  else if isKw t "data" then anonymousSumF g
+  else if isKind t "neg"
+  then do
+    m <- next
+    e <- g.atom
+    pure (ENeg m e)
+  else if isKind t "lazy"
+  then do
+    m <- next
+    e <- g.atom
+    pure (ETilde m e)
+  else if isKind t "punct" && isText t "(" then parensF g
+  else if isKind t "punct" && isText t "{" then bracesF g
+  else if isKind t "punct" && isText t "[" then listExprF g
+  else if isKind t "punct" && isText t "b[" then listOfF (segmentF g) mkTup
+  else throwP (diag (spanOf t) ("expected an expression, not " ^ shown t))
+
+-- | the arguments of an application, with fields: `x`, `C`, `3`, `"s"`,
+-- | `(e)`, `{...}`, `p.x`
+atomF : Gram -> P E
+atomF g = do
+  t <- peek
+  b <- atBoundary
+  if b || not (startsAtom t)
+  then throwP (diag (spanOf t) ("expected an expression, not " ^ shown t))
+  else do
+    base <- atomBase g t
+    fieldsGo base
 
 stmtF : Gram -> P E
 stmtF g = do
@@ -2050,6 +2104,7 @@ firstE (Atom t) = t
 firstE (EParen o e c) = o
 firstE (Named o x k e c) = o
 firstE (Tup o es commas c) = o
+firstE (Compr o x bar clauses commas c) = o
 firstE (Seg v cc spec) = firstE v
 firstE (Braces o fs commas c) = o
 firstE (InstB o o2 d c1 c) = o
@@ -2100,6 +2155,7 @@ lastE (Atom t) = t
 lastE (EParen o e c) = c
 lastE (Named o x k e c) = c
 lastE (Tup o es commas c) = c
+lastE (Compr o x bar clauses commas c) = c
 lastE (Seg v cc spec) = fromMaybe cc (List.last spec)
 lastE (Braces o fs commas c) = c
 lastE (InstB o o2 d c1 c) = c
