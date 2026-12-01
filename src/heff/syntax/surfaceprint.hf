@@ -1,6 +1,6 @@
--- Core syntax printed in the surface syntax (`heff.syntax.surface` reads
--- it back).  Blocks (`case`) are laid out: their alternatives go
--- on lines of their own, indented past the line they start on.
+-- Core syntax printed in the surface syntax, which `heff.syntax.surface`
+-- reads back.  A `case`'s alternatives go on lines of their own, indented
+-- past the line it starts on.
 
 module heff.syntax.surfaceprint
 
@@ -12,95 +12,71 @@ import heff.elab.primitive
 import heff.syntax.presyntax as Presyntax
 import heff.util.rune as RuneUtil
 import heff.elab.syntax as Syntax
+import string as String
 
--- | which arguments of an application are implicit (by the name of
--- | their binder), from its head; and whether to leave them out or
--- | write them as `(x := a)`
+-- | `names`: the binder names of an application's implicit arguments, from
+-- | its head; `hide`: leave them out rather than write `(x := a)`
 type Implicits =
   { names : List String -> Syntax.Tm -> Array (Maybe String), hide : Bool }
 
--- | nothing is implicit, and what is marked so is hidden: the tools'
--- | default
-arrayNone : Array (Maybe String)
-arrayNone = Array.fromList Nil
+noImplicits : Array (Maybe String)
+noImplicits = Array.fromList Nil
 
+-- | the tools' default
 plainImplicits : Implicits
-plainImplicits = { names = \xs e -> arrayNone, hide = True }
+plainImplicits = { names = \xs e -> noImplicits, hide = True }
 
 -- | `typed`: inside a type, where an error hole is written `?`
 type Ctx = { im : Implicits, indent : Int, typed : Bool }
 
 deepen : Ctx -> Ctx
-deepen c = { im = c.im, indent = c.indent + 2, typed = c.typed }
-
-inType : Ctx -> Ctx
-inType c = { im = c.im, indent = c.indent, typed = True }
+deepen c = { c | indent = c.indent + 2 }
 
 -- | precedences: 0 anything, 1 an operand of `->`, `@` or an operator,
 -- | 2 an argument
 paren : Bool -> String -> String
 paren b s = if b then "(" ^ s ^ ")" else s
 
-spaces : Int -> String
-spaces n = joinWith "" (List.replicate n " ")
-
-wordOf : Int -> Maybe String
-wordOf 43 = Just "plus"
-wordOf 45 = Just "minus"
-wordOf 42 = Just "times"
-wordOf 47 = Just "slash"
-wordOf 37 = Just "percent"
-wordOf 61 = Just "eq"
-wordOf 60 = Just "lt"
-wordOf 62 = Just "gt"
-wordOf 38 = Just "amp"
-wordOf 124 = Just "bar"
-wordOf 33 = Just "bang"
-wordOf 94 = Just "caret"
-wordOf 63 = Just "q"
-wordOf 64 = Just "at"
-wordOf 35 = Just "hash"
-wordOf 36 = Just "dollar"
-wordOf 126 = Just "tilde"
-wordOf 58 = Just "colon"
-wordOf 46 = Just "dot"
-wordOf 92 = Just "backslash"
-wordOf _ = Nothing
-
-operatorGo : String -> Int -> List String -> Maybe (List String)
-operatorGo x i acc =
-  if i >= strLength x then Just (List.reverse acc)
-  else case wordOf (byteAt x i) of
-    Just w -> operatorGo x (i + 1) (w :: acc)
-    Nothing -> Nothing
-
-operatorDone : Maybe (List String) -> Maybe String
-operatorDone (Just ws) = Just ("op_" ^ joinWith "_" ws)
-operatorDone Nothing = Nothing
-
-operatorName : String -> Maybe String
-operatorName x =
-  if strEq x "" then Nothing else operatorDone (operatorGo x 0 Nil)
+operatorBytes : List Int
+operatorBytes =
+  [ 43
+  , 45
+  , 42
+  , 47
+  , 37
+  , 61
+  , 60
+  , 62
+  , 38
+  , 124
+  , 33
+  , 94
+  , 63
+  , 64
+  , 35
+  , 36
+  , 126
+  , 58
+  , 46
+  , 92
+  ]
 
 isOperator : String -> Bool
-isOperator x = maybe False (\w -> True) (operatorName x)
+isOperator x =
+  not (strEq x "")
+  && foldBytes (\ok c -> ok && List.elem c operatorBytes) True x
 
--- | a name as written alone: an operator in parentheses, `(+)`
+-- | an operator in parentheses, `(+)`
 named : String -> String
 named x = if isOperator x then "(" ^ x ^ ")" else x
 
 upper : String -> Bool
 upper x = 65 <= byteAt x 0 && byteAt x 0 <= 90
 
-nth : {a : Type} -> List a -> Int -> Maybe a
-nth [] i = Nothing
-nth (x :: xs) i =
-  if i == 0 then Just x else if i < 0 then Nothing else nth xs (i - 1)
-
--- | a local by its index (one the lowering made, as the text has it);
--- | one shadowed by an inner one of the same name is primed
+-- | one the lowering made as the text has it; one shadowed by an inner one
+-- | of the same name primed
 localName : List String -> Int -> String
-localName xs i = case nth xs i of
+localName xs i = case List.index xs i of
   Just x ->
     Presyntax.madeNameSaid x
     ^ joinWith
@@ -110,38 +86,33 @@ localName xs i = case nth xs i of
          "'")
   Nothing -> "?" ^ debug i
 
--- | the printers, knotted
-type PK =
+type Printers =
   { el : Ctx -> Int -> List String -> Syntax.Tm -> String
   , ty : Ctx -> Int -> List String -> Syntax.Ty -> String
   }
 
 type Spine = { head : Syntax.Tm, args : List Syntax.Tm }
 
-spineGo : Syntax.Tm -> List Syntax.Tm -> Spine
-spineGo (SApp f a) acc = spineGo f (a :: acc)
-spineGo h acc = { head = h, args = acc }
-
 spineOf : Syntax.Tm -> Spine
-spineOf t = spineGo t Nil
+spineOf t = argsOnto t Nil
+  where
+  argsOnto : Syntax.Tm -> List Syntax.Tm -> Spine
+  argsOnto (SApp f a) acc = argsOnto f (a :: acc)
+  argsOnto h acc = { head = h, args = acc }
 
 isImplicitArg : Syntax.Tm -> Bool
 isImplicitArg (SImplicit _ _) = True
 isImplicitArg _ = False
 
-joinM : {a : Type} -> Maybe (Maybe a) -> Maybe a
-joinM (Just m) = m
-joinM Nothing = Nothing
+type ImplicitArg = { name : String, inner : Syntax.Tm }
 
-type Imp = { n : String, inner : Syntax.Tm }
-
--- (an implicit argument: marked so by the elaborator, or (in what was
--- stored before it did) known from the head's type)
-implicitName : Array (Maybe String) -> Int -> Syntax.Tm -> Maybe Imp
-implicitName names i (SImplicit n inner) = Just { n = n, inner = inner }
-implicitName names i a = case joinM (nth (Array.toList names) i) of
-  Just n -> Just { n = n, inner = a }
-  Nothing -> Nothing
+-- | marked so by the elaborator, or, in what was stored before it did,
+-- | known from the head's type
+implicitArg : Array (Maybe String) -> Int -> Syntax.Tm -> Maybe ImplicitArg
+implicitArg names i (SImplicit n inner) = Just { name = n, inner = inner }
+implicitArg names i a = case Array.index names i of
+  Just (Just n) -> Just { name = n, inner = a }
+  _ -> Nothing
 
 type Lams = { names : List String, binders : List String, body : Syntax.Tm }
 
@@ -154,7 +125,7 @@ lambdas ys bs (SLam _ (MkAbs x b)) = lambdas (x :: ys) (x :: bs) b
 lambdas ys bs (SLam _ (AbsConst b)) = lambdas ys ("_" :: bs) b
 lambdas ys bs e = { names = ys, binders = List.reverse bs, body = e }
 
-argStrs : PK
+argStrs : Printers
         -> Ctx
         -> List String
         -> Array (Maybe String)
@@ -162,21 +133,21 @@ argStrs : PK
         -> List Syntax.Tm
         -> List String
 argStrs k c xs names i [] = Nil
-argStrs k c xs names i (a :: rest) = case implicitName names i a of
+argStrs k c xs names i (a :: rest) = case implicitArg names i a of
   Just imp ->
     if c.im.hide then argStrs k c xs names (i + 1) rest
-    else ("(" ^ imp.n ^ " := " ^ k.el c 0 xs imp.inner ^ ")")
+    else ("(" ^ imp.name ^ " := " ^ k.el c 0 xs imp.inner ^ ")")
       :: argStrs k c xs names (i + 1) rest
   Nothing -> k.el c 2 xs a :: argStrs k c xs names (i + 1) rest
 
-altLine : PK
+altLine : Printers
         -> Ctx
         -> List String
         -> Pair String (Pair (Array String) Syntax.Tm)
         -> String
 altLine k inner xs (MkPair t (MkPair ys body)) =
   "\n"
-  ^ spaces inner.indent
+  ^ String.repeat inner.indent " "
   ^ joinWith " " (t :: (Array.toList ys))
   ^ " -> "
   ^ k.el inner 0 (List.foldl (\acc y -> y :: acc) xs (Array.toList ys)) body
@@ -185,13 +156,12 @@ opHead : Syntax.Tm -> String
 opHead (SGlobal x) = x
 opHead _ = ""
 
--- (the arguments written: those implicit left out, where they are hidden)
 writtenArgs : Ctx -> List Syntax.Tm -> List Syntax.Tm
 writtenArgs c args =
   if c.im.hide then List.keepIf (\a -> not (isImplicitArg a)) args else args
 
--- (an operator applied to two, its implicit and instance arguments left
--- out where they are hidden: `(+) {Int} {additionInt} n 1` is `n + 1`)
+-- | its implicit and instance arguments left out where they are hidden:
+-- | `(+) {Int} {additionInt} n 1` is `n + 1`
 opApp : Ctx -> List String -> Spine -> Maybe (Pair Syntax.Tm Syntax.Tm)
 opApp c xs sp@{ head = SGlobal x } = case writtenArgs c sp.args of
   [l, r2] ->
@@ -201,49 +171,41 @@ opApp c xs sp@{ head = SGlobal x } = case writtenArgs c sp.args of
   _ -> Nothing
 opApp c xs sp = Nothing
 
-appDone : Int -> String -> List String -> String -> String
-appDone p headArg args headAlone =
-  if List.null args then headAlone
-  else paren (p >= 2) (joinWith " " (headArg :: args))
-
-appPlain : PK -> Ctx -> Int -> List String -> Spine -> String
+appPlain : Printers -> Ctx -> Int -> List String -> Spine -> String
 appPlain k c p xs sp =
-  appDone
-    p
-    (k.el c 2 xs sp.head)
-    (argStrs k c xs (c.im.names xs sp.head) 0 sp.args)
-    (k.el c p xs sp.head)
+  let args = argStrs k c xs (c.im.names xs sp.head) 0 sp.args
+  in if List.null args then k.el c p xs sp.head
+  else paren (p >= 2) (joinWith " " (k.el c 2 xs sp.head :: args))
 
--- (the builtin `Lazy` applied, `Lazy A`: `A`, written `~A`)
+-- | `Lazy A`, written `~A`
 lazyArg : Spine -> Maybe Syntax.Tm
 lazyArg sp@{ head = SGlobal x } = case sp.args of
   [a] -> if strEq x "builtin.Lazy" then Just a else Nothing
   _ -> Nothing
 lazyArg sp = Nothing
 
--- | the prelude's `Pair` applied, `Pair (Pair A B) C`: its parts, as
--- | `(A, B, C)` writes them; not one, nothing
+-- | `Pair (Pair A B) C` as `(A, B, C)` writes it
 pairItems : Spine -> Maybe (List Syntax.Tm)
 pairItems sp@{ head = SGlobal x } = case sp.args of
   [a, b] ->
     if strEq x "prelude.Pair"
-    then Just (List.append (fromMaybe [a] (pairItems (spineOf a))) [b])
+    then Just (fromMaybe [a] (pairItems (spineOf a)) ++ [b])
     else Nothing
   _ -> Nothing
 pairItems sp = Nothing
 
-appOp : PK -> Ctx -> Int -> List String -> Syntax.Tm -> String
+appOp : Printers -> Ctx -> Int -> List String -> Syntax.Tm -> String
 appOp k c p xs t = case opApp c xs (spineOf t) of
-  -- `a + b`: an operator applied to two (its fixity unknown here, an
-  -- operand that is an operator's is parenthesised)
+  -- (its fixity unknown here, an operand that is an operator's is
+  -- parenthesised)
   Just (MkPair l r2) ->
     paren
       (p >= 1)
       (k.el c 1 xs l ^ " " ^ opHead (spineOf t).head ^ " " ^ k.el c 1 xs r2)
   Nothing -> appPlain k c p xs (spineOf t)
 
--- | an application: `~A`, `(A, B)`, `a + b`, `f a b`
-appStr : PK -> Ctx -> Int -> List String -> Syntax.Tm -> String
+-- | `~A`, `(A, B)`, `a + b`, `f a b`
+appStr : Printers -> Ctx -> Int -> List String -> Syntax.Tm -> String
 appStr k c p xs t = case lazyArg (spineOf t) of
   Just a -> "~" ^ k.el c 2 xs a
   Nothing -> case pairItems (spineOf t) of
@@ -251,59 +213,52 @@ appStr k c p xs t = case lazyArg (spineOf t) of
       "(" ^ joinWith ", " (List.map (\a -> k.el c 0 xs a) items) ^ ")"
     Nothing -> appOp k c p xs t
 
-lamStr : PK -> Ctx -> Int -> List String -> Lams -> String
+lamStr : Printers -> Ctx -> Int -> List String -> Lams -> String
 lamStr k c p xs l =
   paren
     (p >= 1)
     ("\\" ^ joinWith " " l.binders ^ " -> " ^ k.el c 0 l.names l.body)
 
-consField : PK -> Ctx -> List String -> Pair String Syntax.Tm -> String
-consField k c xs (MkPair l e) = l ^ " = " ^ k.el c 0 xs e
+fieldSetting : Printers -> Ctx -> List String -> Pair String Syntax.Tm -> String
+fieldSetting k c xs (MkPair l e) = l ^ " = " ^ k.el c 0 xs e
 
-consItem : Syntax.Tm -> Maybe (List Syntax.Tm) -> Maybe (List Syntax.Tm)
-consItem t (Just ts) = Just (t :: ts)
-consItem t Nothing = Nothing
-
--- | a list, `Cons a (Cons b Nil)`: its items, as `[a, b]` writes them
--- | (`[]`, `Nil`); not one, a chain that does not end in `Nil`
+-- | `Cons a (Cons b Nil)` as `[a, b]` writes it; not a chain that ends
+-- | in `Nil`, nothing
 listItems : Syntax.Tm -> Maybe (List Syntax.Tm)
 listItems (STag "Nil" ts) = if Array.length ts == 0 then Just Nil else Nothing
 listItems (STag "Cons" ts) =
   if Array.length ts == 2
   then (case Array.index ts 0 of
-        Just t -> consItem t (maybe Nothing listItems (Array.index ts 1))
+        Just t ->
+          maybe
+            Nothing
+            (\items -> Just (t :: items))
+            (maybe Nothing listItems (Array.index ts 1))
         Nothing -> Nothing)
   else Nothing
 listItems _ = Nothing
 
--- | `T @ { x = v } @ { y = w }` as `T @ { x = v, y = w }`: the theory
--- | specialised, and its settings, the first first
+-- | `T @ { x = v } @ { y = w }` as `T @ { x = v, y = w }`, the first
+-- | setting first
 specChain : Syntax.Tm
           -> List (Pair String Syntax.Tm)
           -> Pair Syntax.Tm (List (Pair String Syntax.Tm))
 specChain (SSpecialize e x v) acc = specChain e (MkPair x v :: acc)
 specChain e acc = MkPair e acc
 
-settingStr : PK -> Ctx -> List String -> Pair String Syntax.Tm -> String
-settingStr k c xs (MkPair x v) = x ^ " = " ^ k.el c 0 xs v
-
-elF : PK -> Ctx -> Int -> List String -> Syntax.Tm -> String
-elF k c p xs (SLocal i) = localName xs i
--- (an operator, alone: `(+)`)
--- (a global by its key, or the name the renaming gave it; one the
--- lowering made, as the text has it)
-elF k c p xs (SGlobal x) =
+termString : Printers -> Ctx -> Int -> List String -> Syntax.Tm -> String
+termString k c p xs (SLocal i) = localName xs i
+termString k c p xs (SGlobal x) =
   if isOperator x then "(" ^ x ^ ")" else Presyntax.madeNameSaid x
-elF k c p xs (SCode t) = k.ty c p xs t
-elF k c p xs (SApp f a) = appStr k c p xs (SApp f a)
-elF k c p xs (SLam t b) = lamStr k c p xs (lambdas xs Nil (SLam t b))
-elF k c p xs (SCons d) =
+termString k c p xs (SCode t) = k.ty c p xs t
+termString k c p xs (SApp f a) = appStr k c p xs (SApp f a)
+termString k c p xs (SLam t b) = lamStr k c p xs (lambdas xs Nil (SLam t b))
+termString k c p xs (SCons d) =
   "{ "
-  ^ joinWith ", " (List.map (\f -> consField k c xs f) (Dict.toList d))
+  ^ joinWith ", " (List.map (\f -> fieldSetting k c xs f) (Dict.toList d))
   ^ " }"
-elF k c p xs (SProj e2 l) = k.el c 2 xs e2 ^ "." ^ l
--- (a list as `[a, b]` writes it)
-elF k c p xs e@(STag x ts) = case listItems e of
+termString k c p xs (SProj e2 l) = k.el c 2 xs e2 ^ "." ^ l
+termString k c p xs e@(STag x ts) = case listItems e of
   Just items -> "[" ^ joinWith ", " (List.map (\a -> k.el c 0 xs a) items) ^ "]"
   Nothing ->
     if List.length (Array.toList ts) == 0 then x
@@ -312,7 +267,7 @@ elF k c p xs e@(STag x ts) = case listItems e of
         (joinWith
            " "
            (x :: List.map (\a -> k.el c 2 xs a) (Array.toList ts)))
-elF k c p xs (SMatch s cases) =
+termString k c p xs (SMatch s cases) =
   paren
     (p >= 1)
     ("case "
@@ -321,40 +276,34 @@ elF k c p xs (SMatch s cases) =
      ^ joinWith
        ""
        (List.map (\alt -> altLine k (deepen c) xs alt) (Dict.toList cases)))
-elF k c p xs e@(SSpecialize _ _ _) = case specChain e Nil of
+termString k c p xs e@(SSpecialize _ _ _) = case specChain e Nil of
   MkPair base sets ->
     paren
       (p >= 1)
       (k.el c 1 xs base
        ^ " @ { "
-       ^ joinWith ", " (List.map (\st -> settingStr k c xs st) sets)
+       ^ joinWith ", " (List.map (\st -> fieldSetting k c xs st) sets)
        ^ " }")
-elF k c p xs (SIs e2) = k.el c p xs e2
-elF k c p xs (SRec e2) = k.el c p xs e2
--- (a local definition, by its name)
-elF k c p xs (SFix _ (MkAbs x _)) = x
-elF k c p xs (SFix _ (AbsConst _)) = "<local>"
-elF k c p xs SOpaque = "<opaque>"
-elF k c p xs SAbandon = if c.typed then "?" else "abandon"
-elF k c p xs (SMetaApp m _ _) = "?" ^ debug m
-elF k c p xs (SLitInt i) = debug i
-elF k c p xs (SLitFloat x) = debug x
-elF k c p xs (SLitString s) = RuneUtil.quoteString s
-elF k c p xs (SLitBytes s) = RuneUtil.quoteBytes s
-elF k c p xs (SLitRune ch) = RuneUtil.quote ch
-elF k c p xs (SLitFixed _ n) = debug n
-elF k c p xs (SLitFloat32 x) = debug x
-elF k c p xs (SImplicit _ e2) = k.el c p xs e2
-elF k c p xs (SPrim x) = "<primitive " ^ primName x ^ ">"
+termString k c p xs (SIs e2) = k.el c p xs e2
+termString k c p xs (SRec e2) = k.el c p xs e2
+termString k c p xs (SFix _ (MkAbs x _)) = x
+termString k c p xs (SFix _ (AbsConst _)) = "<local>"
+termString k c p xs SOpaque = "<opaque>"
+termString k c p xs SAbandon = if c.typed then "?" else "abandon"
+termString k c p xs (SMetaApp m _ _) = "?" ^ debug m
+termString k c p xs (SLitInt i) = debug i
+termString k c p xs (SLitFloat x) = debug x
+termString k c p xs (SLitString s) = RuneUtil.quoteString s
+termString k c p xs (SLitBytes s) = RuneUtil.quoteBytes s
+termString k c p xs (SLitRune ch) = RuneUtil.quote ch
+termString k c p xs (SLitFixed _ n) = debug n
+termString k c p xs (SLitFloat32 x) = debug x
+termString k c p xs (SImplicit _ e2) = k.el c p xs e2
+termString k c p xs (SPrim x) = "<primitive " ^ primName x ^ ">"
 
 type FieldsAcc = { names : List String, out : List String }
 
--- (` = d`, a field's default, if it has one)
-defaultStr : PK -> Ctx -> List String -> Maybe Syntax.Tm -> String
-defaultStr k c xs (Just d) = " = " ^ k.el c 0 xs d
-defaultStr k c xs Nothing = ""
-
-recordField : PK
+recordField : Printers
             -> Ctx
             -> Dict.Dict Syntax.Tm
             -> FieldsAcc
@@ -363,41 +312,39 @@ recordField : PK
 recordField k c ds acc (MkPair l t) =
   { names = l :: acc.names
   , out =
-      List.append
-        acc.out
-        [ l
-          ^ " : "
-          ^ k.ty c 0 acc.names t
-          ^ defaultStr k c acc.names (Dict.lookup ds l)
-        ]
+      acc.out
+      ++ [ l
+           ^ " : "
+           ^ k.ty c 0 acc.names t
+           ^ maybe "" (\d -> " = " ^ k.el c 0 acc.names d) (Dict.lookup ds l)
+         ]
   }
 
-recordDone : FieldsAcc -> List String
-recordDone acc = acc.out
-
--- | a record type's fields, `x : A`, and `x : A = d` where `x` has a
--- | default
-recordFields : PK
+-- | `x : A`, and `x : A = d` where `x` has a default
+recordFields : Printers
              -> Ctx
              -> List String
              -> List (Pair String Syntax.Ty)
              -> Dict.Dict Syntax.Tm
              -> List String
 recordFields k c xs fs ds =
-  recordDone
-    (List.foldl
-       (\acc (f : Pair String Syntax.Ty) -> recordField k c ds acc f)
-       { names = xs, out = Nil }
-       fs)
+  (List.foldl
+     (\acc (f : Pair String Syntax.Ty) -> recordField k c ds acc f)
+     { names = xs, out = Nil }
+     fs).out
 
-variantStr : PK -> Ctx -> List String -> Pair String (Array Syntax.Ty) -> String
+variantStr : Printers
+           -> Ctx
+           -> List String
+           -> Pair String (Array Syntax.Ty)
+           -> String
 variantStr k c xs (MkPair t ts) =
   joinWith " " (t :: List.map (\t2 -> k.ty c 2 xs t2) (Array.toList ts))
 
 type Grouped = { names : List String, rest : Syntax.Ty, ctx : List String }
 
--- (only binders of a universe: their types cannot mention one another;
--- not one with a default)
+-- | only binders of a universe, whose types cannot mention one another,
+-- | none with a default
 implicitGroup : List String
               -> Params.Universe
               -> Syntax.Ty
@@ -405,11 +352,11 @@ implicitGroup : List String
               -> Grouped
 implicitGroup names u rest@(SFunction _ (SU u') (MkAbs y b) Impl Nothing) ctx =
   if Params.eqUniverse u u'
-  then implicitGroup (List.append names [y]) u b (y :: ctx)
+  then implicitGroup (names ++ [y]) u b (y :: ctx)
   else { names = names, rest = rest, ctx = ctx }
 implicitGroup names u rest ctx = { names = names, rest = rest, ctx = ctx }
 
-arrowGrouped : PK -> Ctx -> List String -> Syntax.Ty -> Grouped -> String
+arrowGrouped : Printers -> Ctx -> List String -> Syntax.Ty -> Grouped -> String
 arrowGrouped k c xs dom r =
   "{"
   ^ joinWith " " r.names
@@ -418,7 +365,7 @@ arrowGrouped k c xs dom r =
   ^ "} -> "
   ^ k.ty c 0 r.ctx r.rest
 
-arrowStr : PK
+arrowStr : Printers
          -> Ctx
          -> List String
          -> Params.Level
@@ -428,7 +375,6 @@ arrowStr : PK
          -> String
 arrowStr k c xs level dom (MkAbs x b) implicit = case implicit of
   Impl ->
-    -- `{a b : T}`: implicit binders of the same type, together
     arrowGrouped
       k
       c
@@ -436,15 +382,14 @@ arrowStr k c xs level dom (MkAbs x b) implicit = case implicit of
       dom (case dom of
         SU u -> implicitGroup [x] u b (x :: xs)
         _ -> { names = [x], rest = b, ctx = x :: xs })
-  -- `{{x : T}} ->`, an instance binder
   Inst -> "{{" ^ x ^ " : " ^ k.ty c 0 xs dom ^ "}} -> " ^ k.ty c 0 (x :: xs) b
   Expl -> "(" ^ x ^ " : " ^ k.ty c 0 xs dom ^ ") -> " ^ k.ty c 0 (x :: xs) b
 arrowStr k c xs level dom (AbsConst b) implicit = case implicit of
   Inst -> "{{_ : " ^ k.ty c 0 xs dom ^ "}} -> " ^ k.ty c 0 xs b
   _ -> k.ty c 1 xs dom ^ " -> " ^ k.ty c 0 xs b
 
--- | `{x : T := d} -> b`, an implicit binder with its default
-arrowDefault : PK
+-- | `{x : T := d} -> b`
+arrowDefault : Printers
              -> Ctx
              -> List String
              -> Syntax.Ty
@@ -463,8 +408,7 @@ arrowDefault k c xs dom (MkAbs x b) d =
 arrowDefault k c xs dom (AbsConst b) d =
   "{_ : " ^ k.ty c 0 xs dom ^ " := " ^ k.el c 0 xs d ^ "} -> " ^ k.ty c 0 xs b
 
--- | a function type: an implicit binder with a default, or another
-arrowOf : PK
+arrowOf : Printers
         -> Ctx
         -> List String
         -> Params.Level
@@ -477,30 +421,30 @@ arrowOf k c xs level dom cod implicit (Just d) = arrowDefault k c xs dom cod d
 arrowOf k c xs level dom cod implicit Nothing =
   arrowStr k c xs level dom cod implicit
 
-tyF : PK -> Ctx -> Int -> List String -> Syntax.Ty -> String
-tyF k c p xs (SU SmallU) = "Type"
-tyF k c p xs (SU LargeU) = "Theory"
-tyF k c p xs (SDecode e) = k.el c p xs e
-tyF k c p xs (SFunction level dom cod implicit dflt) =
+typeString : Printers -> Ctx -> Int -> List String -> Syntax.Ty -> String
+typeString k c p xs (SU SmallU) = "Type"
+typeString k c p xs (SU LargeU) = "Theory"
+typeString k c p xs (SDecode e) = k.el c p xs e
+typeString k c p xs (SFunction level dom cod implicit dflt) =
   paren (p >= 1) (arrowOf k c xs level dom cod implicit dflt)
-tyF k c p xs (SRecord _ fs ds) =
+typeString k c p xs (SRecord _ fs ds) =
   "{ " ^ joinWith ", " (recordFields k c xs (Dict.toList fs) ds) ^ " }"
-tyF k c p xs (SSum vs) =
+typeString k c p xs (SSum vs) =
   "data { "
   ^ joinWith " | " (List.map (\v -> variantStr k c xs v) (Dict.toList vs))
   ^ " }"
-tyF k c p xs (SIsTy t2) = k.ty c p xs t2
-tyF k c p xs SPrimInt = "Int"
-tyF k c p xs SPrimFloat = "Float64"
-tyF k c p xs SPrimString = "String"
-tyF k c p xs SPrimRune = "Rune"
-tyF k c p xs (SPrimArray a) = paren (p >= 2) ("Array " ^ k.ty c 2 xs a)
-tyF k c p xs (SFixed w) = fixedName w
+typeString k c p xs (SIsTy t2) = k.ty c p xs t2
+typeString k c p xs SPrimInt = "Int"
+typeString k c p xs SPrimFloat = "Float64"
+typeString k c p xs SPrimString = "String"
+typeString k c p xs SPrimRune = "Rune"
+typeString k c p xs (SPrimArray a) = paren (p >= 2) ("Array " ^ k.ty c 2 xs a)
+typeString k c p xs (SFixed w) = fixedName w
 
-pk : PK
-pk =
-  { el = \c p xs e -> elF pk c p xs e
-  , ty = \c p xs t -> tyF pk (inType c) p xs t
+printers : Printers
+printers =
+  { el = \c p xs e -> termString printers c p xs e
+  , ty = \c p xs t -> typeString printers { c | typed = True } p xs t
   }
 
 -- | >>> printEl plainImplicits 0 Nil (SApp (SApp (SGlobal "+") (SLitInt 1)) (SLitInt 2))
@@ -516,7 +460,7 @@ pk =
 -- | >>> printEl plainImplicits 0 Nil (STag "Cons" (Array.fromList [SLitRune 97, STag "Cons" (Array.fromList [SLitRune 10, STag "Nil" Array.empty])]))
 -- | "['a', '\\n']"
 printEl : Implicits -> Int -> List String -> Syntax.Tm -> String
-printEl im p xs e = pk.el { im = im, indent = 0, typed = False } p xs e
+printEl im p xs e = printers.el { im = im, indent = 0, typed = False } p xs e
 
 -- | >>> printTy plainImplicits 0 Nil (SFunction Small SPrimInt (AbsConst SPrimInt) Expl Nothing)
 -- | "Int -> Int"
@@ -527,10 +471,7 @@ printEl im p xs e = pk.el { im = im, indent = 0, typed = False } p xs e
 -- | >>> printEl plainImplicits 0 Nil (STag "Just" (Array.fromList [SAbandon]))
 -- | "Just abandon"
 printTy : Implicits -> Int -> List String -> Syntax.Ty -> String
-printTy im p xs t = pk.ty { im = im, indent = 0, typed = False } p xs t
-
--- Definitions and signatures
---------------------------------------------------------------------------------
+printTy im p xs t = printers.ty { im = im, indent = 0, typed = False } p xs t
 
 primitiveOf : Syntax.Tm -> Maybe String
 primitiveOf (SPrim x) = Just (primName x)
@@ -553,18 +494,17 @@ type Former =
 formerAt : List String -> List String -> Syntax.Tm -> Bool -> Former
 formerAt params ns (SCode d) large =
   { params = params, names = ns, def = unIsTy d, large = large }
--- (`type T = Tk.T`: a type-valued term, an alias among them)
 formerAt params ns b large =
   { params = params, names = ns, def = SDecode b, large = large }
 
--- (a parameter of type `Type` is bare if it is lower case: `data List a`)
+-- | one of type `Type` is bare if it is lower case: `data List a`
 formerParam : List String -> String -> Syntax.Ty -> String
 formerParam ns x (SU SmallU) = if upper x then "(" ^ x ^ " : Type)" else x
 formerParam ns x dom =
   "("
   ^ x
   ^ " : "
-  ^ printTy { names = \xs2 e2 -> arrayNone, hide = False } 0 ns dom
+  ^ printTy { names = \xs2 e2 -> noImplicits, hide = False } 0 ns dom
   ^ ")"
 
 typeFormer : Syntax.Ty
@@ -580,7 +520,7 @@ typeFormer t@(SFunction _ dom (MkAbs _ cod) Expl _) body ns params = case body o
       cod
       b
       (x :: ns)
-      (List.append params [formerParam ns x dom])
+      (params ++ [formerParam ns x dom])
   SIs b -> typeFormer t b ns params
   _ -> Nothing
 typeFormer t body ns params = case body of
@@ -600,7 +540,9 @@ formerOf c name tf@{ def = SSum vs } =
           else " = "
             ^ joinWith
               " | "
-              (List.map (\v -> variantStr pk c tf.names v) (Dict.toList vs)))
+              (List.map
+                 (\v -> variantStr printers c tf.names v)
+                 (Dict.toList vs)))
        ^ "\n")
 formerOf c name tf@{ def = SRecord _ fs ds } =
   if tf.large
@@ -612,13 +554,13 @@ formerOf c name tf@{ def = SRecord _ fs ds } =
          "\n"
          (List.map
             (\l -> "  " ^ l)
-            (recordFields pk c tf.names (Dict.toList fs) ds))
+            (recordFields printers c tf.names (Dict.toList fs) ds))
        ^ "\n")
   else Just
       ("type "
        ^ formerHead name tf.params
        ^ " = "
-       ^ pk.ty c 0 tf.names tf.def
+       ^ printers.ty c 0 tf.names tf.def
        ^ "\n")
 formerOf c name tf =
   if tf.large then Nothing
@@ -626,46 +568,34 @@ formerOf c name tf =
       ("type "
        ^ formerHead name tf.params
        ^ " = "
-       ^ pk.ty c 0 tf.names tf.def
+       ^ printers.ty c 0 tf.names tf.def
        ^ "\n")
 
--- (a former of a data type: of tags, not a theory)
 isSumFormer : Former -> Bool
 isSumFormer tf@{ def = SSum _ } = not tf.large
 isSumFormer tf = False
 
-isDataFormer : Maybe Former -> Bool
-isDataFormer (Just tf) = isSumFormer tf
-isDataFormer Nothing = False
-
--- | whether a stored definition is a data type, one of tags
 isData : Syntax.Ty -> Syntax.Tm -> Bool
-isData t body = isDataFormer (typeFormer t body ["_"] Nil)
+isData t body = maybe False isSumFormer (typeFormer t body ["_"] Nil)
 
--- (a data type's head alone, its tags not said)
-abstractOf : String -> Maybe Former -> Maybe String
-abstractOf name (Just tf) =
-  if isSumFormer tf then Just ("data " ^ formerHead name tf.params ^ "\n")
-  else Nothing
-abstractOf name Nothing = Nothing
-
--- | a data type as an importer sees it where its tags are not exposed:
--- | `data T a`, nothing after
+-- | as an importer sees it where its tags are not exposed: `data T a`
 printAbstract : String -> Syntax.Ty -> Syntax.Tm -> Maybe String
-printAbstract name t body = abstractOf name (typeFormer t body [name] Nil)
+printAbstract name t body = case typeFormer t body [name] Nil of
+  Just tf ->
+    if isSumFormer tf then Just ("data " ^ formerHead name tf.params ^ "\n")
+    else Nothing
+  Nothing -> Nothing
 
--- | a definition written back as `data`, `type` or `theory`, where it
--- | has their shape
+-- | as `data`, `type` or `theory`, where it has their shape
 former : Implicits -> String -> Syntax.Ty -> Syntax.Tm -> Maybe String
 former im name t body = case typeFormer t body [name] Nil of
   Just tf -> formerOf { im = im, indent = 0, typed = False } name tf
   Nothing -> Nothing
 
--- | a definition as an interface has it: `data`, `type` and `theory` in
--- | full -- an importer sees through them -- and any other as its
--- | signature, as is one whose body is `abandon` (of a definition that
--- | did not elaborate: opaque, nothing to see through).  `shown` is the
--- | name as a signature writes it (an operator in parentheses)
+-- | `data`, `type` and `theory` in full, as an importer sees through them,
+-- | and any other as its signature, as is one whose body is `abandon` (a
+-- | definition that did not elaborate is opaque).  `shown` is the name as
+-- | a signature writes it
 printSig : Implicits -> String -> String -> Syntax.Ty -> Syntax.Tm -> String
 printSig im name shown t SAbandon = shown ^ " : " ^ printTy im 0 Nil t ^ "\n"
 printSig im name shown t body = case primitiveOf body of
@@ -675,8 +605,7 @@ printSig im name shown t body = case primitiveOf body of
       (shown ^ " : " ^ printTy im 0 Nil t ^ "\n")
       (former im name t body)
 
--- | an instance as an interface has it: `instance f : T`, whatever its
--- | definition's shape
+-- | `instance f : T`, whatever its definition's shape
 printInstanceSig : Implicits -> String -> Syntax.Ty -> String
 printInstanceSig im shown t =
   "instance " ^ shown ^ " : " ^ printTy im 0 Nil t ^ "\n"
