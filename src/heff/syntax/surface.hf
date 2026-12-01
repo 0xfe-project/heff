@@ -808,7 +808,7 @@ assembleOne broken rest (Sig declared f fsp ty sp) =
          ty
          sp
          [ At
-           (MkEquation f fsp Nil (At (EWord AbandonWord) sp))
+           (MkEquation f fsp Nil Nothing (At (EWord AbandonWord) sp))
            (Presyntax.spanning fsp sp)
          ])
   else assembleSig declared f fsp ty sp (eqnsUnder f rest)
@@ -888,7 +888,7 @@ isOpen Nothing g = False
 isOpen (Just f) g = strEq f g
 
 eqnNameSpan : Params.Spanned (Presyntax.Equation Presyntax.Expr) -> Params.Span
-eqnNameSpan (At (MkEquation _ fsp _ _) _) = fsp
+eqnNameSpan (At (MkEquation _ fsp _ _ _) _) = fsp
 
 wholeDefines : Presyntax.Decl -> Defines
 wholeDefines (At (DeclDefine x xsp _ _ _) _) =
@@ -2789,14 +2789,17 @@ whereL r kw ds rhs = do
            (ELocal rhs (assemble Nil (spread (concatMapS (\x -> x) items))))
            (mkSpan (Params.spanOf rhs).start (lastDEnd ds kw.end)))
 
--- | `f p ... = e`, perhaps followed by `where`
-eqnL : Lw
-     -> List CST.T
-     -> List CST.Pat
-     -> CST.E
-     -> Maybe (Pair CST.T (List CST.D))
-     -> P (List Item)
-eqnL r names pats rhs w = do
+-- | `f p ... = e`, perhaps followed by `where`: `body` lowers what is
+-- | after the patterns, in their scope; `falls`, where the last of its
+-- | conditions is, if it has any
+eqnWith : Lw
+        -> List CST.T
+        -> List CST.Pat
+        -> Maybe Params.Span
+        -> P Presyntax.Expr
+        -> Maybe (Pair CST.T (List CST.D))
+        -> P (List Item)
+eqnWith r names pats falls body w = do
   sig <- pGets (\s -> bindersFor s (declNameOf names).name)
   pModify (\s -> setPatVars (concatMapS (\(b : Binders) -> b.names) sig) s)
   pats' <- traverseS r.pat pats
@@ -2809,7 +2812,7 @@ eqnL r names pats rhs w = do
             (boundBy (concatMapS (\(b : Binders) -> b.names) sig))
             pats)
          (concatMapS (\(b : Binders) -> b.implicits) sig)) (do
-        rhs0 <- r.e rhs
+        rhs0 <- body
         rhs' <- case w of
           Just (MkPair kw ds) -> whereL r kw ds rhs0
           Nothing -> pure rhs0
@@ -2821,10 +2824,63 @@ eqnL r names pats rhs w = do
                     (declNameOf names).name
                     (declNameOf names).span
                     pats'
+                    falls
                     rhs')
                  (mkSpan (firstStart names) (Params.spanOf rhs').end))
               (mkSpan (firstStart names) (Params.spanOf rhs').end)
             ])
+
+eqnL : Lw
+     -> List CST.T
+     -> List CST.Pat
+     -> CST.E
+     -> Maybe (Pair CST.T (List CST.D))
+     -> P (List Item)
+eqnL r names pats rhs w = eqnWith r names pats Nothing (r.e rhs) w
+
+-- | `| c = e ...`: the chain of the conditions, each tried where the
+-- | ones above fail, the arms after the equation where all do
+guardChainL : Lw -> String -> Params.Span -> List CST.E -> P Presyntax.Expr
+guardChainL r hole sp [] = pure (At (EVar hole) sp)
+guardChainL r hole sp (EGuard bar c eq e :: rest) = do
+  c' <- r.e c
+  e' <- r.e e
+  rest' <- guardChainL r hole (Params.spanOf c') rest
+  pure
+      (ifE
+         (Presyntax.spanning (Params.spanOf c') (Params.spanOf e'))
+         (Presyntax.boolOf c')
+         e'
+         rest')
+guardChainL r hole sp (e :: rest) =
+  throwP
+    (diag (spanT (CST.firstE e)) ("unexpected `" ^ (CST.firstE e).text ^ "`"))
+
+condSpan : CST.E -> Params.Span
+condSpan (EGuard bar c eq e) = mkSpan (CST.firstE c).start (CST.lastE c).end
+condSpan e = spanT (CST.firstE e)
+
+-- | `f p ... | c = e ...`, perhaps followed by `where`, in scope in the
+-- | conditions as in the bodies
+guardedEqnL : Lw
+            -> List CST.T
+            -> List CST.Pat
+            -> List CST.E
+            -> Maybe (Pair CST.T (List CST.D))
+            -> P (List Item)
+guardedEqnL r names pats gs w =
+  eqnWith
+    r
+    names
+    pats
+    (Just csp)
+    (guardChainL r (Presyntax.fallHole (declNameOf names).name) csp gs)
+    w
+  where
+  csp : Params.Span
+  csp = case List.last gs of
+    Just g -> condSpan g
+    Nothing -> spanT (CST.nmFirst names)
 
 -- | `x : T`, `x` a name: the name, where it is, the type
 type NameAnn = { name : String, span : Params.Span, ty : Presyntax.Expr }
@@ -2973,7 +3029,7 @@ dEqn : Params.Span
      -> List Presyntax.Pat
      -> Presyntax.Expr
      -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
-dEqn sp f ps body = At (MkEquation f sp ps body) sp
+dEqn sp f ps body = At (MkEquation f sp ps Nothing body) sp
 
 dLocal : Params.Span
        -> String
@@ -3911,7 +3967,7 @@ unevenAt : String
          -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
          -> Maybe Diag
 unevenAt f n [] = Nothing
-unevenAt f n (At (MkEquation _ _ pats _) sp :: rest) =
+unevenAt f n (At (MkEquation _ _ pats _ _) sp :: rest) =
   if List.length pats == n then unevenAt f n rest
   else Just
       (diag
@@ -3928,7 +3984,7 @@ unevenAt f n (At (MkEquation _ _ pats _) sp :: rest) =
 unevenDiag : Either Item MutualDef -> Maybe Diag
 unevenDiag (Right d) = case d.eqns of
   [] -> Nothing
-  At (MkEquation _ _ pats _) _ :: rest ->
+  At (MkEquation _ _ pats _ _) _ :: rest ->
     unevenAt d.name (List.length pats) rest
 unevenDiag (Left _) = Nothing
 
@@ -3943,8 +3999,8 @@ knotEqn : String
         -> String
         -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
         -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
-knotEqn k f' (At (MkEquation _ fsp pats body) sp) =
-  At (MkEquation f' fsp (At (PatVar k) fsp :: pats) body) sp
+knotEqn k f' (At (MkEquation _ fsp pats falls body) sp) =
+  At (MkEquation f' fsp (At (PatVar k) fsp :: pats) falls body) sp
 
 -- | the body of a definition, `f' : M -> T`, given the knot `k` first
 mutualBody : Presyntax.Expr -> String -> MutualDef -> Item
@@ -3994,6 +4050,7 @@ mutualKnot tyE k bsp defs =
                k
                bsp
                Nil
+               Nothing
                (At (EStruct (List.map (knotField k) defs)) bsp))
             bsp
           ])
@@ -4012,6 +4069,7 @@ mutualPublic k (Right d) =
           d.name
           d.span
           Nil
+          Nothing
           (Presyntax.app (At (EVar k) d.span) [At (EProject d.name) d.span]))
        d.whole)
     d.whole
@@ -4099,6 +4157,7 @@ declL r (DSig names commas cc ty) =
   sigL r AsDefinition (firstStart (headOr Nil names)) names ty
 declL r (DInstance kw names cc ty) = sigL r AsInstance kw.start [names] ty
 declL r (DEqn names pats eq rhs w) = eqnL r names pats rhs w
+declL r (DGuarded names pats gs w) = guardedEqnL r names pats gs w
 declL r d@(DData kw name params universe alts derived) =
   dataL r d kw name params universe alts derived
 declL r (DType kw name params eq body derived) =

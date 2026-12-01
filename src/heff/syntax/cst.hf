@@ -170,6 +170,8 @@ data D
   | DInstance T (List T) T E
   -- | an equation, perhaps followed by `where` and local declarations
   | DEqn (List T) (List Pat) T E (Maybe (Pair T (List D)))
+  -- | `f p ... | c = e ...` and its `where`: the guards each an `EGuard`
+  | DGuarded (List T) (List Pat) (List E) (Maybe (Pair T (List D)))
   -- | `data T a = C x y | D deriving (Equality, Debug)`: the keyword,
   -- | the name, the parameters, the universe, the alternatives, and
   -- | `deriving` and the theories, a name or a tuple of names
@@ -986,20 +988,21 @@ lambdaF g = do
   body <- g.expr
   pure (Lam bs (b0 :: more) arrow body)
 
-guardF : Gram -> P E -> P E
-guardF g body = do
+-- | `| c -> e` (`sep` the `->`; `=` in an equation)
+guardF : Gram -> String -> P E -> P E
+guardF g sep body = do
   bar <- next
   c <- g.opExpr 2
-  arrow <- expectSym "->"
+  arrow <- expectSym sep
   e <- body
   pure (EGuard bar c arrow e)
 
-guardsGo : Gram -> P E -> List E -> P (List E)
-guardsGo g body acc = do
-  x <- guardF g body
+guardsGo : Gram -> String -> P E -> List E -> P (List E)
+guardsGo g sep body acc = do
+  x <- guardF g sep body
   t <- peek
   b <- atBoundary
-  if isKind t "sym" && isText t "|" && not b then guardsGo g body (x :: acc)
+  if isKind t "sym" && isText t "|" && not b then guardsGo g sep body (x :: acc)
   else pure (List.reverse (x :: acc))
 
 -- | `p -> e`, or `p | c -> e`, each further `| c -> e` on the line or
@@ -1010,7 +1013,7 @@ alternativeWith g body = do
   t <- peek
   if isKind t "sym" && isText t "|"
   then do
-    gs <- guardsGo g body Nil
+    gs <- guardsGo g "->" body Nil
     pure (EGuards p gs)
   else do
     arrow <- expectSym "->"
@@ -1902,6 +1905,18 @@ sigName = do
 mkSig : Sep (List T) -> T -> E -> D
 mkSig (MkSep names commas) cc ty = DSig names commas cc ty
 
+-- | `where` and its local declarations (each read by `item`), if there
+-- | are any
+whereAfter : P D -> P (Maybe (Pair T (List D)))
+whereAfter item = do
+  w <- peek
+  if isKw w "where"
+  then do
+    kw <- next
+    ds <- block item
+    pure (Just (MkPair kw ds))
+  else pure Nothing
+
 -- | a signature, or an equation, perhaps followed by `where` and its
 -- | local declarations (each read by `item`)
 sigOrEqn : P D -> T -> P D
@@ -1922,17 +1937,17 @@ sigOrEqn item t = do
     else do
       name <- nextN (declNameLen t t2 t3)
       pats <- many gram.patAtom
-      eq <- expectSym "="
-      rhs <- gram.expr
-      w <- peek
-      locals <-
-        if isKw w "where"
-        then do
-          kw <- next
-          ds <- block item
-          pure (Just (MkPair kw ds))
-        else pure Nothing
-      pure (DEqn name pats eq rhs locals)
+      t4 <- peek
+      if isKind t4 "sym" && isText t4 "|"
+      then do
+        gs <- guardsGo gram "=" gram.expr Nil
+        locals <- whereAfter item
+        pure (DGuarded name pats gs locals)
+      else do
+        eq <- expectSym "="
+        rhs <- gram.expr
+        locals <- whereAfter item
+        pure (DEqn name pats eq rhs locals)
 
 -- | a local declaration, of a `where`: a signature or an equation (an
 -- | instance is the module's, declared at the top level)
@@ -2295,6 +2310,7 @@ firstD (DFixity kw ts) = kw
 firstD (DSig ns commas cc ty) = nmsFirst ns
 firstD (DInstance kw n cc ty) = kw
 firstD (DEqn n pats eq rhs w) = nmFirst n
+firstD (DGuarded n pats gs w) = nmFirst n
 firstD (DData kw name params universe alts derived) = kw
 firstD (DType kw name params eq body derived) = kw
 firstD (DTheory kw name params w fields) = kw
@@ -2329,6 +2345,12 @@ lastD (DEqn n pats eq rhs (Just (MkPair kw ds))) = case List.last ds of
   Just d -> lastD d
   Nothing -> kw
 lastD (DEqn n pats eq rhs Nothing) = lastE rhs
+lastD (DGuarded n pats gs (Just (MkPair kw ds))) = case List.last ds of
+  Just d -> lastD d
+  Nothing -> kw
+lastD (DGuarded n pats gs Nothing) = case List.last gs of
+  Just g -> lastE g
+  Nothing -> nmFirst n
 lastD (DData kw name params universe alts (Just (MkPair dk what))) = lastE what
 lastD (DData kw name params universe alts Nothing) =
   dataLast name params universe alts

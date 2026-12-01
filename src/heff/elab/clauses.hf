@@ -100,14 +100,21 @@ binPat : List BinSeg -> Params.Span -> MatchPat
 binPat [s] sp = soleBin s s.value s.ty s.size sp
 binPat segs sp = PBin segs sp
 
+-- | the arms after a row with conditions: whose fall-through variable
+-- | stands for them in its body (`fallHole`), and where its last
+-- | condition is
+type Fall = { owner : String, span : Params.Span }
+
+-- | a row of the match: its patterns, its body (the chain of its
+-- | conditions, if it has any, ending in `fall`'s variable)
 type Clause =
-  { pats : List MatchPat
-  , cond : Maybe Presyntax.Inferable
-  , rhs : Presyntax.Checkable
-  }
+  { pats : List MatchPat, rhs : Presyntax.Checkable, fall : Maybe Fall }
 
 mkClause : List MatchPat -> Presyntax.Checkable -> Clause
-mkClause pats rhs = { pats = pats, cond = Nothing, rhs = rhs }
+mkClause pats rhs = { pats = pats, rhs = rhs, fall = Nothing }
+
+fallOf : String -> Params.Span -> Fall
+fallOf f csp = { owner = f, span = csp }
 
 withPats : List MatchPat -> Clause -> Clause
 withPats pats r = { r | pats = pats }
@@ -240,9 +247,9 @@ litExpr (At _ sp) = At CAbandon sp
 -- | `f p ... = e`
 equation : Params.Spanned (Presyntax.Equation Presyntax.Checkable)
          -> Either Err Clause
-equation (At (MkEquation _ _ ps rhs) _) = do
+equation (At (MkEquation f _ ps falls rhs) _) = do
   pats <- traverseC (\m -> pat m) ps
-  pure (mkClause pats rhs)
+  pure { pats = pats, rhs = rhs, fall = Presyntax.mapMaybe (fallOf f) falls }
 
 varOf : MatchPat -> Maybe String
 varOf (PVar x) = Just x
@@ -352,7 +359,7 @@ equationIdents : Idents
                -> Params.Spanned (Presyntax.Equation Presyntax.Checkable)
                -> List String
                -> List String
-equationIdents r (At (MkEquation f _ ps rhs) _) acc =
+equationIdents r (At (MkEquation f _ ps _ rhs) _) acc =
   f :: namesOfAll (\m a -> patIdents m a) ps (r.chk rhs acc)
 
 setIdents : Idents
@@ -454,10 +461,7 @@ identsOf n acc = idents.chk n acc
 -- | before `acc`
 rowNames : Clause -> List String -> List String
 rowNames r acc =
-  namesOfAll
-    (\p a -> appendC (patVars p) a)
-    r.pats
-    (identsOf r.rhs (maybe acc (\c -> idents.inf c acc) r.cond))
+  namesOfAll (\p a -> appendC (patVars p) a) r.pats (identsOf r.rhs acc)
 
 fresh : List String -> String -> String
 fresh used x = if List.elem x used then fresh used (x ^ "'") else x
@@ -551,9 +555,9 @@ fieldBinds x (At (BadFieldDecl _) _) = False
 renameEquation : Renamer
                -> Params.Spanned (Presyntax.Equation Presyntax.Checkable)
                -> Params.Spanned (Presyntax.Equation Presyntax.Checkable)
-renameEquation r (At (MkEquation f fsp ps rhs) sp) =
-  if anyC (binds r.x) ps then At (MkEquation f fsp ps rhs) sp
-  else At (MkEquation f fsp ps (r.chk rhs)) sp
+renameEquation r (At (MkEquation f fsp ps falls rhs) sp) =
+  if anyC (binds r.x) ps then At (MkEquation f fsp ps falls rhs) sp
+  else At (MkEquation f fsp ps falls (r.chk rhs)) sp
 
 renameParam : Renamer
             -> Params.Spanned (Presyntax.Param Presyntax.TypeForm)
@@ -723,17 +727,8 @@ bindVar v (PVar x) e =
   if not (strEq x "_") && not (strEq x v) then rename x v e else e
 bindVar v _ e = e
 
-bindCond : String -> MatchPat -> Presyntax.Inferable -> Presyntax.Inferable
-bindCond v (PVar x) c =
-  if not (strEq x "_") && not (strEq x v) then (renamer x v).inf c else c
-bindCond v _ c = c
-
 bindRow : String -> MatchPat -> Clause -> Clause
-bindRow v p r =
-  { r
-  | cond = Presyntax.mapMaybe (bindCond v p) r.cond
-  , rhs = bindVar v p r.rhs
-  }
+bindRow v p r = { r | rhs = bindVar v p r.rhs }
 
 isTagP : MatchPat -> Bool
 isTagP (PTag _ _ _) = True
@@ -2161,6 +2156,48 @@ orElse sp c a b =
        ])
     sp
 
+holeOf : Fall -> Presyntax.Checkable
+holeOf f = Presyntax.chkOf (At (IVar (Presyntax.fallHole f.owner)) f.span)
+
+-- | the body with the fall-through variable of `f` replaced by `by`:
+-- | not in a `where` definition named `f` again, whose own it would be
+fillMK : String -> Presyntax.Checkable -> Presyntax.MK
+fillMK f by =
+  { i = \cas n -> Presyntax.mapAt (Presyntax.infNode (fillMK f by)) n
+  , c = \cas n -> case n of
+      At (CInf (At (IVar y) ysp)) sp ->
+        if strEq y (Presyntax.fallHole f) then by else n
+      At (CLocal body ds) sp ->
+        At
+          (CLocal
+             ((fillMK f by).c N body)
+             (List.map
+                (\d ->
+                   if isName f (Presyntax.declName d) then d
+                   else Presyntax.mapAt (Presyntax.declN (fillMK f by)) d)
+                ds))
+          sp
+      At m sp -> At (Presyntax.chkNode (fillMK f by) m) sp
+  , t = \cas n -> Presyntax.mapAt (Presyntax.typNode (fillMK f by)) n
+  }
+
+-- (what an equation's `where` defines: the arms after it, put under
+-- it, must not mean one of them)
+localNames : Presyntax.Checkable -> List String
+localNames (At (CLocal _ ds) _) = catMaybesC (List.map Presyntax.declName ds)
+localNames _ = Nil
+
+noCapture : Params.Span -> List String -> List String -> Either Err Unit
+noCapture sp names after = case List.keepIf (\x -> List.elem x after) names of
+  [] -> Right MkUnit
+  x :: _ ->
+    Left
+      (mkErr
+         sp
+         ("`"
+          ^ x
+          ^ "` is defined by this equation's `where` and named by an equation after it, which the conditions fall through to: rename one of them"))
+
 leaf : CK
      -> List String
      -> List String
@@ -2172,13 +2209,14 @@ leaf : CK
 leaf r used bound sp vars row rest =
   let taken =
     List.foldl (\q vp -> bindRow (fst vp) (snd vp) q) row (zipC vars row.pats)
-  in case taken.cond of
+  in case taken.fall of
   Nothing -> Right taken.rhs
-  Just c -> case rest of
-    [] -> Left (guardLeavesOut (Params.spanOf c))
+  Just f -> case rest of
+    [] -> Left (guardLeavesOut f.span)
     _ -> do
       fallback <- r.compile used bound sp vars rest
-      pure (orElse sp c taken.rhs fallback)
+      u <- noCapture f.span (localNames taken.rhs) (identsOf fallback Nil)
+      pure ((fillMK f.owner fallback).c N taken.rhs)
 
 compilePeeled : CK
               -> List String
@@ -2349,9 +2387,21 @@ type CaseTree = { scrutinee : String, tree : Presyntax.Checkable }
 
 caseAlt : Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
         -> Either Err Clause
-caseAlt (At (MkAlt p c rhs) _) = do
+caseAlt (At (MkAlt p Nothing rhs) _) = do
   p' <- pat p
-  pure { pats = [p'], cond = c, rhs = rhs }
+  pure (mkClause [p'] rhs)
+caseAlt (At (MkAlt p (Just c) rhs) _) = do
+  p' <- pat p
+  pure
+      { pats = [p']
+      , rhs =
+          orElse
+            (Params.spanOf rhs)
+            c
+            rhs
+            (holeOf (fallOf "case" (Params.spanOf c)))
+      , fall = Just (fallOf "case" (Params.spanOf c))
+      }
 
 -- | (`used`: the names the alternatives have, which no name the match
 -- | makes may be)
@@ -2444,7 +2494,7 @@ unreachedGo above i [] = Nil
 unreachedGo above i (r :: rest) =
   if reached above (List.map bare r.pats)
   then unreachedGo
-      (maybe (List.map bare r.pats :: above) (\c -> above) r.cond)
+      (maybe (List.map bare r.pats :: above) (\f -> above) r.fall)
       (i + 1)
       rest
   else i :: unreachedGo above (i + 1) rest
@@ -2468,7 +2518,7 @@ unreachedAt spanOf ns (Left e) = Nil
 -- (an equation's head: its name and its patterns)
 equationHead : Params.Spanned (Presyntax.Equation Presyntax.Checkable)
              -> Params.Span
-equationHead (At (MkEquation f fsp ps rhs) _) =
+equationHead (At (MkEquation f fsp ps _ rhs) _) =
   Presyntax.spanning
     fsp
     (Params.spanOf (Presyntax.lastOr (At (PatVar f) fsp) ps))

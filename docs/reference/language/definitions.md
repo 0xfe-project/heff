@@ -9,6 +9,14 @@ title: Definitions
 firstOr : Int -> List Int -> Int
 firstOr d [] = d
 firstOr d (x :: _) = x
+
+-- | >>> clamp 15
+-- | 10
+clamp : Int -> Int
+clamp n
+  | n < 0 = 0
+  | n > 10 = 10
+clamp n = n
 ```
 
 ## Signatures and equations
@@ -16,6 +24,12 @@ firstOr d (x :: _) = x
 A definition is a signature, `name : Type`, then its equations right
 under it. Each equation matches its arguments against patterns, tried
 from the top; the first that matches is used.
+
+An equation may have conditions, `f p | c = e`, several `| c = e` on
+lines under its head: the first whose condition holds gives the result,
+and where none does, the equations after it are tried. Its `where` is
+in scope in the conditions as in the bodies; the equations after it are
+run under that `where`, so a definition of it must not be named by them.
 
 A pattern is one of:
 
@@ -114,10 +128,10 @@ increments = List.map (\x -> x + 1) [1, 2]
 oddSquares : List Int -> List Int
 oddSquares xs = [y | x <- xs, x % 2 == 1, let y = x * x]
 
--- | >>> size 50
+-- | >>> scale 50
 -- | "medium"
-size : Int -> String
-size n = case n of
+scale : Int -> String
+scale n = case n of
   m
     | m < 10 -> "small"
     | m < 100 -> "medium"
