@@ -1,10 +1,7 @@
--- Top-level elaboration: presyntax becomes
--- judgments (the dispatcher's functions are one knot record, `tk`),
--- declarations become globals, each elaborated in a fresh state; a
+-- Declarations become globals, each elaborated in a fresh state; a
 -- definition whose body fails is an error hole of its type.  A watch
--- (`-- >>> e`, or a doc test `-- | >>> e`, which the reader puts after
--- the definition it is of) elaborates to an entry of its own, kept
--- aside.
+-- (`-- >>> e`, or a doc test `-- | >>> e`, which the reader puts after the
+-- definition it is of) elaborates to an entry of its own, kept aside.
 
 module heff.elab.toplevel
 
@@ -31,9 +28,6 @@ import heff.elab.top as Top
 import heff.elab.unify as Unify
 import heff.elab.value as Value
 import std.ordmap as OrdMap
-
--- Diagnostics (parser codes are numbered from 200)
---------------------------------------------------------------------------------
 
 failP : {a : Type} -> Params.Span -> Int -> String -> Elab a
 failP sp code msg =
@@ -63,13 +57,10 @@ failNoteP sp code msg note =
 unexpectedNotation : {a : Type} -> Params.Span -> String -> Elab a
 unexpectedNotation sp c = failP sp 3 ("unexpected notation for " ^ c)
 
--- The self, as local 0
---------------------------------------------------------------------------------
-
-type SL =
+type SelfToLocal =
   { el : Int -> Syntax.Tm -> Syntax.Tm, ty : Int -> Syntax.Ty -> Syntax.Ty }
 
-selfTermF : SL -> String -> Int -> Syntax.Tm -> Syntax.Tm
+selfTermF : SelfToLocal -> String -> Int -> Syntax.Tm -> Syntax.Tm
 selfTermF r k d (SGlobal x) = if strEq x k then SLocal d else SGlobal x
 selfTermF r k d (SCode a) = SCode (r.ty d a)
 selfTermF r k d (SApp f a) = SApp (r.el d f) (r.el d a)
@@ -98,7 +89,7 @@ selfTermF r k d (SImplicit x e) = SImplicit x (r.el d e)
 selfTermF r k d (SMetaApp m ix ty2) = SMetaApp m ix (r.ty d ty2)
 selfTermF r k d t = t
 
-selfTypeF : SL -> String -> Int -> Syntax.Ty -> Syntax.Ty
+selfTypeF : SelfToLocal -> String -> Int -> Syntax.Ty -> Syntax.Ty
 selfTypeF r k d (SDecode e) = SDecode (r.el d e)
 -- (an implicit argument's default is closed: it does not mention the
 -- definition)
@@ -114,35 +105,30 @@ selfTypeF r k d (SIsTy a) = SIsTy (r.ty d a)
 selfTypeF r k d (SPrimArray a) = SPrimArray (r.ty d a)
 selfTypeF r k d t = t
 
-selfWalk : String -> SL
+selfWalk : String -> SelfToLocal
 selfWalk k =
   { el = \d t -> selfTermF (selfWalk k) k d t
   , ty = \d t -> selfTypeF (selfWalk k) k d t
   }
 
--- | the global it was mentioned as, while it was not yet one: the
--- | definition itself, local 0
+-- | the global it was mentioned as, while it was not yet one, as local 0
 selfAsLocal : String -> Syntax.Tm -> Syntax.Tm
 selfAsLocal k t = (selfWalk k).el 0 t
 
--- Judgments from presyntax
---------------------------------------------------------------------------------
-
--- (in descriptive position, a term not passing it on is elaborated as in
--- nominative, its result marked so: `Notation.INominal` and the others,
--- where the presyntax says it is)
+-- in descriptive position, a term not passing it on is elaborated as in
+-- nominative, its result marked so, where the presyntax says it is
 nominalSyn : Rules.Syn -> Rules.Syn
 nominalSyn j =
   MkSyn (\e -> do
     pr <- Rules.runSyn j (Rules.withFor e ForNominative)
     case pr of
-      MkPair res a -> pure (MkPair (Memoed.isM res) a))
+      MkPair res a -> pure (MkPair (Memoed.is res) a))
 
 nominalChk : Rules.Chk -> Rules.Chk
 nominalChk j =
   MkChk (\e a -> do
     res <- Rules.runChk j (Rules.withFor e ForNominative) a
-    pure (Memoed.isM res))
+    pure (Memoed.is res))
 
 nominalTyp : Rules.Typ -> Rules.Typ
 nominalTyp j =
@@ -150,8 +136,7 @@ nominalTyp j =
     res <- Rules.runTyp j (Rules.withFor e ForNominative)
     pure (Memoed.isTy res))
 
--- | a term that can only be checked, never inferred (whose argument
--- | waits, where its type is not known yet)
+-- | whose argument waits, where its type is not known yet
 checksOnly : Presyntax.Checkable -> Bool
 checksOnly (At (CInf i) _) = case Params.nodeOf (Presyntax.infSpineOf i).head of
   IAnnLam _ _ _ _ -> True
@@ -159,7 +144,7 @@ checksOnly (At (CInf i) _) = case Params.nodeOf (Presyntax.infSpineOf i).head of
 checksOnly (At (CType _) _) = False
 checksOnly c = True
 
--- (a lambda, `\x -> e`, whose type may be guessed a function type)
+-- | whose type may be guessed a function type
 explicitLambda : Presyntax.Checkable -> Bool
 explicitLambda (At (CLam _ _ _) _) = True
 explicitLambda _ = False
@@ -168,17 +153,16 @@ implicitLambda : Presyntax.Checkable -> Bool
 implicitLambda (At (CImplicitLam _ _ _) _) = True
 implicitLambda _ = False
 
--- | the elaborator's functions, knotted: a term inferring, checked (the
--- | implicit lambdas around it inserted), checked as written, a type
-type TK =
-  { infJ : Presyntax.Inferable -> Elab Rules.Syn
-  , chkJ : Presyntax.Checkable -> Elab Rules.Chk
-  , rawJ : Presyntax.Checkable -> Elab Rules.Chk
-  , typJ : Presyntax.TypeForm -> Elab Rules.Typ
+-- | `check` inserts the implicit lambdas around a term, `checkAsWritten`
+-- | does not
+type Elaborators =
+  { infer : Presyntax.Inferable -> Elab Rules.Syn
+  , check : Presyntax.Checkable -> Elab Rules.Chk
+  , checkAsWritten : Presyntax.Checkable -> Elab Rules.Chk
+  , typ : Presyntax.TypeForm -> Elab Rules.Typ
   }
 
--- | a check, recovered from where it fails -- where its presyntax is not
--- | read, too
+-- | recovered from where it fails, where its presyntax is not read too
 recoveringChk : Elab Rules.Chk -> Elab Rules.Chk
 recoveringChk m = do
   r <- tryE m
@@ -186,31 +170,29 @@ recoveringChk m = do
     Right c -> pure (Rules.recovering c)
     Left d -> pure (Rules.recovering (MkChk (\e a -> throwE d)))
 
--- | an argument: where it does not check, an error hole
-argumentF : TK -> Presyntax.Checkable -> Elab Rules.Chk
-argumentF tk c = recoveringChk (tk.chkJ c)
+-- | where it does not check, an error hole
+elabArgument : Elaborators -> Presyntax.Checkable -> Elab Rules.Chk
+elabArgument elab c = recoveringChk (elab.check c)
 
--- | where an application is up to an argument (`sp`): from its head
--- | (`h`) to the argument, or, its head written after its first
--- | argument (`` a `f` b ``), the whole application
+-- | from the head `h` to the argument `sp`, or, the head written after its
+-- | first argument (`` a `f` b ``), the whole application
 appSpan : Params.Span -> Params.Span -> Params.Span -> Params.Span
 appSpan whole h sp =
   if whole.start < h.start then whole else { start = h.start, end = sp.end }
 
--- | an application to `a`, where `upTo` says (`appSpan`)
-elimF : TK
-      -> (Params.Span -> Params.Span)
-      -> Rules.Syn
-      -> Params.Spanned (Presyntax.Arg Presyntax.Checkable)
-      -> Elab Rules.Syn
-elimF tk upTo s (At (ArgProject x) sp) = pure (Rules.recordElim sp s x)
-elimF tk upTo s (At (ArgNamed x c) sp) = do
-  a <- argumentF tk c
+elabElim : Elaborators
+         -> (Params.Span -> Params.Span)
+         -> Rules.Syn
+         -> Params.Spanned (Presyntax.Arg Presyntax.Checkable)
+         -> Elab Rules.Syn
+elabElim elab upTo s (At (ArgProject x) sp) = pure (Rules.recordElim sp s x)
+elabElim elab upTo s (At (ArgNamed x c) sp) = do
+  a <- elabArgument elab c
   pure (Rules.functionElimNamed (upTo sp) x s a)
-elimF tk upTo s (At (ArgEvidence x) sp) =
+elabElim elab upTo s (At (ArgEvidence x) sp) =
   pure (Rules.functionElimEvidence (upTo sp) x s)
-elimF tk upTo s (At (ArgExplicit c) sp) = do
-  a <- argumentF tk c
+elabElim elab upTo s (At (ArgExplicit c) sp) = do
+  a <- elabArgument elab c
   pure
       (Rules.functionElimC
          (checksOnly c)
@@ -219,76 +201,74 @@ elimF tk upTo s (At (ArgExplicit c) sp) = do
          s
          a)
 
-elimAll : TK
+elimAll : Elaborators
         -> (Params.Span -> Params.Span)
         -> Rules.Syn
         -> List (Params.Spanned (Presyntax.Arg Presyntax.Checkable))
         -> Elab Rules.Syn
-elimAll tk upTo s [] = pure s
-elimAll tk upTo s (a :: rest) = do
-  s' <- elimF tk upTo s a
-  elimAll tk upTo s' rest
+elimAll elab upTo s [] = pure s
+elimAll elab upTo s (a :: rest) = do
+  s' <- elabElim elab upTo s a
+  elimAll elab upTo s' rest
 
--- | a field's default, and where it is: where it does not check, an
--- | error hole
-defaultF : TK -> Maybe Presyntax.Checkable -> Elab (Maybe Rules.Default)
-defaultF tk Nothing = pure Nothing
-defaultF tk (Just c) = do
-  j <- recoveringChk (tk.chkJ c)
+-- | where it does not check, an error hole
+elabDefault : Elaborators
+            -> Maybe Presyntax.Checkable
+            -> Elab (Maybe Rules.Default)
+elabDefault elab Nothing = pure Nothing
+elabDefault elab (Just c) = do
+  j <- recoveringChk (elab.check c)
   pure (Just { chk = j, span = Params.spanOf c })
 
-binderF : TK
-        -> Presyntax.PiBinder Presyntax.TypeForm Presyntax.Checkable
-        -> Elab Rules.Binder
-binderF tk (PiNamed x _ t) = do
-  a <- tk.typJ t
+elabBinder : Elaborators
+           -> Presyntax.PiBinder Presyntax.TypeForm Presyntax.Checkable
+           -> Elab Rules.Binder
+elabBinder elab (PiNamed x _ t) = do
+  a <- elab.typ t
   pure (Named x a)
-binderF tk (PiInstance x _ sp t) = do
-  a <- tk.typJ t
+elabBinder elab (PiInstance x _ sp t) = do
+  a <- elab.typ t
   pure (NamedInstance sp x a)
-binderF tk (PiImplicit x _ sp t d) = do
-  a <- tk.typJ t
-  dflt <- defaultF tk d
+elabBinder elab (PiImplicit x _ sp t d) = do
+  a <- elab.typ t
+  dflt <- elabDefault elab d
   pure (NamedImplicit sp x a dflt)
-binderF tk (PiAnon d) = do
-  a <- tk.typJ d
+elabBinder elab (PiAnon d) = do
+  a <- elab.typ d
   pure (Anonymous a)
 
-fieldDeclF : TK
-           -> Params.Spanned
-             (Presyntax.FieldDecl Presyntax.TypeForm Presyntax.Checkable)
-           -> Elab Rules.FieldDeclaration
-fieldDeclF tk (At (DeclareField x _ t d) _) = do
-  a <- tk.typJ t
-  dflt <- defaultF tk d
+elabFieldDecl : Elaborators
+              -> Params.Spanned
+                (Presyntax.FieldDecl Presyntax.TypeForm Presyntax.Checkable)
+              -> Elab Rules.FieldDeclaration
+elabFieldDecl elab (At (DeclareField x _ t d) _) = do
+  a <- elab.typ t
+  dflt <- elabDefault elab d
   pure { name = x, typ = a, dflt = dflt }
-fieldDeclF tk (At (BadFieldDecl _) sp) =
+elabFieldDecl elab (At (BadFieldDecl _) sp) =
   failP sp 1 "expected a field declaration of the form `x : A`"
 
-fieldSetF : TK
-          -> Params.Spanned (Presyntax.FieldSet Presyntax.Checkable)
-          -> Elab Rules.FieldSetting
-fieldSetF tk (At (SetField x xsp e) _) = do
-  v <- recoveringChk (tk.chkJ e)
+elabFieldSet : Elaborators
+             -> Params.Spanned (Presyntax.FieldSet Presyntax.Checkable)
+             -> Elab Rules.FieldSetting
+elabFieldSet elab (At (SetField x xsp e) _) = do
+  v <- recoveringChk (elab.check e)
   pure { name = x, chk = v, span = Params.spanOf e, nameSpan = xsp }
-fieldSetF tk (At (BadFieldSet _) sp) =
+elabFieldSet elab (At (BadFieldSet _) sp) =
   failP sp 2 "expected a field setting of the form `x = v`"
 
-traverseEL : {a b : Type} -> (a -> Elab b) -> List a -> Elab (List b)
-traverseEL = traverse (mo := instanceMonadCo)
-
-smallF : TK -> Presyntax.TypeForm -> Elab Rules.SmallTyp
-smallF tk t = do
-  a <- tk.typJ t
+elabSmall : Elaborators -> Presyntax.TypeForm -> Elab Rules.SmallTyp
+elabSmall elab t = do
+  a <- elab.typ t
   pure (Rules.asSmall (Params.spanOf t) a)
 
-variantF : TK
-         -> Params.Spanned (Presyntax.Variant Presyntax.TypeForm)
-         -> Elab (Pair String (Array Rules.SmallTyp))
-variantF tk (At (TagVariant x _ args) _) = do
-  typs <- traverseEL (\m -> smallF tk m) args
+elabVariant : Elaborators
+            -> Params.Spanned (Presyntax.Variant Presyntax.TypeForm)
+            -> Elab (Pair String (Array Rules.SmallTyp))
+elabVariant elab (At (TagVariant x _ args) _) = do
+  typs <- traverse (mo := instanceMonadCo) (\m -> elabSmall elab m) args
   pure (MkPair x (Array.fromList typs))
-variantF tk (At (BadVariant _) sp) =
+elabVariant elab (At (BadVariant _) sp) =
   unexpectedNotation sp "variant in a sum type"
 
 patName : Presyntax.Pat -> Elab String
@@ -302,10 +282,13 @@ patName p =
 doPat : Presyntax.Pat -> Elab (Pair String (List String))
 doPat p = case (Presyntax.patSpineOf p).head of
   At (PatTag x _ _) _ -> do
-    xs <- traverseEL (\q -> patName q) (Presyntax.patSpineOf p).args
+    xs <-
+      traverse
+        (mo := instanceMonadCo)
+        (\q -> patName q)
+        (Presyntax.patSpineOf p).args
     pure (MkPair x xs)
-  -- extension: `_ => e` handles every tag not listed (a name for the
-  -- whole value is not flat: it is the match tree's)
+  -- a name for the whole value is not flat: it is the match tree's
   At (PatVar "_") sp -> pure (MkPair "_" Nil)
   _ ->
     failP
@@ -313,27 +296,23 @@ doPat p = case (Presyntax.patSpineOf p).head of
       3
       "a `case` pattern is a pattern: a tag applied to patterns, a literal, or `_`"
 
-doCase : TK
+doCase : Elaborators
        -> Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
        -> Elab (Pair String (Pair (Array String) Rules.Chk))
-doCase tk (At (MkAlt p _ body) _) = do
+doCase elab (At (MkAlt p _ body) _) = do
   px <- doPat p
   case px of
     MkPair x xs -> do
-      b <- recoveringChk (tk.chkJ body)
+      b <- recoveringChk (elab.check body)
       pure (MkPair x (MkPair (Array.fromList xs) b))
-
-allL : {a : Type} -> (a -> Bool) -> List a -> Bool
-allL p [] = True
-allL p (x :: xs) = p x && allL p xs
 
 isData : Presyntax.Checkable -> Bool
 isData (At (CTag _ _ _) _) = True
 isData (At (CStruct _) _) = True
 isData c = False
 
--- | `(e : T)`, `e` a tag or a record: in the core it is `e`, which does
--- | not say its type
+-- | `(e : T)`, `e` a tag or a record, is `e` in the core, which does not
+-- | say its type
 annotatesData : Presyntax.Inferable -> Bool
 annotatesData (At (IAnn c _) _) = isData c
 annotatesData (At (ITuple _) _) = True
@@ -345,11 +324,11 @@ isVarP _ = False
 
 flatPat : Presyntax.PatSpine -> Bool
 flatPat gr = case Params.nodeOf gr.head of
-  PatTag _ _ _ -> allL isVarP gr.args
+  PatTag _ _ _ -> List.all isVarP gr.args
   PatVar x -> strEq x "_" && List.length gr.args == 0
   _ -> False
 
--- | flat: a tag applied to names, or `_`; anything else goes through the
+-- | anything but a tag applied to names, or `_`, goes through the
 -- | match-tree compiler
 flatCaseAlt : Params.Spanned
               (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
@@ -372,14 +351,11 @@ tagSpans : List
 tagSpans [] = Nil
 tagSpans (At (MkAlt p _ _) _ :: rest) = tagSpanOf p (tagSpans rest)
 
--- (why an arm of a flat `case` that names what an arm above names is
--- never reached)
 namedAbove : String -> String
 namedAbove "_" = "an arm above it is `_` already"
 namedAbove x = "an arm above it matches `" ^ x ^ "` already"
 
--- | the arms of a flat `case` that name what an arm above names, a tag
--- | or `_` (`seen`): never reached, the first is taken (#108)
+-- | never reached: the first is taken (#108)
 namedTwice : List String -> List (Pair String Params.Span) -> List ArmSeen
 namedTwice seen [] = Nil
 namedTwice seen (MkPair x sp :: rest) =
@@ -387,16 +363,10 @@ namedTwice seen (MkPair x sp :: rest) =
   then ArmCovered sp (namedAbove x) :: namedTwice seen rest
   else namedTwice (x :: seen) rest
 
--- (why an alternative of a `case` the alternatives above cover is never
--- reached)
 coveredAbove : String
 coveredAbove = "the arms above it match every value it does"
 
--- Operators in patterns
---------------------------------------------------------------------------------
-
--- | the lambdas a body opens with, and what is under them (and under
--- | its mark of case D)
+-- | and what is under them and under its mark of case D
 lamsOf : Int -> Syntax.Tm -> Pair Int Syntax.Tm
 lamsOf n (SLam _ (MkAbs _ b)) = lamsOf (n + 1) b
 lamsOf n (SLam _ (AbsConst b)) = lamsOf (n + 1) b
@@ -407,8 +377,8 @@ absBody : Syntax.Abs Syntax.Ty -> Syntax.Ty
 absBody (MkAbs _ t) = t
 absBody (AbsConst t) = t
 
--- | a function type's implicit parameters, then its explicit ones: how
--- | many of each (`Nothing` if they are mixed otherwise)
+-- | how many implicit parameters, then explicit ones; `Nothing` if they
+-- | are mixed otherwise
 paramsOf : Int -> Int -> Syntax.Ty -> Maybe (Pair Int Int)
 paramsOf i e (SFunction _ _ cod Impl _) =
   if e > 0 then Nothing else paramsOf (i + 1) e (absBody cod)
@@ -416,7 +386,6 @@ paramsOf i e (SFunction _ _ cod Expl _) = paramsOf i (e + 1) (absBody cod)
 paramsOf i e (SFunction _ _ _ Inst _) = Nothing
 paramsOf i e _ = Just (MkPair i e)
 
--- | the arguments are the variables of the last `k` lambdas, in order
 paramsInOrder : Int -> Int -> List Syntax.Tm -> Bool
 paramsInOrder k i [] = i == k
 paramsInOrder k i (SLocal j :: rest) =
@@ -446,20 +415,18 @@ notTagSynonym x sp =
      ^ x
      ^ ") x y = C x y`")
 
--- | an operator applied, `x :: xs`, in a pattern
 hasOpPat : Presyntax.Pat -> Bool
 hasOpPat (At (PatOp _ _ _) _) = True
 hasOpPat (At (PatRecord fs) _) =
   not
-    (allL
+    (List.all
        (\f -> case f of
         MkFieldPat _ q -> not (hasOpPat q))
        fs)
-hasOpPat (At (PatTag _ _ ps) _) = not (allL (\m -> not (hasOpPat m)) ps)
+hasOpPat (At (PatTag _ _ ps) _) = not (List.all (\m -> not (hasOpPat m)) ps)
 hasOpPat (At (PatAs _ _ q) _) = hasOpPat q
 hasOpPat p = False
 
--- | (`opPat`, the knot) `x = p`, a field of a record pattern
 opField : (Presyntax.Pat -> Elab Presyntax.Pat)
         -> Presyntax.FieldPat Presyntax.Pat
         -> Elab (Presyntax.FieldPat Presyntax.Pat)
@@ -467,14 +434,14 @@ opField op (MkFieldPat x p) = do
   p' <- op p
   pure (MkFieldPat x p')
 
--- | a pattern, its operators as the tags they are other names for
+-- | its operators as the tags they are other names for
 opPat : Globals.Globals -> Presyntax.Pat -> Elab Presyntax.Pat
 opPat g (At (PatOp x xsp args) _) = case Globals.resolve g x of
   Defined _ ge -> case tagSynonym ge of
     Just (MkPair t k) ->
       if k == List.length args
       then do
-        args' <- traverseEL (\m -> opPat g m) args
+        args' <- traverse (mo := instanceMonadCo) (\m -> opPat g m) args
         pure (Presyntax.patTag t xsp args')
       else notTagSynonym x xsp
     Nothing -> notTagSynonym x xsp
@@ -482,10 +449,10 @@ opPat g (At (PatOp x xsp args) _) = case Globals.resolve g x of
   Broken -> failElsewhere xsp ("uses " ^ x ^ ", which does not elaborate")
   Unbound -> failP xsp 3 ("no such operator " ^ x ^ " in scope")
 opPat g (At (PatRecord fs) sp) = do
-  fs' <- traverseEL (\m -> opField (\q -> opPat g q) m) fs
+  fs' <- traverse (mo := instanceMonadCo) (\m -> opField (\q -> opPat g q) m) fs
   pure (At (PatRecord fs') sp)
 opPat g (At (PatTag t tsp args) _) = do
-  args' <- traverseEL (\m -> opPat g m) args
+  args' <- traverse (mo := instanceMonadCo) (\m -> opPat g m) args
   pure (Presyntax.patTag t tsp args')
 opPat g (At (PatAs x xsp q) sp) = do
   q' <- opPat g q
@@ -506,58 +473,58 @@ opAlt g (At (MkAlt p c body) sp) = do
   pure (At (MkAlt p' c body) sp)
 
 eqnHasOp : Params.Spanned (Presyntax.Equation Presyntax.Checkable) -> Bool
-eqnHasOp (At (MkEquation _ _ ps _ _) _) = not (allL (\m -> not (hasOpPat m)) ps)
+eqnHasOp (At (MkEquation _ _ ps _ _) _) =
+  not (List.all (\m -> not (hasOpPat m)) ps)
 
 opEquation : Globals.Globals
            -> Params.Spanned (Presyntax.Equation Presyntax.Checkable)
            -> Elab (Params.Spanned (Presyntax.Equation Presyntax.Checkable))
 opEquation g (At (MkEquation f fsp ps falls rhs) sp) = do
-  ps' <- traverseEL (\m -> opPat g m) ps
+  ps' <- traverse (mo := instanceMonadCo) (\m -> opPat g m) ps
   pure (At (MkEquation f fsp ps' falls rhs) sp)
 
--- | a local definition's body: its equations, as a match
-localEqs : TK
+localEqs : Elaborators
          -> String
          -> List (Params.Spanned (Presyntax.Equation Presyntax.Checkable))
          -> Params.Span
          -> Elab Rules.Chk
-localEqs tk f eqs sp = case Clauses.desugar f Nil eqs sp of
+localEqs elab f eqs sp = case Clauses.desugar f Nil eqs sp of
   Left err -> failClauses 10 err
   Right b -> do
     seeArms (List.map EquationCovered (Clauses.unreachedEquations eqs))
-    tk.chkJ b
+    elab.check b
 
 -- (an operator in a pattern is found where the globals are in hand)
-localBody : TK
+localBody : Elaborators
           -> String
           -> List (Params.Spanned (Presyntax.Equation Presyntax.Checkable))
           -> Params.Span
           -> Elab Rules.Chk
-localBody tk f eqs sp =
-  if not (allL (\m -> not (eqnHasOp m)) eqs)
+localBody elab f eqs sp =
+  if not (List.all (\m -> not (eqnHasOp m)) eqs)
   then pure
       (MkChk (\e a -> do
-       eqs' <- traverseEL (\m -> opEquation e.globals m) eqs
-       j <- localEqs tk f eqs' sp
+       eqs' <-
+         traverse (mo := instanceMonadCo) (\m -> opEquation e.globals m) eqs
+       j <- localEqs elab f eqs' sp
        Rules.runChk j e a))
-  else localEqs tk f eqs sp
+  else localEqs elab f eqs sp
 
--- | extension: an equation's `where`: each local definition, `f : T` by
--- | its equations, in scope in those after it and in the equation's body
-localsJ : TK
-        -> List Presyntax.Declaration
-        -> Presyntax.Checkable
-        -> Elab Rules.Chk
-localsJ tk [] body = tk.chkJ body
-localsJ tk (d :: ds) body = case Params.nodeOf d of
+-- | each local definition in scope in those after it and in the
+-- | equation's body
+elabWhere : Elaborators
+          -> List Presyntax.Declaration
+          -> Presyntax.Checkable
+          -> Elab Rules.Chk
+elabWhere elab [] body = elab.check body
+elabWhere elab (d :: ds) body = case Params.nodeOf d of
   DeclEquations name _ _ tyN eqs -> do
-    ty <- tk.typJ tyN
-    b <- localBody tk name eqs (Params.spanOf d)
-    rest <- localsJ tk ds body
+    ty <- elab.typ tyN
+    b <- localBody elab name eqs (Params.spanOf d)
+    rest <- elabWhere elab ds body
     pure (Rules.localDef name ty b rest)
   _ -> unexpectedNotation (Params.spanOf d) "local definition"
 
--- | `x.y = v` in an update: `x`'s setting
 updatePath : Params.Span
            -> List (Pair String Params.Span)
            -> Rules.Chk
@@ -569,28 +536,26 @@ updatePath sp (MkPair x xsp :: rest) c = do
 updatePath sp [] c =
   failP sp 3 "an update sets a field by its name: `{ r | x = v }`"
 
-updateFieldF : TK
-             -> Params.Spanned (Presyntax.UpdateSet Presyntax.Checkable)
-             -> Elab Rules.UpdateField
-updateFieldF tk (At (SetPath path v) sp) = do
-  c <- tk.chkJ v
+elabUpdateField : Elaborators
+                -> Params.Spanned (Presyntax.UpdateSet Presyntax.Checkable)
+                -> Elab Rules.UpdateField
+elabUpdateField elab (At (SetPath path v) sp) = do
+  c <- elab.check v
   updatePath sp path c
 
--- (the names a setting has, which the name the record is bound to is
--- none of)
+-- | which the name the record is bound to is none of
 updateNames : Params.Spanned (Presyntax.UpdateSet Presyntax.Checkable)
             -> List String
 updateNames (At (SetPath path v) _) = Clauses.identsOf v Nil
 
--- Tuples: `()` and `(a, b, c)`, by the type expected, the types `Unit`
--- and `Pair (a, b) c` or their values; the builtin `Unit` and the
--- prelude's `Pair`, found by their keys
+-- Tuples: `()` and `(a, b, c)` by the type expected, the types `Unit` and
+-- `Pair (a, b) c` or their values, found by their keys.
 
 explicitArg : Presyntax.Checkable
             -> Params.Spanned (Presyntax.Arg Presyntax.Checkable)
 explicitArg c = At (ArgExplicit c) (Params.spanOf c)
 
--- (the prelude's `inferred MkUnit`: a type its uses decide)
+-- | the prelude's `inferred MkUnit`: a type its uses decide
 tupleHole : Params.Span -> Presyntax.Checkable
 tupleHole sp =
   At
@@ -602,8 +567,7 @@ tupleHole sp =
           sp))
     sp
 
--- (the parts of a tuple before its last, `rs` last first: as a tuple
--- starting where it does, or the one part)
+-- | the parts before the last, `rs` last first
 tupleFrontInf : Params.Span
               -> List Presyntax.Checkable
               -> Presyntax.Inferable
@@ -617,13 +581,12 @@ tupleFrontInf sp rs = case rs of
 inferredC : Presyntax.Inferable -> Presyntax.Checkable
 inferredC i = At (CInf i) (Params.spanOf i)
 
--- (what precedes a tuple's last part, `rs` last first: its first, or a
--- tuple of the parts before the last)
+-- | what precedes the last part, `rs` last first
 tupleFront : Params.Span -> List Presyntax.Checkable -> Presyntax.Checkable
 tupleFront sp [a] = a
 tupleFront sp rs = inferredC (tupleFrontInf sp rs)
 
--- (a tuple's types, `rs` its parts last first)
+-- | `rs` last first
 tupleTypeRev : Params.Span -> List Presyntax.Checkable -> Presyntax.Inferable
 tupleTypeRev sp [] = At (IVar "builtin.Unit") sp
 tupleTypeRev sp (z :: rs) =
@@ -633,11 +596,9 @@ tupleTypeRev sp (z :: rs) =
        [explicitArg (tupleFront sp rs), explicitArg z])
     sp
 
--- | `()` and `(a, b, c)` as types: `Unit`, `Pair (a, b) c`
 tupleTypeOf : Params.Span -> List Presyntax.Checkable -> Presyntax.Inferable
 tupleTypeOf sp cs = tupleTypeRev sp (List.reverse cs)
 
--- | `Pair _ _`: what a pair is, its parts' types to be found
 pairOfHoles : Params.Span -> Presyntax.TypeForm
 pairOfHoles sp =
   At
@@ -649,7 +610,7 @@ pairOfHoles sp =
           sp))
     sp
 
--- (a tuple's value, `rs` its parts last first)
+-- | `rs` last first
 tupleValueRev : Params.Span -> List Presyntax.Checkable -> Presyntax.Inferable
 tupleValueRev sp [] =
   At
@@ -662,218 +623,204 @@ tupleValueRev sp (z :: rs) =
     (IAnn (At (CTag "MkPair" sp [tupleFront sp rs, z]) sp) (pairOfHoles sp))
     sp
 
--- | `()` and `(a, b, c)` as values: `(MkUnit : Unit)`, `(MkPair (a, b)
--- | c : Pair _ _)`, each saying its type, as a tag alone does not
+-- | each saying its type, as a tag alone does not
 tupleValueOf : Params.Span -> List Presyntax.Checkable -> Presyntax.Inferable
 tupleValueOf sp cs = tupleValueRev sp (List.reverse cs)
 
--- (a tuple inferring, its first part `i` inferring, `rs` its parts last
--- first: the first part of the pair, `i` or the tuple before the last,
--- inferring, the last checked)
-tupleInfRev : TK
+-- | `rs` last first: the first part of the pair inferring, the last
+-- | checked
+tupleInfRev : Elaborators
             -> Params.Span
             -> Presyntax.Inferable
             -> List Presyntax.Checkable
             -> Elab Rules.Syn
-tupleInfRev tk sp i [z, a] = do
-  s <- tk.infJ i
-  r <- tk.chkJ z
-  p <- tk.typJ (pairOfHoles sp)
+tupleInfRev elab sp i [z, a] = do
+  s <- elab.infer i
+  r <- elab.check z
+  p <- elab.typ (pairOfHoles sp)
   pure (Rules.tupleSyn sp s r p)
-tupleInfRev tk sp i (z :: rs) = do
-  s <- tk.infJ (tupleFrontInf sp rs)
-  r <- tk.chkJ z
-  p <- tk.typJ (pairOfHoles sp)
+tupleInfRev elab sp i (z :: rs) = do
+  s <- elab.infer (tupleFrontInf sp rs)
+  r <- elab.check z
+  p <- elab.typ (pairOfHoles sp)
   pure (Rules.tupleSyn sp s r p)
-tupleInfRev tk sp i [] = tk.infJ i
+tupleInfRev elab sp i [] = elab.infer i
 
--- | a tuple inferring, `cs` its parts (the first looked at): a value,
--- | unless its first part is a type (`(Int, String)`, `(a, b)` of types
--- | `a`, `b`): `MkPair Int String` would be no `Pair`, whose parts are
--- | small, so it is the type
-tupleInf : TK
+-- | a value, unless its first part is a type (`(Int, String)`):
+-- | `MkPair Int String` would be no `Pair`, whose parts are small
+tupleInf : Elaborators
          -> Params.Span
          -> List Presyntax.Checkable
          -> List Presyntax.Checkable
          -> Elab Rules.Syn
-tupleInf tk sp (At (CType _) _ :: _) cs = tk.infJ (tupleTypeOf sp cs)
-tupleInf tk sp (At (CInf i) _ :: _ :: _) cs =
-  tupleInfRev tk sp i (List.reverse cs)
-tupleInf tk sp _ cs = tk.infJ (tupleValueOf sp cs)
+tupleInf elab sp (At (CType _) _ :: _) cs = elab.infer (tupleTypeOf sp cs)
+tupleInf elab sp (At (CInf i) _ :: _ :: _) cs =
+  tupleInfRev elab sp i (List.reverse cs)
+tupleInf elab sp _ cs = elab.infer (tupleValueOf sp cs)
 
--- | `~e` inferring: the type `Lazy e` of a type, else `e` delayed, `e`
--- | inferring
-lazyInf : TK -> Params.Span -> Presyntax.Checkable -> Elab Rules.Syn
-lazyInf tk sp (At (CInf i) _) = do
-  s <- tk.infJ i
+-- | the type `Lazy e` of a type, else `e` delayed
+lazyInf : Elaborators -> Params.Span -> Presyntax.Checkable -> Elab Rules.Syn
+lazyInf elab sp (At (CInf i) _) = do
+  s <- elab.infer i
   pure (Rules.lazySyn sp s)
-lazyInf tk sp c@(At (CType _) _) = do
-  j <- tk.chkJ c
+lazyInf elab sp c@(At (CType _) _) = do
+  j <- elab.check c
   pure (Rules.lazyType sp j)
-lazyInf tk sp c = tk.infJ (Presyntax.toInferable (IsCheckable c))
+lazyInf elab sp c = elab.infer (Presyntax.toInferable (IsCheckable c))
 
--- | a term that infers its type
-infF : TK -> Presyntax.Inferable -> Elab Rules.Syn
--- Variable rule
-infF tk (At (IVar x) sp) = pure (Rules.find sp x)
-infF tk (At (INotationVar x ksp said) sp) =
+elabInfer : Elaborators -> Presyntax.Inferable -> Elab Rules.Syn
+elabInfer elab (At (IVar x) sp) = pure (Rules.find sp x)
+elabInfer elab (At (INotationVar x ksp said) sp) =
   pure (Rules.findNotation sp x ksp said)
-infF tk (At (IInt i) sp) = pure (Rules.numLitSyn sp (IntNum i))
-infF tk (At (IFloat x) sp) = pure (Rules.numLitSyn sp (FracNum x))
-infF tk (At (IString s) _) = pure (Rules.litString s)
-infF tk (At (IBytes s) sp) = pure (Rules.litBytes sp s)
-infF tk (At (IPrim p) sp) = pure (Rules.findPrim sp p)
-infF tk (At (IRune c) _) = pure (Rules.litRune c)
-infF tk (At (IApp h args) whole) = do
-  s0 <- tk.infJ h
-  s <- elimAll tk (appSpan whole (Params.spanOf h)) s0 args
+elabInfer elab (At (IInt i) sp) = pure (Rules.numLitSyn sp (IntNum i))
+elabInfer elab (At (IFloat x) sp) = pure (Rules.numLitSyn sp (FracNum x))
+elabInfer elab (At (IString s) _) = pure (Rules.litString s)
+elabInfer elab (At (IBytes s) sp) = pure (Rules.litBytes sp s)
+elabInfer elab (At (IPrim p) sp) = pure (Rules.findPrim sp p)
+elabInfer elab (At (IRune c) _) = pure (Rules.litRune c)
+elabInfer elab (At (IApp h args) whole) = do
+  s0 <- elab.infer h
+  s <- elimAll elab (appSpan whole (Params.spanOf h)) s0 args
   pure (s)
-infF tk (At (IAnn n0 n1) _) = do
-  cc <- tk.chkJ n0
-  t <- tk.typJ n1
+elabInfer elab (At (IAnn n0 n1) _) = do
+  cc <- elab.check n0
+  t <- elab.typ n1
   pure (Rules.annot t cc)
-infF tk n@(At (ISpec n0 x _ v) _) = do
-  cc <- tk.chkJ v
-  s <- tk.infJ n0
+elabInfer elab n@(At (ISpec n0 x _ v) _) = do
+  cc <- elab.check v
+  s <- elab.infer n0
   pure (Rules.recordSpec (Params.spanOf n) s x cc)
-infF tk (At (IUpdate n0 fs) sp) = do
-  s <- tk.infJ n0
-  fs' <- traverseEL (\m -> updateFieldF tk m) fs
+elabInfer elab (At (IUpdate n0 fs) sp) = do
+  s <- elab.infer n0
+  fs' <- traverse (mo := instanceMonadCo) (\m -> elabUpdateField elab m) fs
   pure
       (Rules.recordUpdate
          sp
          s
          (Clauses.fresh (List.concatMap updateNames fs) "r")
          fs')
--- extension: `\(x : T) -> e` annotates the binder
-infF tk (At (IAnnLam x _ tyN body) _) = do
-  dom <- tk.typJ tyN
-  b <- tk.infJ body
+elabInfer elab (At (IAnnLam x _ tyN body) _) = do
+  dom <- elab.typ tyN
+  b <- elab.infer body
   pure (Rules.functionIntroSyn x dom b)
-infF tk (At (IInvalid code why Nothing) sp) = failP sp code why
-infF tk (At (IInvalid code why (Just note)) sp) = failNoteP sp code why note
-infF tk (At (INominal i) _) = do
-  s <- tk.infJ i
+elabInfer elab (At (IInvalid code why Nothing) sp) = failP sp code why
+elabInfer elab (At (IInvalid code why (Just note)) sp) =
+  failNoteP sp code why note
+elabInfer elab (At (INominal i) _) = do
+  s <- elab.infer i
   pure (nominalSyn s)
-infF tk (At (ILitEq x xsp eq lit) sp) = do
-  j <- tk.chkJ lit
+elabInfer elab (At (ILitEq x xsp eq lit) sp) = do
+  j <- elab.check lit
   pure (Rules.litEq sp x xsp eq j)
-infF tk (At (ILazy c) sp) = lazyInf tk sp c
-infF tk (At (ITuple cs) sp) = tupleInf tk sp cs cs
+elabInfer elab (At (ILazy c) sp) = lazyInf elab sp c
+elabInfer elab (At (ITuple cs) sp) = tupleInf elab sp cs cs
 
--- (what infers the scrutinee, as `see` sees it)
 seen : Maybe (Rules.Syn -> Rules.Syn) -> Rules.Syn -> Rules.Syn
 seen Nothing s = s
 seen (Just see) s = see s
 
--- (a `case` whose patterns compile to no matches: so said, a binding's
--- once its scrutinee is seen, a pattern that can fail said first)
-treeFailed : TK
+-- | a binding's said once its scrutinee is seen, a pattern that can fail
+-- | said first
+treeFailed : Elaborators
            -> Maybe (Rules.Syn -> Rules.Syn)
            -> Presyntax.Inferable
            -> Clauses.Err
            -> Elab Rules.Chk
-treeFailed tk Nothing scrutN err = failClauses 3 err
-treeFailed tk (Just see) scrutN err = do
-  scrut <- tk.infJ scrutN
+treeFailed elab Nothing scrutN err = failClauses 3 err
+treeFailed elab (Just see) scrutN err = do
+  scrut <- elab.infer scrutN
   pure
       (MkChk (\e a -> do
        pm <- Rules.runSyn (see scrut) e
        failClauses 3 err))
 
--- | a `case` of `casesN` on `scrutN`, as `see` sees what it infers, if
--- | given (`let p = e` refuses a pattern that can fail)
-matchF : TK
-       -> Params.Span
-       -> Maybe (Rules.Syn -> Rules.Syn)
-       -> Presyntax.Inferable
-       -> List
-         (Params.Spanned
-            (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
-       -> Elab Rules.Chk
-matchF tk sp see scrutN casesN =
+-- | `see` sees what the scrutinee infers (`let p = e` refuses a pattern
+-- | that can fail)
+elabMatch : Elaborators
+          -> Params.Span
+          -> Maybe (Rules.Syn -> Rules.Syn)
+          -> Presyntax.Inferable
+          -> List
+            (Params.Spanned
+               (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
+          -> Elab Rules.Chk
+elabMatch elab sp see scrutN casesN =
   -- (a scrutinee `(e : T)`, `e` a tag or a record, is `e` in the core,
   -- which does not say its type there: it is bound to a name, below)
-  if allL flatCaseAlt casesN && not (annotatesData scrutN)
+  if List.all flatCaseAlt casesN && not (annotatesData scrutN)
   then do
     seeArms (namedTwice Nil (tagSpans casesN))
-    scrut <- tk.infJ scrutN
-    cases <- traverseEL (\m -> doCase tk m) casesN
+    scrut <- elab.infer scrutN
+    cases <- traverse (mo := instanceMonadCo) (\m -> doCase elab m) casesN
     pure
         (Rules.sumElim
            sp
            (seen see scrut)
            (tagSpans casesN)
            (Dict.fromList cases))
-  -- extension: nested patterns, literals, a name for the whole value,
-  -- compiled into the flat matches above, on a name for the scrutinee,
-  -- bound once
+  -- nested patterns, literals, a name for the whole value: compiled into
+  -- the flat matches above, on a name for the scrutinee, bound once
   else case Clauses.caseTree sp casesN of
-    Left err -> treeFailed tk see scrutN err
+    Left err -> treeFailed elab see scrutN err
     Right r -> do
       seeArms
           (List.map
              (\sp -> ArmCovered sp coveredAbove)
              (Clauses.unreachedAlts casesN))
-      scrut <- tk.infJ scrutN
-      body <- tk.chkJ r.tree
+      scrut <- elab.infer scrutN
+      body <- elab.check r.tree
       pure (Rules.caseLet r.scrutinee (seen see scrut) body)
 
--- | a term checked against a type, as written (no implicit lambdas
--- | around it)
-rawF : TK -> Presyntax.Checkable -> Elab Rules.Chk
--- Introduction rules
-rawF tk n@(At (CLam x _ body) _) = do
-  b <- recoveringChk (tk.chkJ body)
+elabCheckAsWritten : Elaborators -> Presyntax.Checkable -> Elab Rules.Chk
+elabCheckAsWritten elab n@(At (CLam x _ body) _) = do
+  b <- recoveringChk (elab.check body)
   pure (Rules.functionIntro (Params.spanOf n) x b)
--- extension: `\(x : T) -> e` annotates the binder
-rawF tk n@(At (CAnnLam x _ tyN body) _) = do
-  dom <- tk.typJ tyN
-  b <- tk.chkJ body
+elabCheckAsWritten elab n@(At (CAnnLam x _ tyN body) _) = do
+  dom <- elab.typ tyN
+  b <- elab.check body
   pure (Rules.functionIntroAnn (Params.spanOf n) x dom b)
--- extension: `{x} => e` names an implicit argument
-rawF tk n@(At (CImplicitLam x _ body) _) = do
-  b <- recoveringChk (tk.chkJ body)
+elabCheckAsWritten elab n@(At (CImplicitLam x _ body) _) = do
+  b <- recoveringChk (elab.check body)
   pure (Rules.functionIntroImplicit (Params.spanOf n) x b)
-rawF tk n@(At (CTag x tsp args) _) = do
-  argv <- traverseEL (\m -> argumentF tk m) args
+elabCheckAsWritten elab n@(At (CTag x tsp args) _) = do
+  argv <- traverse (mo := instanceMonadCo) (\m -> elabArgument elab m) args
   pure (Rules.sumIntro (Params.spanOf n) tsp x argv)
-rawF tk (At (CStruct fields) sp) = do
-  fieldSettings <- traverseEL (\m -> fieldSetF tk m) fields
+elabCheckAsWritten elab (At (CStruct fields) sp) = do
+  fieldSettings <-
+    traverse (mo := instanceMonadCo) (\m -> elabFieldSet elab m) fields
   pure (Rules.recordIntro sp fieldSettings)
-rawF tk (At (CMatch scrutN casesN) sp) =
+elabCheckAsWritten elab (At (CMatch scrutN casesN) sp) =
   -- (an operator in a pattern is found where the globals are in hand)
-  if not (allL (\m -> not (altHasOp m)) casesN)
+  if not (List.all (\m -> not (altHasOp m)) casesN)
   then pure
       (MkChk (\e a -> do
-       casesN' <- traverseEL (\m -> opAlt e.globals m) casesN
-       j <- tk.chkJ (At (CMatch scrutN casesN') sp)
+       casesN' <-
+         traverse (mo := instanceMonadCo) (\m -> opAlt e.globals m) casesN
+       j <- elab.check (At (CMatch scrutN casesN') sp)
        Rules.runChk j e a))
-  else matchF tk sp Nothing scrutN casesN
--- extension: `let x = e in e'`, `e` inferring (`let x : T = e` if it
--- does not), bound once by a beta-redex; `let p = e in e'`, a `case` of
--- one alternative, whose pattern must not fail to match
-rawF tk (At (CLetIn rhsN alt0) sp) = case alt0 of
+  else elabMatch elab sp Nothing scrutN casesN
+-- `let x = e in e'` is bound once by a beta-redex; `let p = e in e'` is
+-- a `case` of one alternative, whose pattern must not fail to match
+elabCheckAsWritten elab (At (CLetIn rhsN alt0) sp) = case alt0 of
   At (MkAlt (At (PatVar x) _) Nothing bodyN) _ -> do
-    rhs <- tk.infJ rhsN
-    body <- recoveringChk (tk.chkJ bodyN)
+    rhs <- elab.infer rhsN
+    body <- recoveringChk (elab.check bodyN)
     pure (Rules.caseLet x rhs body)
   At (MkAlt p _ _) _ ->
     if altHasOp alt0
     then pure
         (MkChk (\e a -> do
          alt1 <- opAlt e.globals alt0
-         j <- tk.chkJ (At (CLetIn rhsN alt1) sp)
+         j <- elab.check (At (CLetIn rhsN alt1) sp)
          Rules.runChk j e a))
-    else matchF tk sp (Just (Rules.bindingSyn p)) rhsN [alt0]
--- extension: an equation's body and its local definitions (`where`)
-rawF tk (At (CLocal bodyN defs) sp) = do
-  localsJ tk defs bodyN
-rawF tk (At CAbandon sp) = pure (Rules.abandonChk sp)
-rawF tk (At (CNominal c) _) = do
-  j <- tk.rawJ c
+    else elabMatch elab sp (Just (Rules.bindingSyn p)) rhsN [alt0]
+elabCheckAsWritten elab (At (CLocal bodyN defs) sp) = do
+  elabWhere elab defs bodyN
+elabCheckAsWritten elab (At CAbandon sp) = pure (Rules.abandonChk sp)
+elabCheckAsWritten elab (At (CNominal c) _) = do
+  j <- elab.checkAsWritten c
   pure (nominalChk j)
-rawF tk n = tk.chkJ n
+elabCheckAsWritten elab n = elab.check n
 
 chkHeadOf : Presyntax.Inferable -> Rules.Syn -> Rules.Chk
 chkHeadOf n j = case (Presyntax.infSpineOf (Presyntax.unNominal n)).head of
@@ -881,7 +828,7 @@ chkHeadOf n j = case (Presyntax.infSpineOf (Presyntax.unNominal n)).head of
     Rules.autoRec (Params.spanOf n) x (Rules.apply (Params.spanOf n) j)
   _ -> Rules.apply (Params.spanOf n) j
 
--- | a number literal, which the type it is checked at decides
+-- | the type it is checked at decides
 literalOf : Presyntax.Inferable -> Maybe Rules.NumLit
 literalOf (At (IInt k) _) = Just (IntNum k)
 literalOf (At (IFloat x) _) = Just (FracNum x)
@@ -891,15 +838,14 @@ nominalInf : Presyntax.Inferable -> Bool
 nominalInf (At (INominal _) _) = True
 nominalInf _ = False
 
--- (an application whose arguments are each explicit, `f a b`: its head
--- and arguments)
 explicitApp : Presyntax.Inferable
             -> Maybe
               (Pair
                  Presyntax.Inferable
                  (List (Params.Spanned (Presyntax.Arg Presyntax.Checkable))))
 explicitApp (At (IApp h args) _) =
-  if not (List.null args) && allL isExplicitArg args then Just (MkPair h args)
+  if not (List.null args) && List.all isExplicitArg args
+  then Just (MkPair h args)
   else Nothing
   where
   isExplicitArg : Params.Spanned (Presyntax.Arg Presyntax.Checkable) -> Bool
@@ -907,27 +853,24 @@ explicitApp (At (IApp h args) _) =
   isExplicitArg _ = False
 explicitApp _ = Nothing
 
--- (an explicit argument, its check, as `elimF` makes it)
-explicitArgChk : TK
+explicitArgChk : Elaborators
                -> Params.Spanned (Presyntax.Arg Presyntax.Checkable)
                -> Elab (Pair (Pair Presyntax.Checkable Params.Span) Rules.Chk)
-explicitArgChk tk (At (ArgExplicit c) sp) = do
-  a <- argumentF tk c
+explicitArgChk elab (At (ArgExplicit c) sp) = do
+  a <- elabArgument elab c
   pure (MkPair (MkPair c sp) a)
-explicitArgChk tk (At _ sp) =
+explicitArgChk elab (At _ sp) =
   failP sp 0 "an explicit argument was expected here"
 
--- | an application of explicit arguments checked at a type: the type
--- | said before the arguments are elaborated (`Rules.applyResultFirst`),
--- | each argument as `elimF` elaborates it
-appChk : TK
+-- | the type said before the arguments are elaborated
+appChk : Elaborators
        -> Presyntax.Inferable
        -> Presyntax.Inferable
        -> List (Params.Spanned (Presyntax.Arg Presyntax.Checkable))
        -> Elab Rules.Chk
-appChk tk i h args = do
-  s0 <- tk.infJ h
-  argChks <- traverseEL (\a -> explicitArgChk tk a) args
+appChk elab i h args = do
+  s0 <- elab.infer h
+  argChks <- traverse (mo := instanceMonadCo) (\a -> explicitArgChk elab a) args
   pure
       (headRec
          (Rules.applyResultFirst
@@ -970,10 +913,10 @@ appChk tk i h args = do
          a)
       rest
 
--- | a term that infers its type, checked against one: a literal by that
--- | type (`5` at `Int32` is an `Int32`), any other by its own
-chkInf : TK -> Presyntax.Inferable -> Elab Rules.Chk
-chkInf tk i = case literalOf (Presyntax.unNominal i) of
+-- | a literal by the type it is checked at (`5` at `Int32` is an
+-- | `Int32`), any other by its own
+chkInf : Elaborators -> Presyntax.Inferable -> Elab Rules.Chk
+chkInf elab i = case literalOf (Presyntax.unNominal i) of
   Just lit ->
     pure
       (Rules.implicitLams
@@ -983,42 +926,41 @@ chkInf tk i = case literalOf (Presyntax.unNominal i) of
              else Rules.numLitChk (Params.spanOf i) lit)))
   Nothing -> case explicitApp (Presyntax.unNominal i) of
     Just (MkPair h args) -> do
-      j <- appChk tk i h args
+      j <- appChk elab i h args
       pure (Rules.implicitLams (Rules.unnamed j))
     Nothing -> do
-      s <- tk.infJ i
+      s <- elab.infer i
       pure (Rules.implicitLams (Rules.unnamed (chkHeadOf i s)))
 
--- | a type as a term, of a universe: a record type too large for it says
--- | which field is
-typeChk : TK -> Params.Span -> Presyntax.TypeForm -> Elab Rules.Chk
-typeChk tk sp (At (TSig fields) _) = do
-  fieldDecls <- traverseEL (\m -> fieldDeclF tk m) fields
+-- | a record type too large for the universe says which field is
+typeChk : Elaborators -> Params.Span -> Presyntax.TypeForm -> Elab Rules.Chk
+typeChk elab sp (At (TSig fields) _) = do
+  fieldDecls <-
+    traverse (mo := instanceMonadCo) (\m -> elabFieldDecl elab m) fields
   pure (Rules.recordTypeIntro sp fieldDecls)
-typeChk tk sp t = do
-  a <- tk.typJ t
+typeChk elab sp t = do
+  a <- elab.typ t
   pure (Rules.universeIntro sp a)
 
 markedIf : Bool -> Rules.Chk -> Rules.Chk
 markedIf True j = nominalChk j
 markedIf False j = j
 
--- (a tuple's value as a tag, `rs` its parts last first: `MkPair (a, b)
--- c`, its parts checked at the pair's, or `()` saying it is a `Unit`)
+-- | `rs` last first
 tuplePartsRev : Params.Span -> List Presyntax.Checkable -> Presyntax.Checkable
 tuplePartsRev sp (z :: rs) = At (CTag "MkPair" sp [tupleFront sp rs, z]) sp
 tuplePartsRev sp [] = inferredC (tupleValueRev sp Nil)
 
--- | a tuple checked: by the type expected, the type, the value at a
--- | `Pair A B` its parts checked at `A` and `B`, or the value inferring
-tupleChkF : TK
-          -> Bool
-          -> Params.Span
-          -> List Presyntax.Checkable
-          -> Elab Rules.Chk
-tupleChkF tk nominal sp cs = do
-  t <- tk.infJ (tupleTypeOf sp cs)
-  v <- tupleInf tk sp cs cs
+-- | by the type expected: the type, the value at a `Pair A B` its parts
+-- | checked at `A` and `B`, or the value inferring
+elabTupleChk : Elaborators
+             -> Bool
+             -> Params.Span
+             -> List Presyntax.Checkable
+             -> Elab Rules.Chk
+elabTupleChk elab nominal sp cs = do
+  t <- elab.infer (tupleTypeOf sp cs)
+  v <- tupleInf elab sp cs cs
   pure
       (Rules.implicitLams
          (Rules.unnamed
@@ -1028,27 +970,28 @@ tupleChkF tk nominal sp cs = do
                   sp
                   t
                   (MkChk (\e a -> do
-                   j <- tk.rawJ (tuplePartsRev sp (List.reverse cs))
+                   j <- elab.checkAsWritten (tuplePartsRev sp (List.reverse cs))
                    Rules.runChk j e a))
                   v))))
 
--- (the parts of a tuple, if it is one)
 tupleOperand : Presyntax.Inferable
              -> Maybe (Pair Params.Span (List Presyntax.Checkable))
 tupleOperand (At (ITuple cs) sp) = Just (MkPair sp cs)
 tupleOperand _ = Nothing
 
--- (what `~e` delays, if it is one)
 lazyOperand : Presyntax.Inferable -> Maybe Presyntax.Checkable
 lazyOperand (At (ILazy c) _) = Just c
 lazyOperand _ = Nothing
 
--- | `~e` checked: by the type expected, delayed or the type `Lazy e`, or
--- | else as it infers (in descriptive position, its result marked
--- | nominal, as any term's that does not pass it on)
-lazyChkF : TK -> Bool -> Params.Span -> Presyntax.Checkable -> Elab Rules.Chk
-lazyChkF tk nominal sp c = do
-  j <- recoveringChk (tk.chkJ c)
+-- | by the type expected, delayed or the type `Lazy e`, or else as it
+-- | infers
+elabLazyChk : Elaborators
+            -> Bool
+            -> Params.Span
+            -> Presyntax.Checkable
+            -> Elab Rules.Chk
+elabLazyChk elab nominal sp c = do
+  j <- recoveringChk (elab.check c)
   pure
       (Rules.implicitLams
          (Rules.unnamed
@@ -1058,72 +1001,69 @@ lazyChkF tk nominal sp c = do
                   sp
                   j
                   (MkSyn (\e -> do
-                   s <- lazyInf tk sp c
+                   s <- lazyInf elab sp c
                    Rules.runSyn s e))))))
 
--- | a term checked against a type, the implicit lambdas around it
--- | inserted (`{x} => e` binds the implicit argument itself)
-chkF : TK -> Presyntax.Checkable -> Elab Rules.Chk
-chkF tk (At (CInf i) _) = case lazyOperand (Presyntax.unNominal i) of
-  Just c -> lazyChkF tk (nominalInf i) (Params.spanOf i) c
+-- | `{x} => e` binds the implicit argument itself
+elabCheck : Elaborators -> Presyntax.Checkable -> Elab Rules.Chk
+elabCheck elab (At (CInf i) _) = case lazyOperand (Presyntax.unNominal i) of
+  Just c -> elabLazyChk elab (nominalInf i) (Params.spanOf i) c
   Nothing -> case tupleOperand (Presyntax.unNominal i) of
-    Just (MkPair sp cs) -> tupleChkF tk (nominalInf i) sp cs
-    Nothing -> chkInf tk i
-chkF tk (At (CType t) sp) = typeChk tk sp t
-chkF tk n = do
-  j <- tk.rawJ n
-  -- (a definition's own implicit binders are named through the
-  -- lambdas it begins with; under anything else, name-free)
+    Just (MkPair sp cs) -> elabTupleChk elab (nominalInf i) sp cs
+    Nothing -> chkInf elab i
+elabCheck elab (At (CType t) sp) = typeChk elab sp t
+elabCheck elab n = do
+  j <- elab.checkAsWritten n
+  -- a definition's own implicit binders are named through the lambdas it
+  -- begins with; under anything else, name-free
   pure
       (if implicitLambda n then j
        else if explicitLambda n then Rules.implicitLams j
        else Rules.implicitLams (Rules.unnamed j))
 
-typF : TK -> Presyntax.TypeForm -> Elab Rules.Typ
-typF tk (At (TPi b codN) _) = do
-  dom <- binderF tk b
-  cod <- tk.typJ codN
+elabTyp : Elaborators -> Presyntax.TypeForm -> Elab Rules.Typ
+elabTyp elab (At (TPi b codN) _) = do
+  dom <- elabBinder elab b
+  cod <- elab.typ codN
   pure (Rules.functionFormation dom cod)
-typF tk (At (TSig fields) sp) = do
-  fieldDecls <- traverseEL (\m -> fieldDeclF tk m) fields
+elabTyp elab (At (TSig fields) sp) = do
+  fieldDecls <-
+    traverse (mo := instanceMonadCo) (\m -> elabFieldDecl elab m) fields
   pure (Rules.recordFormation fieldDecls)
-typF tk (At (TSum variantNs) sp) = do
-  variants <- traverseEL (\m -> variantF tk m) variantNs
+elabTyp elab (At (TSum variantNs) sp) = do
+  variants <-
+    traverse (mo := instanceMonadCo) (\m -> elabVariant elab m) variantNs
   pure (Rules.sumFormation (Dict.fromList variants))
-typF tk (At TType _) = pure (Rules.universeFormation SmallU)
-typF tk (At TInt _) = pure (Rules.primInt)
-typF tk (At TFloat _) = pure (Rules.primFloat)
-typF tk (At TString _) = pure (Rules.primString)
-typF tk (At TRune _) = pure (Rules.primRune)
-typF tk (At (TFixed w) _) = pure (Rules.primFixed w)
-typF tk (At (TArray a0) _) = do
-  a <- tk.typJ a0
+elabTyp elab (At TType _) = pure (Rules.universeFormation SmallU)
+elabTyp elab (At TInt _) = pure (Rules.primInt)
+elabTyp elab (At TFloat _) = pure (Rules.primFloat)
+elabTyp elab (At TString _) = pure (Rules.primString)
+elabTyp elab (At TRune _) = pure (Rules.primRune)
+elabTyp elab (At (TFixed w) _) = pure (Rules.primFixed w)
+elabTyp elab (At (TArray a0) _) = do
+  a <- elab.typ a0
   pure (Rules.primArray a)
-typF tk (At (TInf i) sp) = case tupleOperand (Presyntax.unNominal i) of
-  -- (a tuple where a type is: checked at the universe)
+elabTyp elab (At (TInf i) sp) = case tupleOperand (Presyntax.unNominal i) of
   Just (MkPair isp cs) -> do
-    j <- tupleChkF tk (nominalInf i) isp cs
+    j <- elabTupleChk elab (nominalInf i) isp cs
     pure (Rules.universeElim SmallU j)
   Nothing -> do
-    s <- tk.infJ i
+    s <- elab.infer i
     pure (Rules.universeElimSyn sp s)
-typF tk (At (TChk ch) _) = do
-  j <- tk.rawJ ch
+elabTyp elab (At (TChk ch) _) = do
+  j <- elab.checkAsWritten ch
   pure (Rules.universeElim LargeU j)
-typF tk (At (TNominal t) _) = do
-  a <- tk.typJ t
+elabTyp elab (At (TNominal t) _) = do
+  a <- elab.typ t
   pure (nominalTyp a)
 
-tk : TK
-tk =
-  { infJ = \n -> infF tk n
-  , chkJ = \n -> chkF tk n
-  , rawJ = \n -> rawF tk n
-  , typJ = \n -> typF tk n
+elab : Elaborators
+elab =
+  { infer = \n -> elabInfer elab n
+  , check = \n -> elabCheck elab n
+  , checkAsWritten = \n -> elabCheckAsWritten elab n
+  , typ = \n -> elabTyp elab n
   }
-
--- Declarations
---------------------------------------------------------------------------------
 
 type ArgBinding =
   { span : Params.Span
@@ -1143,10 +1083,10 @@ mkArgBinding span name typ implicit =
 argBinding : Params.Spanned (Presyntax.Param Presyntax.TypeForm)
            -> Elab ArgBinding
 argBinding (At (ExplicitParam x _ t) sp) = do
-  a <- tk.typJ (Presyntax.markType N t)
+  a <- elab.typ (Presyntax.markType N t)
   pure (mkArgBinding sp x a Expl)
 argBinding (At (ImplicitParam x _ t) sp) = do
-  a <- tk.typJ (Presyntax.markType N t)
+  a <- elab.typ (Presyntax.markType N t)
   pure (mkArgBinding sp x a Impl)
 
 withOne : ArgBinding -> Pair Rules.Typ Rules.Chk -> Pair Rules.Typ Rules.Chk
@@ -1169,22 +1109,22 @@ withArgs : List ArgBinding
 withArgs [] base = base
 withArgs (ab :: rest) base = withOne ab (withArgs rest base)
 
-type DeclJ = { name : String, ty : Rules.Typ, tm : Rules.Chk, prim : Bool }
+type DeclJudgment =
+  { name : String, ty : Rules.Typ, tm : Rules.Chk, prim : Bool }
 
-mkDeclJ : String -> Rules.Typ -> Rules.Chk -> Bool -> DeclJ
-mkDeclJ name ty tm prim = { name = name, ty = ty, tm = tm, prim = prim }
+mkDeclJudgment : String -> Rules.Typ -> Rules.Chk -> Bool -> DeclJudgment
+mkDeclJudgment name ty tm prim = { name = name, ty = ty, tm = tm, prim = prim }
 
-declOfParts : String -> Pair Rules.Typ Rules.Chk -> Bool -> Elab DeclJ
-declOfParts name (MkPair ty tm) prim = pure (mkDeclJ name ty tm prim)
+declOfParts : String -> Pair Rules.Typ Rules.Chk -> Bool -> Elab DeclJudgment
+declOfParts name (MkPair ty tm) prim = pure (mkDeclJudgment name ty tm prim)
 
--- | `theory T a where` and its fields
-theoryD : String
-        -> List (Params.Spanned (Presyntax.Param Presyntax.TypeForm))
-        -> Presyntax.Checkable
-        -> Elab DeclJ
-theoryD name params bodyN = do
-  args <- traverseEL (\m -> argBinding m) params
-  body <- tk.chkJ (Presyntax.markTerm De bodyN)
+theoryDecl : String
+           -> List (Params.Spanned (Presyntax.Param Presyntax.TypeForm))
+           -> Presyntax.Checkable
+           -> Elab DeclJudgment
+theoryDecl name params bodyN = do
+  args <- traverse (mo := instanceMonadCo) (\m -> argBinding m) params
+  body <- elab.check (Presyntax.markTerm De bodyN)
   declOfParts
       name
       (withArgs args (MkPair (MkTyp (\e -> pure (Memoed.univ LargeU))) body))
@@ -1196,17 +1136,16 @@ explicitNames (ab :: rest) =
   if not (Params.eqPlicity ab.implicit Expl) then explicitNames rest
   else ab.name :: explicitNames rest
 
--- | `data T a = ...`, `type T a = ...`: a definition with named
--- | arguments, its type and its body
-defineD : String
-        -> List (Params.Spanned (Presyntax.Param Presyntax.TypeForm))
-        -> Presyntax.TypeForm
-        -> Presyntax.Checkable
-        -> Elab DeclJ
-defineD name params tyN bodyN = do
-  args <- traverseEL (\m -> argBinding m) params
-  returnTyp <- tk.typJ (Presyntax.markType N tyN)
-  body <- tk.chkJ (Presyntax.markTerm De bodyN)
+-- | `data T a = ...`, `type T a = ...`
+defineDecl : String
+           -> List (Params.Spanned (Presyntax.Param Presyntax.TypeForm))
+           -> Presyntax.TypeForm
+           -> Presyntax.Checkable
+           -> Elab DeclJudgment
+defineDecl name params tyN bodyN = do
+  args <- traverse (mo := instanceMonadCo) (\m -> argBinding m) params
+  returnTyp <- elab.typ (Presyntax.markType N tyN)
+  body <- elab.check (Presyntax.markTerm De bodyN)
   declOfParts name (withArgs args (MkPair returnTyp body)) False
 
 equationsBody : String
@@ -1219,67 +1158,58 @@ equationsBody name args eqs sp = do
     Left err -> failClauses 10 err
     Right b -> pure b
   seeArms (List.map EquationCovered (Clauses.unreachedEquations eqs))
-  -- (in descriptive position as the clause compiler made it)
-  tk.chkJ (Presyntax.markTerm De bodyN)
+  -- in descriptive position as the clause compiler made it
+  elab.check (Presyntax.markTerm De bodyN)
 
--- | a definition by equations, `f : T` and `f p ... = e`; `sp`, from the
--- | type to the last equation
-equationsD : String
-           -> Presyntax.TypeForm
-           -> List (Params.Spanned (Presyntax.Equation Presyntax.Checkable))
-           -> Params.Span
-           -> Elab DeclJ
-equationsD name tyN eqs sp = do
+-- | `sp` from the type to the last equation
+equationsDecl : String
+              -> Presyntax.TypeForm
+              -> List (Params.Spanned (Presyntax.Equation Presyntax.Checkable))
+              -> Params.Span
+              -> Elab DeclJudgment
+equationsDecl name tyN eqs sp = do
   body <-
-    if not (allL (\m -> not (eqnHasOp m)) eqs)
+    if not (List.all (\m -> not (eqnHasOp m)) eqs)
     then pure
         (MkChk (\e a -> do
-         eqs' <- traverseEL (\m -> opEquation e.globals m) eqs
+         eqs' <-
+           traverse (mo := instanceMonadCo) (\m -> opEquation e.globals m) eqs
          j <- equationsBody name Nil eqs' sp
          Rules.runChk j e a))
     else equationsBody name Nil eqs sp
-  returnTyp <- tk.typJ (Presyntax.markType N tyN)
+  returnTyp <- elab.typ (Presyntax.markType N tyN)
   declOfParts name (withArgs Nil (MkPair returnTyp body)) False
 
--- (a primitive's body: the one of its name; none, of a name the runtime
--- has not, which `primKnown` says)
 primStx : String -> Syntax.Tm
 primStx x = maybe SOpaque SPrim (libraryPrimOf x)
 
-declJ : Presyntax.Declaration -> Elab DeclJ
-declJ (At (DeclTheory name _ params bodyN) _) = theoryD name params bodyN
-declJ (At (DeclDefine name _ params tyN bodyN) _) =
-  defineD name params tyN bodyN
-declJ d@(At (DeclEquations name _ _ tyN eqs) _) =
-  equationsD
+declJudgment : Presyntax.Declaration -> Elab DeclJudgment
+declJudgment (At (DeclTheory name _ params bodyN) _) =
+  theoryDecl name params bodyN
+declJudgment (At (DeclDefine name _ params tyN bodyN) _) =
+  defineDecl name params tyN bodyN
+declJudgment d@(At (DeclEquations name _ _ tyN eqs) _) =
+  equationsDecl
     name
     tyN
     eqs
     { start = (Params.spanOf tyN).start, end = (Params.spanOf d).end }
--- extension: `primitive name : T`, implemented by the runtime
-declJ (At (DeclPrimitive x _ tyN) _) = do
-  ty <- tk.typJ (Presyntax.markType N tyN)
+declJudgment (At (DeclPrimitive x _ tyN) _) = do
+  ty <- elab.typ (Presyntax.markType N tyN)
   pure
-      (mkDeclJ
+      (mkDeclJudgment
          x
          ty
          (MkChk (\e a -> pure { stx = primStx x, val = \u -> Nom VOpaque }))
          True)
-declJ d = unexpectedNotation (Params.spanOf d) "top-level declaration"
+declJudgment d = unexpectedNotation (Params.spanOf d) "top-level declaration"
 
--- Elaborating one declaration
---------------------------------------------------------------------------------
-
--- | fail, if errors were recovered from (they are reported, this is not)
+-- | the errors recovered from are reported, this is not
 recoveredCheck : Elab Unit
 recoveredCheck = do
   ds <- gets (\c -> c.recovered)
   if List.length ds == 0 then pure MkUnit
   else failElsewhere Params.noSpan "errors recovered from"
-
-anyL : {a : Type} -> (a -> Bool) -> List a -> Bool
-anyL p [] = False
-anyL p (x :: xs) = p x || anyL p xs
 
 unsolvedPoisoned : Value.MetaCtx -> Int -> Bool
 unsolvedPoisoned mc m = case OrdMap.lookup mc m of
@@ -1294,41 +1224,30 @@ poisonedLeft : Elab Unit
 poisonedLeft = do
   ps <- gets (\c -> c.poisoned)
   mc <- gets (\c -> c.metas)
-  if anyL (\m -> unsolvedPoisoned mc m) (OrdMap.keys ps)
+  if List.any (\m -> unsolvedPoisoned mc m) (OrdMap.keys ps)
   then failElsewhere
       Params.noSpan
       "an implicit argument an error kept from being inferred"
   else pure MkUnit
 
-appendM : {a : Type} -> List a -> List a -> List a
-appendM [] ys = ys
-appendM (x :: xs) ys = x :: appendM xs ys
-
-concatMapM : {a b : Type} -> (a -> List b) -> List a -> List b
-concatMapM f [] = Nil
-concatMapM f (x :: xs) = appendM (f x) (concatMapM f xs)
-
 spineVals : Value.Spine Value.V -> List Value.V
 spineVals SpId = Nil
-spineVals (SpApp sp e) = appendM (spineVals sp) [e]
+spineVals (SpApp sp e) = List.append (spineVals sp) [e]
 spineVals (SpProj sp _) = spineVals sp
-spineVals (SpSpec sp _ e) = appendM (spineVals sp) [e]
+spineVals (SpSpec sp _ e) = List.append (spineVals sp) [e]
 
 headMeta : Value.Head -> List Int
 headMeta (HMeta m) = [m]
 headMeta _ = Nil
 
--- | the metavariables not yet solved in a value: at its head, or in
--- | its spine's arguments
+-- | at its head, or in its spine's arguments
 metasInV : Value.MetaCtx -> Value.V -> List Int
 metasInV mc v = case Value.forceEl mc v of
   VNeu h sp ty expansion desc ->
-    appendM (headMeta h) (concatMapM (\v2 -> metasInV mc v2) (spineVals sp))
+    List.append
+      (headMeta h)
+      (List.concatMap (\v2 -> metasInV mc v2) (spineVals sp))
   _ -> Nil
-
-nubInt : List Int -> List Int
-nubInt [] = Nil
-nubInt (x :: xs) = x :: nubInt (List.keepIf (\y -> not (y == x)) xs)
 
 shownV : Globals.Globals
        -> Value.MetaCtx
@@ -1346,7 +1265,7 @@ shownV g mc cs v =
 
 aboutMeta : Value.MetaCtx -> Postponed -> Maybe Value.MetaEntry
 aboutMeta mc p = case List.head
-    (nubInt (appendM (metasInV mc p.left) (metasInV mc p.right))) of
+    (List.unique (List.append (metasInV mc p.left) (metasInV mc p.right))) of
   Just m -> OrdMap.lookup mc m
   Nothing -> Nothing
 
@@ -1458,7 +1377,6 @@ mkElaborated name key prim isInstance entry failed =
   , failed = failed
   }
 
--- | the entry a definition is stored as, from its core syntax alone
 entryFor : Globals.Globals
          -> String
          -> Bool
@@ -1518,9 +1436,8 @@ bodyEnv gSelf k name aval =
        aval
        (emptyElabEnvFor Rules.evidenceSearch gSelf k).scope)
 
--- (a failure, reported where it comes from: no diagnostic's code)
-elsewhereD : Diag -> Diag
-elsewhereD d =
+reportedElsewhereDiag : Diag -> Diag
+reportedElsewhereDiag d =
   { code = 0 - 1
   , severity = d.severity
   , msg = d.msg
@@ -1528,16 +1445,16 @@ elsewhereD d =
   , note = d.note
   }
 
--- (a body checked at a type that did not elaborate fails of that, not of
--- its own: its error is reported where the type is)
+-- | a body checked at a type that did not elaborate fails of that, not of
+-- | its own: its error is reported where the type is
 failedAt : Value.Ty -> Diag -> Elab Memoed.El
 failedAt aval d = do
   blocked <- Meta.blockedTy aval
-  throwE (if blocked then elsewhereD d else d)
+  throwE (if blocked then reportedElsewhereDiag d else d)
 
 -- | the whole body phase: checked, settled, zonk-ready
 bodyPhase : Params.Span
-          -> DeclJ
+          -> DeclJudgment
           -> Globals.Globals
           -> String
           -> Value.Ty
@@ -1556,12 +1473,12 @@ bodyPhase dsp d gSelf k aval = do
   checkUnsolved unsolved
   pure t
 
-keyOf : (String -> String) -> DeclJ -> String
+keyOf : (String -> String) -> DeclJudgment -> String
 keyOf key d = if d.prim then d.name else key d.name
 
 elabOut : (String -> String)
         -> Globals.Globals
-        -> DeclJ
+        -> DeclJudgment
         -> Bool
         -> Syntax.Ty
         -> Value.MetaCtx
@@ -1576,8 +1493,8 @@ elabOut key g d isInstance tyStx mc (Left failed) =
        isInstance
        (errEntry g (keyOf key d) tyStx)
        (Just failed))
--- (the definition, local 0, before zonking as well: a metavariable read
--- back applied to it is applied to a local, its solution taken whole)
+-- the definition as local 0 before zonking as well: a metavariable read
+-- back applied to it is applied to a local, its solution taken whole
 elabOut key g d isInstance tyStx mc (Right t) =
   pure
     (mkElaborated
@@ -1595,13 +1512,11 @@ elabOut key g d isInstance tyStx mc (Right t) =
              (Unify.zonkEl mc (selfAsLocal (keyOf key d) t.stx))))
        Nothing)
 
--- (those said when one is not there: the fixed-width types' go without
--- saying, by the rule that names them)
+-- the fixed-width types' go without saying, by the rule that names them
 basicPrimNames : List String
 basicPrimNames = List.map primName basicPrims
 
--- | a primitive is one the runtime has
-primKnown : Params.Span -> DeclJ -> Elab Unit
+primKnown : Params.Span -> DeclJudgment -> Elab Unit
 primKnown sp d =
   if d.prim && maybe True (\_ -> False) (libraryPrimOf d.name)
   then failWith
@@ -1622,7 +1537,6 @@ instanceTypeAt (At (DeclEquations _ _ AsInstance tyN _) _) =
   Just (Params.spanOf tyN)
 instanceTypeAt _ = Nothing
 
--- | whether a declaration declares an instance
 declaresInstance : Presyntax.Declaration -> Bool
 declaresInstance n = case instanceTypeAt n of
   Just _ -> True
@@ -1632,9 +1546,8 @@ declaresInstance n = case instanceTypeAt n of
 -- | binders are outside it
 type ImplicitBound = { name : String, level : Int }
 
--- (an implicit argument the instance is of no type by: a search, which
--- solves it by unifying what the instance is an instance of with the
--- type wanted, could not)
+-- | a search, which solves it by unifying what the instance is an
+-- | instance of with the type wanted, could not
 unsolvedImplicit : Params.Span -> String -> Elab Unit
 unsolvedImplicit sp x =
   failWithNote
@@ -1689,7 +1602,6 @@ searchedInstance sp implicits depth (SFunction _ _ (AbsConst cod) _ _) =
 searchedInstance sp implicits depth conclusion =
   everyImplicitIn sp depth conclusion (List.reverse implicits)
 
--- | an instance is of a type a search can find it by
 instanceType : Maybe Params.Span -> Memoed.Ty -> Elab Unit
 instanceType (Just sp) ty =
   searchedInstance sp Nil 0 (SurfacePrint.unIsTy ty.stx)
@@ -1698,7 +1610,7 @@ instanceType Nothing ty = pure MkUnit
 elabBody : (String -> String)
          -> Globals.Globals
          -> Presyntax.Declaration
-         -> DeclJ
+         -> DeclJudgment
          -> Memoed.Ty
          -> Elab Elaborated
 elabBody key g n d a = do
@@ -1716,36 +1628,34 @@ elabBody key g n d a = do
                 Value.reflect
                   (HGlobal (keyOf key d))
                   (\u -> SpId)
-                  (\u -> Memoed.tyN a)
+                  (\u -> Memoed.typeValueOf a)
                   Nothing
-            , type_ = Memoed.tyN a
+            , type_ = Memoed.typeValueOf a
             }
             g)
          (keyOf key d)
-         (Memoed.tyN a))
+         (Memoed.typeValueOf a))
   modify (setSelfKey Nothing)
   primKnown (Params.spanOf n) d
   mc <- gets (\c -> c.metas)
   elabOut key g d (declaresInstance n) (Unify.zonkTy mc a.stx) mc body
 
--- | Elaborate one declaration.  A definition whose type elaborates and
--- | whose body does not is a definition still, `failed`: an error hole
--- | of its type.
+-- | A definition whose type elaborates and whose body does not is a
+-- | definition still, `failed`: an error hole of its type.
 elabDecl : (String -> String)
          -> Globals.Globals
          -> Presyntax.Declaration
          -> Elab Elaborated
 elabDecl key g n = do
   modify (setSelfKey Nothing)
-  d <- declJ n
+  d <- declJudgment n
   a <- Rules.runTyp d.ty (emptyElabEnv Rules.evidenceSearch g)
-  -- (a type with an error hole is no type to give the definition)
   recoveredCheck
   instanceType (instanceTypeAt n) a
   elabBody key g n d a
 
 watchSyn : Presyntax.Checkable -> Elab Rules.Syn
-watchSyn (At (CInf i) _) = tk.infJ i
+watchSyn (At (CInf i) _) = elab.infer i
 watchSyn w =
   failP
     (Params.spanOf w)
@@ -1771,7 +1681,6 @@ watchPhase : Globals.Globals
            -> Elab Globals.Entry
 watchPhase g sp (MkPair t ty) = do
   stuck <- Meta.settle g
-  -- (what settling met that was recovered from, too)
   recoveredCheck
   poisonedLeft
   checkStuck g sp stuck
@@ -1780,16 +1689,12 @@ watchPhase g sp (MkPair t ty) = do
   mc <- gets (\c -> c.metas)
   pure (watchEntry g mc t ty)
 
--- | a watch `-- >>> e`: elaborated as an anonymous definition, its
--- | entry kept aside (never among the globals)
+-- | an anonymous definition, its entry never among the globals
 elabWatch : Globals.Globals -> Presyntax.Checkable -> Elab Globals.Entry
 elabWatch g n = do
   s <- watchSyn (Presyntax.markTerm N n)
   pr <- Rules.runSyn s (emptyElabEnv Rules.evidenceSearch g)
   watchPhase g (Params.spanOf n) pr
-
--- The module
---------------------------------------------------------------------------------
 
 type Watch = { span : Params.Span, entry : Globals.Entry }
 
@@ -1798,11 +1703,8 @@ mkWatch span entry = { span = span, entry = entry }
 
 type TestDecl = { name : String, span : Params.Span }
 
--- | a module elaborated: its globals, what went wrong, what each
--- | definition is stored under and where it is; `broken`: the
--- | declarations that did not elaborate, not even their types (where
--- | each is); `infos` and `trace`: what elaboration found for the IDE,
--- | and its steps (for `heff explain`)
+-- | `broken`: the declarations that did not elaborate, not even their
+-- | types; `trace` for `heff explain`
 type TopResult =
   { globals : Globals.Globals
   , diags : List Diag
@@ -1840,48 +1742,34 @@ mkTop globals diags keys broken watches tests spans infos trace unreached =
   , unreached = unreached
   }
 
-appendT : {a : Type} -> List a -> List a -> List a
-appendT [] ys = ys
-appendT (x :: xs) ys = x :: appendT xs ys
+reportedHere : Diag -> List Diag
+reportedHere d = if reportedElsewhere d then Nil else [d]
 
--- (a `failElsewhere` marker is reported where it comes from, not here)
-reportedD : Diag -> List Diag
-reportedD d = if reportedElsewhere d then Nil else [d]
-
-concatMapT : {a b : Type} -> (a -> List b) -> List a -> List b
-concatMapT f [] = Nil
-concatMapT f (x :: xs) = appendT (f x) (concatMapT f xs)
-
--- what a declaration's elaboration recovered from, kept: chronological
--- (the state holds them newest first)
+-- | chronological: the state holds them newest first
 recChron : ElabSt -> List Diag
-recChron st = concatMapT reportedD (List.reverse (core st).recovered)
+recChron st = List.concatMap reportedHere (List.reverse (core st).recovered)
 
--- (the accumulator holds diagnostics newest first)
+-- | the accumulator holds diagnostics newest first
 consAll : List Diag -> List Diag -> List Diag
 consAll ds xs = List.foldl (\a x -> x :: a) ds xs
 
 failedList : Elaborated -> List Diag
-failedList { failed = Just d } = reportedD d
+failedList { failed = Just d } = reportedHere d
 failedList { failed = Nothing } = Nil
 
--- (a place, the same as another)
 samePlace : Params.Span -> Params.Span -> Bool
 samePlace a b = a.start == b.start && a.end == b.end
 
--- (an arm seen taken at `sp`, or never reached there: either way not one
--- never taken)
+-- | either way not one never taken
 takenOrCovered : Params.Span -> ArmSeen -> Bool
 takenOrCovered sp (ArmTaken at) = samePlace sp at
 takenOrCovered sp (ArmCovered at _) = samePlace sp at
 takenOrCovered sp _ = False
 
--- (whether what is said of the arms says something of `sp` already)
 saidOf : List ArmSeen -> Params.Span -> Bool
 saidOf said sp = List.any (\a -> samePlace sp (armPlace a)) said
 
--- (what is said of the arms seen, `seen` all of them, in the order seen;
--- `said`, so far, the last first)
+-- | `seen` in the order seen; `said` the last first
 armsSaid : List ArmSeen -> List ArmSeen -> List ArmSeen -> List ArmSeen
 armsSaid seen said [] = said
 armsSaid seen said (ArmTaken _ :: rest) = armsSaid seen said rest
@@ -1897,36 +1785,32 @@ elaborated : Elaborated -> Bool
 elaborated { failed = Nothing } = True
 elaborated { failed = Just _ } = False
 
--- | what a declaration's elaboration found of its arms (#108), the last
--- | first: those never taken -- where it went through an arm more than
--- | once (a body the equations' match puts in more than one place),
--- | taken in none -- and those never reached; nothing of a declaration
--- | with errors
+-- | #108, the last first: those never taken (where it went through an arm
+-- | more than once, a body the equations' match puts in more than one
+-- | place, taken in none) and those never reached; nothing of a
+-- | declaration with errors
 unreachedOf : ElabSt -> Elaborated -> List ArmSeen
 unreachedOf st r =
   if List.null (core st).recovered && elaborated r
   then armsSaid (core st).arms Nil (List.reverse (core st).arms)
   else Nil
 
--- | the module a key is of, by the name it has there (`m.x`, `x`: `m`;
--- | a key that is its name, as an expectation's, of none)
+-- | `m.x`, `x`: `m`; a key that is its name, as an expectation's, of none
 keyModule : String -> String -> String
 keyModule key name =
   if strEq key name then ""
   else strSlice key 0 (strLength key - strLength name - 1)
 
--- | a definition, an instance or not: one is a candidate for the
--- | instance arguments after it; a definition of the name again, as no
--- | instance, is none
+-- | a definition of the name again, as no instance, is none
 withInstance : Bool -> String -> String -> Globals.Globals -> Globals.Globals
 withInstance isInstance key name g =
   if isInstance then Globals.addInstance key (keyModule key name) g
   else if Globals.isInstance g key then Globals.dropInstance key g
   else g
 
--- | an instance declared that does not elaborate is in scope still, of
--- | no type: a search that finds no instance may have wanted it, and is
--- | no error of its own
+-- | an instance declared that does not elaborate is in scope still: a
+-- | search that finds no instance may have wanted it, and is no error of
+-- | its own
 withBrokenInstance : (String -> String)
                    -> Presyntax.Declaration
                    -> Globals.Globals
@@ -1937,7 +1821,7 @@ withBrokenInstance kf n g = case Presyntax.declName n of
     else g
   Nothing -> g
 
--- (not even its type: what uses it is not checked, and not refused)
+-- | not even its type: what uses it is not checked, and not refused
 topBroken : (String -> String)
           -> TopResult
           -> Presyntax.Declaration
@@ -1975,13 +1859,11 @@ topBroken kf acc n diags = case Presyntax.declName n of
       acc.trace
       acc.unreached
 
--- (what the definition noted for the IDE, each type with the solutions
--- its metavariables came to)
+-- | each type with the solutions its metavariables came to
 settledInfos : ElabSt -> List Info
 settledInfos st = List.map (settled (core st).metas) (core st).infos
 
--- (what a declaration's elaboration found for the IDE, and its steps,
--- kept: the state and the accumulator both hold them newest first)
+-- | the state and the accumulator both hold them newest first
 keepSt : ElabSt -> TopResult -> TopResult
 keepSt st acc =
   mkTop
@@ -1992,18 +1874,18 @@ keepSt st acc =
     acc.watches
     acc.tests
     acc.spans
-    (appendT (settledInfos st) acc.infos)
-    (appendT (core st).trace acc.trace)
+    (List.append (settledInfos st) acc.infos)
+    (List.append (core st).trace acc.trace)
     acc.unreached
 
--- (a definition under the key `k` itself, not one `k` is a name of)
+-- | under the key `k` itself, not one `k` is a name of
 knownEntry : Globals.Globals -> String -> Bool
 knownEntry g k = case Globals.keyedEntry g k of
   Just _ -> True
   Nothing -> False
 
--- (a primitive declared again -- an error, heff.build.driver's `withTwice` says
--- where -- leaves the first where it was)
+-- | a primitive declared again, an error heff.build.driver's `withTwice`
+-- | says, leaves the first where it was
 addElaborated : Elaborated -> Globals.Globals -> Globals.Globals
 addElaborated r g =
   if r.prim && knownEntry g r.key then g else Globals.addEntry r.key r.entry g
@@ -2018,7 +1900,7 @@ topTake kf acc n (MkPair (Left d) st) =
     kf
     (keepSt st acc)
     n
-    (consAll acc.diags (appendT (recChron st) (reportedD d)))
+    (consAll acc.diags (List.append (recChron st) (reportedHere d)))
 topTake kf acc n (MkPair (Right r) st) =
   mkTop
     (withInstance
@@ -2026,15 +1908,15 @@ topTake kf acc n (MkPair (Right r) st) =
        r.key
        r.name
        (Globals.addOwn r.name r.key (addElaborated r acc.globals)))
-    (consAll acc.diags (appendT (recChron st) (failedList r)))
+    (consAll acc.diags (List.append (recChron st) (failedList r)))
     (r.key :: acc.keys)
     acc.broken
     acc.watches
     acc.tests
     (MkPair r.name (Params.spanOf n) :: acc.spans)
-    (appendT (settledInfos st) acc.infos)
-    (appendT (core st).trace acc.trace)
-    (appendT (unreachedOf st r) acc.unreached)
+    (List.append (settledInfos st) acc.infos)
+    (List.append (core st).trace acc.trace)
+    (List.append (unreachedOf st r) acc.unreached)
 
 watchTake : TopResult
           -> Params.Span
@@ -2043,14 +1925,14 @@ watchTake : TopResult
 watchTake acc sp (MkPair (Left d) st) =
   mkTop
     acc.globals
-    (consAll acc.diags (appendT (recChron st) (reportedD d)))
+    (consAll acc.diags (List.append (recChron st) (reportedHere d)))
     acc.keys
     acc.broken
     acc.watches
     acc.tests
     acc.spans
-    (appendT (settledInfos st) acc.infos)
-    (appendT (core st).trace acc.trace)
+    (List.append (settledInfos st) acc.infos)
+    (List.append (core st).trace acc.trace)
     acc.unreached
 watchTake acc sp (MkPair (Right entry) st) =
   mkTop
@@ -2061,11 +1943,10 @@ watchTake acc sp (MkPair (Right entry) st) =
     (mkWatch sp entry :: acc.watches)
     acc.tests
     acc.spans
-    (appendT (settledInfos st) acc.infos)
-    (appendT (core st).trace acc.trace)
+    (List.append (settledInfos st) acc.infos)
+    (List.append (core st).trace acc.trace)
     acc.unreached
 
--- (the same diagnostic, said at the same place)
 sameDiag : Diag -> Diag -> Bool
 sameDiag a b =
   a.code == b.code
@@ -2073,9 +1954,8 @@ sameDiag a b =
   && a.span.end == b.span.end
   && strEq a.msg b.msg
 
--- | each diagnostic once: a signature of more than one name, `f, g : T`,
--- | has its type checked for each name, and what is wrong in it said
--- | once (`seen`: those kept, last first)
+-- | a signature of more than one name, `f, g : T`, has its type checked
+-- | for each name, and what is wrong in it said once (`seen` last first)
 onceEach : List Diag -> List Diag -> List Diag
 onceEach seen [] = List.reverse seen
 onceEach seen (d :: rest) =
@@ -2085,8 +1965,7 @@ onceEach seen (d :: rest) =
 topOne : (String -> String) -> TopResult -> Presyntax.Declaration -> TopResult
 topOne kf acc (At (DeclWatch e) sp) =
   watchTake acc sp (Meta.runE (elabWatch acc.globals e) emptySt)
--- extension: `test name`, the watches after it (with expectations) are
--- a test, named
+-- `test name`: the watches after it, with expectations, are a test
 topOne kf acc (At (DeclTest x _) sp) =
   mkTop
     acc.globals
@@ -2123,7 +2002,6 @@ topGo kf acc (n :: rest) = topGo kf (topOne kf acc n) rest
 emptyTop : Globals.Globals -> TopResult
 emptyTop g0 = mkTop g0 Nil Nil Nil Nil Nil Nil Nil Nil Nil
 
--- | every declaration of a module, each elaborated in a fresh state
 -- | >>> List.length (topModule "m" Globals.emptyGlobals Nil).keys
 -- | 0
 topModule : String -> Globals.Globals -> List Presyntax.Decl -> TopResult
@@ -2133,8 +2011,7 @@ topModule modName g0 decls =
     (emptyTop g0)
     (List.map Presyntax.classify decls)
 
--- | the same, on top of some existing globals, each definition under
--- | its own name (what an expectation is read with)
+-- | each definition under its own name: what an expectation is read with
 topWith : Globals.Globals -> List Presyntax.Decl -> TopResult
 topWith g0 decls =
   topGo (\x -> x) (emptyTop g0) (List.map Presyntax.classify decls)
@@ -2185,8 +2062,8 @@ thawKeep acc d g =
     acc.trace
     acc.unreached
 
--- (the name is the module's own definition's, a primitive's too, as
--- `topTake` has it)
+-- | the name is the module's own definition's, a primitive's too, as
+-- | `topTake` has it
 thawGlobals : TopResult -> ThawedDef -> Globals.Globals
 thawGlobals acc d =
   withInstance
@@ -2203,7 +2080,7 @@ thawGlobals acc d =
 
 thawOne : TopResult -> ThawedDef -> TopResult
 thawOne acc d =
-  -- (a primitive declared again: the first stays, as `addElaborated` has it)
+  -- a primitive declared again: the first stays, as `addElaborated` has it
   if isPrimB d.body && knownEntry acc.globals d.key
   then thawKeep acc d (Globals.addOwn d.name d.key acc.globals)
   else thawKeep acc d (thawGlobals acc d)
@@ -2222,22 +2099,16 @@ thawDone acc =
     acc.trace
     acc.unreached
 
--- | a module thawed from a cache: its definitions' syntax evaluated
--- | back into globals -- `topModule` with the elaboration already done
+-- | `topModule` with the elaboration already done
 topThawed : Globals.Globals -> List ThawedDef -> TopResult
 topThawed g0 defs =
   thawDone (List.foldl (\acc d -> thawOne acc d) (emptyTop g0) defs)
 
--- Dumps
---------------------------------------------------------------------------------
-
--- | a definition's stored core, printed
 bodyDump : TopResult -> String -> String
 bodyDump t k = case Globals.lookupEntry t.globals k of
   Just e -> Print.showEl e.syntax
   Nothing -> "<no such definition>"
 
--- | a definition's stored type, printed
 tyDump : TopResult -> String -> String
 tyDump t k = case Globals.lookupEntry t.globals k of
   Just e -> Print.showTy e.tySyntax

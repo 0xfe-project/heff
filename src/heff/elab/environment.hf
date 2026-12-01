@@ -1,8 +1,5 @@
--- The elaboration environment and state.  `Elab` is a computation
--- whose effects are the elaboration state and failing with
--- a diagnostic; `do` is `co`'s.  `ElabSt` holds delayed
--- checks and wanted instances as its handler's steps (`Step`), so it is
--- a `data` (`MkSt core delayed wanted`), the knot tied.
+-- `ElabSt` holds delayed checks and wanted instances as its handler's
+-- steps, so it is a `data`, the knot tied.
 
 module heff.elab.environment
 
@@ -18,19 +15,14 @@ import heff.elab.value as Value
 import std.ordmap as OrdMap
 import state as State
 
--- Scope
---------------------------------------------------------------------------------
-
--- | how a local is bound: by a name the text can refer to, delayed by `k`
--- | (`BDelayedBy k`), or inserted by the elaborator (`BInserted`): an
--- | implicit binder no name in the text refers to -- its name is for
--- | showing it alone, so it cannot shadow a variable of the same name
+-- | `BInserted`: an implicit binder no name in the text refers to; its
+-- | name is for showing it alone, so it cannot shadow a variable of the
+-- | same name
 data BindingMode = BDelayedBy Int | BInserted
 
 data Ctx = CEmpty | CBind Ctx BindingMode Value.Ty | CUndelay Ctx
 
--- | a step into a value: a record's field, or the `i`th argument of its
--- | tag `x`
+-- | `PartArg x i`: the `i`th argument of the tag `x`
 data PartStep = PartField String | PartArg String Int
 
 samePartStep : PartStep -> PartStep -> Bool
@@ -43,23 +35,19 @@ samePartSteps [] [] = True
 samePartSteps (s :: ss) (t :: ts) = samePartStep s t && samePartSteps ss ts
 samePartSteps _ _ = False
 
--- | a part of a local's value: the local, by its level, and the steps
--- | into it, the last first
+-- | `root` the local's level, `steps` the last first
 type ValuePart = { root : Int, steps : List PartStep }
 
 samePart : ValuePart -> ValuePart -> Bool
 samePart p q = p.root == q.root && samePartSteps p.steps q.steps
 
--- | the tags a part can still have, and where: the arm, taken, that
--- | says so
+-- | `at` the arm, taken, that says so
 type TagsLeft = { part : ValuePart, tags : List String, at : Params.Span }
 
 -- | what the matches around a term have established of the values in
--- | scope (#108): the locals that name a part of another's value (bound
--- | to it, or to an argument of the tag matched), and the tags a part can
--- | still have, an arm of a match on it being taken (the last first).
--- | The locals do not change (a `let mut` variable is bound again where
--- | it is set), so it holds for whatever is under the arm, lambdas too
+-- | scope (#108), the last first.  The locals do not change (a `let mut`
+-- | variable is bound again where it is set), so it holds for whatever is
+-- | under the arm, lambdas too.
 type Matched = { aliases : List (Pair Int ValuePart), tags : List TagsLeft }
 
 nothingMatched : Matched
@@ -83,13 +71,7 @@ emptyScope =
   }
 
 undelayScope : Scope -> Scope
-undelayScope sd =
-  { len = sd.len
-  , names = sd.names
-  , locals = sd.locals
-  , ctx = CUndelay sd.ctx
-  , matched = sd.matched
-  }
+undelayScope sd = { sd | ctx = CUndelay sd.ctx }
 
 letAt : BindingMode -> String -> Value.V -> Value.Ty -> Scope -> Scope
 letAt bm x v a c =
@@ -101,19 +83,12 @@ letAt bm x v a c =
   }
 
 withMatched : Matched -> Scope -> Scope
-withMatched k sc =
-  { len = sc.len
-  , names = sc.names
-  , locals = sc.locals
-  , ctx = sc.ctx
-  , matched = k
-  }
+withMatched k sc = { sc | matched = k }
 
--- (the part of a value the local `l` names: its own, unless it was bound
--- to a part of another's)
+-- | its own, unless it was bound to a part of another's
 partNamed : List (Pair Int ValuePart) -> Int -> ValuePart
-partNamed [] l = { root = l, steps = Nil }
-partNamed (MkPair m p :: rest) l = if m == l then p else partNamed rest l
+partNamed aliases l =
+  fromMaybe { root = l, steps = Nil } (List.lookup l aliases)
 
 partInto : PartStep -> ValuePart -> ValuePart
 partInto s p = { root = p.root, steps = s :: p.steps }
@@ -122,30 +97,24 @@ partIntoM : PartStep -> Maybe ValuePart -> Maybe ValuePart
 partIntoM s (Just p) = Just (partInto s p)
 partIntoM s Nothing = Nothing
 
--- | the part of a local's value a term is, if it is one: a local, or a
--- | field of one
 partOf : Scope -> Syntax.Tm -> Maybe ValuePart
 partOf sc (SLocal i) = Just (partNamed sc.matched.aliases (sc.len - 1 - i))
 partOf sc (SProj t f) = partIntoM (PartField f) (partOf sc t)
 partOf sc _ = Nothing
 
-matchedTagsAt : List TagsLeft -> ValuePart -> Maybe (List String)
-matchedTagsAt [] p = Nothing
-matchedTagsAt (t :: rest) p =
-  if samePart p t.part then Just t.tags else matchedTagsAt rest p
-
--- | the tags `p` can still have, where a match around says
 matchedTags : Scope -> ValuePart -> Maybe (List String)
-matchedTags sc p = matchedTagsAt sc.matched.tags p
+matchedTags sc p =
+  maybe
+    Nothing
+    (\(t : TagsLeft) -> Just t.tags)
+    (List.find (\(t : TagsLeft) -> samePart p t.part) sc.matched.tags)
 
--- | of the tags `xs`, those the part `p` can still have
 tagsLeft : Scope -> Maybe ValuePart -> List String -> List String
 tagsLeft sc (Just p) xs = case matchedTags sc p of
   Just ys -> List.keepIf (\x -> List.elem x ys) xs
   Nothing -> xs
 tagsLeft sc Nothing xs = xs
 
--- | the scope of an arm, at `at`, where the tag of `p` is one of `xs`
 matchedTo : Maybe ValuePart -> List String -> Params.Span -> Scope -> Scope
 matchedTo (Just p) xs at sc =
   withMatched
@@ -156,31 +125,27 @@ matchedTo (Just p) xs at sc =
     sc
 matchedTo Nothing xs at sc = sc
 
--- (of the arms that left `p` tags, the first that left it none of `x`:
--- each leaves fewer than the one around it)
-ruledOutAt : List TagsLeft
-           -> ValuePart
-           -> String
-           -> Maybe Params.Span
-           -> Maybe Params.Span
-ruledOutAt [] p x found = found
-ruledOutAt (t :: rest) p x found =
+-- | the outermost that left `p` none of `x`: each leaves fewer than the
+-- | one around it
+outermostRuledOut : List TagsLeft
+                  -> ValuePart
+                  -> String
+                  -> Maybe Params.Span
+                  -> Maybe Params.Span
+outermostRuledOut [] p x found = found
+outermostRuledOut (t :: rest) p x found =
   if samePart p t.part && not (List.elem x t.tags)
-  then ruledOutAt rest p x (Just t.at)
-  else ruledOutAt rest p x found
+  then outermostRuledOut rest p x (Just t.at)
+  else outermostRuledOut rest p x found
 
--- | where the matches around ruled out the tag `x` of the part `p`: the
--- | arm that did it first, if they did
 ruledOutBy : Scope -> Maybe ValuePart -> String -> Maybe Params.Span
-ruledOutBy sc (Just p) x = ruledOutAt sc.matched.tags p x Nothing
+ruledOutBy sc (Just p) x = outermostRuledOut sc.matched.tags p x Nothing
 ruledOutBy sc Nothing x = Nothing
 
--- | whether no value gets here: the matches around have left a part no
--- | tag
+-- | the matches around have left a part no tag
 unreachable : Scope -> Bool
 unreachable sc = List.any (\(t : TagsLeft) -> List.null t.tags) sc.matched.tags
 
--- | the local `l` is bound to the part `p`
 namesPart : Int -> Maybe ValuePart -> Scope -> Scope
 namesPart l (Just p) sc =
   withMatched
@@ -188,8 +153,6 @@ namesPart l (Just p) sc =
     sc
 namesPart l Nothing sc = sc
 
--- (the `n` locals from the level `l` on, bound to the arguments of the
--- tag `x` of `p`, from the `i`th)
 argPartsFrom : ValuePart -> String -> Int -> Int -> Int -> Scope -> Scope
 argPartsFrom p x l i n sc =
   if i >= n then sc
@@ -201,13 +164,12 @@ argPartsFrom p x l i n sc =
       n
       (namesPart (l + i) (Just (partInto (PartArg x i) p)) sc)
 
--- | an arm of the tag `x` of `p` binds its `n` arguments next
 argParts : Maybe ValuePart -> String -> Int -> Scope -> Scope
 argParts (Just p) x n sc = argPartsFrom p x sc.len 0 n sc
 argParts Nothing x n sc = sc
 
-let_ : String -> Value.V -> Value.Ty -> Scope -> Scope
-let_ x v a c = letAt (BDelayedBy 0) x v a c
+letValue : String -> Value.V -> Value.Ty -> Scope -> Scope
+letValue x v a c = letAt (BDelayedBy 0) x v a c
 
 bindAt : BindingMode -> String -> Value.Ty -> Scope -> Scope
 bindAt bm x a c = letAt bm x (Value.local c.len a) a c
@@ -226,10 +188,8 @@ withBound : {a : Type}
           -> (Value.V -> Scope -> a)
           -> a
 withBound x a c action =
-  action (Value.local c.len a) (let_ x (Value.local c.len a) a c)
+  action (Value.local c.len a) (letValue x (Value.local c.len a) a c)
 
--- | `withBound`, the local an inserted binder (`BInserted`): no name in
--- | the text refers to it
 withInserted : {a : Type}
              -> String
              -> Value.Ty
@@ -243,9 +203,6 @@ withInserted x a c action =
 
 shape : Scope -> Params.CtxShape
 shape c = { len = c.len, names = c.names }
-
--- Elaboration environment
---------------------------------------------------------------------------------
 
 data ElabFor = ForNominative | ForDescriptive Value.Head (Value.Spine Value.V)
 
@@ -266,15 +223,9 @@ createNominative ForNominative v _ = Value.nom v
 createNominative (ForDescriptive h sp) ev a =
   Value.reflect h (\u -> sp) (\u -> a) (Just ev)
 
--- | an instance binder in scope -- a candidate for instance
--- | search.  `v` is the bound local's value, `ty` its type.
 type InstLocal = { name : String, ty : Value.Ty, v : Value.V }
 
--- State
---------------------------------------------------------------------------------
-
--- | what elaboration learns for the IDE: what a name at a span resolved
--- | to, and its type (rendered when it is asked for)
+-- | what a name at a span resolved to, for the IDE
 type Info =
   { span : Params.Span
   , name : String
@@ -283,10 +234,9 @@ type Info =
   , ty : Unit -> String
   }
 
--- | an `Info` as elaboration notes it, its type rendered with the
--- | metavariables' solutions it is given: once the definition is done,
--- | its own (`settled`), so that a type found later (a `do` block's
--- | variable's, a `let`'s literal's) is said
+-- | its type rendered with the solutions it is given once the definition
+-- | is done, so that a type found later (a `do` block's variable's, a
+-- | `let`'s literal's) is said
 type Noted =
   { span : Params.Span
   , name : String
@@ -295,7 +245,6 @@ type Noted =
   , ty : Value.MetaCtx -> String
   }
 
--- | a note, its type rendered with the solutions `mc`
 settled : Value.MetaCtx -> Noted -> Info
 settled mc n =
   { span = n.span
@@ -305,36 +254,26 @@ settled mc n =
   , ty = \u -> n.ty mc
   }
 
--- | ... without its type: what a query over a whole project keeps (the
--- | rendering holds on to the environment it was found in)
+-- | what a query over a whole project keeps: the rendering holds on to
+-- | the environment it was found in
 leanInfo : Info -> Info
-leanInfo i =
-  { span = i.span
-  , name = i.name
-  , key = i.key
-  , member = i.member
-  , ty = \u -> ""
-  }
+leanInfo i = { i | ty = \u -> "" }
 
--- | a step of elaboration, for `heff explain`: where, what kind, and
--- | what (rendered when it is asked for)
+-- | for `heff explain`
 type TraceEvent = { span : Params.Span, kind : String, text : Unit -> String }
 
 type Postponed =
   { shape : Params.CtxShape, left : Value.V, right : Value.V, failed : Bool }
 
--- | what elaboration saw of an arm (#108), by where the source has it:
--- | taken; never taken, where the matches around ruled out what it
--- | matches (`ArmRuledOut at by what`: the arm `by` did, of the tag or
--- | tags `what`); never reached, as others match every value it would
--- | (an arm's, an equation's: what it says)
+-- | #108.  `ArmRuledOut at by what`: the matches around ruled out what
+-- | it matches, the arm `by` of the tags `what`.  `ArmCovered`: others
+-- | match every value it would.
 data ArmSeen
   = ArmTaken Params.Span
   | ArmRuledOut Params.Span Params.Span String
   | ArmCovered Params.Span String
   | EquationCovered Params.Span
 
--- | where the arm is
 armPlace : ArmSeen -> Params.Span
 armPlace (ArmTaken sp) = sp
 armPlace (ArmRuledOut sp _ _) = sp
@@ -353,26 +292,22 @@ type StCore =
   , arms : List ArmSeen
   }
 
--- (a step of the handler, over a state `st`)
 type StepIn st a = st -> Pair (Either Diag a) st
 
--- | an argument whose check waits until the type it is checked at is
--- | known, and what may be guessed of that type when nothing else says
--- | it (of a lambda's: that it is a function type; whether it was).
--- | Each is a step of the handler (`Step`), over the whole state, so
--- | the state is a `data`, and the fields parametric, to tie the knot.
+-- | a check waiting until the type it is checked at is known, and what
+-- | may be guessed of that type when nothing else says it (of a lambda's:
+-- | a function type; whether it was guessed)
 data Delayed st = MkDelayed Value.Ty (StepIn st Unit) (Maybe (StepIn st Bool))
 
--- | an instance argument to find.  `resolve final` searches
--- | once the goal has no unsolved metavariables; it answers whether it
--- | is done (solved), and on `final` it fails rather than wait longer.
--- | (the `Bool`: whether it is evidence, `h <: e`, whose world it may wait for)
+-- | an instance argument to find, searched once the goal has no unsolved
+-- | metavariables: whether it is found, and on `final` it fails rather
+-- | than wait longer.  The first `Bool`: whether it is evidence, `h <: e`,
+-- | whose world it may wait for.
 data Wanted st
   = MkWanted Params.Span Bool (Bool -> st -> Pair (Either Diag Bool) st)
 
--- | The handler's state: the elaboration state, and the checks waiting
--- | in it.  No rule sees it: they see `StCore`, and say what is to wait
--- | by the operations of `defer`.
+-- | No rule sees it: they see `StCore`, and say what is to wait by the
+-- | operations of `defer`.
 data ElabSt = MkSt StCore (List (Delayed ElabSt)) (List (Wanted ElabSt))
 
 emptyCore : StCore
@@ -411,9 +346,8 @@ withDelayed f (MkSt c d w) = MkSt c (f d) w
 withWanted : (List (Wanted ElabSt) -> List (Wanted ElabSt)) -> ElabSt -> ElabSt
 withWanted f (MkSt c d w) = MkSt c d (f w)
 
--- | the checks waiting, as they were at a moment: what a check that
--- | failed is put back to (recovery drops what it left delayed; a
--- | unification tried, `attempt`, what it left delayed and wanted)
+-- | what a check that failed is put back to: recovery drops what it left
+-- | delayed, a unification tried what it left delayed and wanted
 data Saved = MkSaved (List (Delayed ElabSt)) (List (Wanted ElabSt))
 
 restoreTo : Saved -> ElabSt -> ElabSt
@@ -423,18 +357,8 @@ restoreAllTo : Saved -> ElabSt -> ElabSt
 restoreAllTo (MkSaved ds ws) st =
   withWanted (\old -> ws) (withDelayed (\old -> ds) st)
 
--- Effects
---------------------------------------------------------------------------------
-
--- | Checks that wait: one delayed until a type is known (with a guess
--- | of that type, or not), an instance argument wanted; a guess made,
--- | of the oldest delayed check that has one and still waits, and
--- | whether there is one to make; waking the delayed ones whose types are known (all
--- | of them, with `True`; else finding the wanted ones whose goals are
--- | known, too), trying the wanted ones (and refusing those
--- | still undetermined, on `True`: whether any was found); whether one
--- | is ready; the waiting checks saved, and put back (the delayed ones,
--- | or all).
+-- | For checks that wait: delayed until a type is known, or instance
+-- | arguments wanted.
 data DeferF (m : Type -> Type) x
   = Delay Value.Ty (m Unit) x
   | DelayGuessing Value.Ty (m Unit) (m Bool) x
@@ -480,8 +404,8 @@ defer =
       RestoreWaiting sv x -> RestoreWaiting sv x
   }
 
--- | What elaboration writes down for others: a step of the trace (for
--- | `heff explain`), and what a name resolved to (for the IDE).
+-- | For what elaboration writes down for others: the trace for `heff
+-- | explain`, what a name resolved to for the IDE.
 data NotesF (m : Type -> Type) x = Trace TraceEvent x | Record Noted x
 
 notes : HFunctor
@@ -495,35 +419,27 @@ notes =
       Record i x -> Record i x
   }
 
--- | What elaboration does to the world: it has a state, it may give up
--- | with the one diagnostic that made it stop, checks wait in it, and it
--- | writes notes.  (Its handler is `heff.elab.meta`'s `elabH`: whether a
--- | delayed check is ready is the unifier's to say.)
+-- | Its handler is `heff.elab.meta`'s: whether a delayed check is ready
+-- | is the unifier's to say.
 elabE : HFunctor
 elabE = State.state StCore <+> Exception.exception Diag <+> defer <+> notes
 
 type Elab a = Co elabE a
 
--- the evidence of each, given once
-stEv : State.state StCore <: elabE
-stEv p = InL (InL (InL p))
+stateEvidence : State.state StCore <: elabE
+stateEvidence p = InL (InL (InL p))
 
-exEv : Exception.exception Diag <: elabE
-exEv p = InL (InL (InR p))
+exceptionEvidence : Exception.exception Diag <: elabE
+exceptionEvidence p = InL (InL (InR p))
 
-dfEv : defer <: elabE
-dfEv p = InL (InR p)
+deferEvidence : defer <: elabE
+deferEvidence p = InL (InR p)
 
-ntEv : notes <: elabE
-ntEv p = InR p
+notesEvidence : notes <: elabE
+notesEvidence p = InR p
 
--- Elaboration environment, its evidence search
---------------------------------------------------------------------------------
-
--- | an elaboration environment but its evidence search: `lams`, how
--- | many lambdas the elaboration has entered; `self`, the key of the
--- | definition being elaborated, bound as local 0; `insts`, the
--- | instance binders in scope
+-- | `lams`: how many lambdas the elaboration has entered; `self`: the key
+-- | of the definition being elaborated, bound as local 0
 type ElabEnvParts =
   { scope : Scope
   , globals : Globals.Globals
@@ -534,13 +450,12 @@ type ElabEnvParts =
   , named : Bool
   }
 
--- | evidence `h <: e` found by where `h` is in the world `e`, as `(x :=
--- | _)` finds it: in the environment (its parts), where the argument is,
--- | its hole (the metavariable and its value), the goal, whether `(x :=
--- | _)` is written and whether this is the last try; whether the hole is
--- | filled.  It is `heff.elab.rules`'s `evidenceSearch`, made of the
--- | rules that come after the instance search wanting it, and so held
--- | by the environment
+-- | `h <: e` found by where `h` is in the world `e`, as `(x := _)` finds
+-- | it: given where the argument is, its hole (the metavariable and its
+-- | value), the goal, whether `(x := _)` is written and whether this is
+-- | the last try; whether the hole is filled.  It is `heff.elab.rules`'s
+-- | `evidenceSearch`, made of rules that come after the instance search
+-- | wanting it, and so held by the environment.
 data EvidenceSearch
   = MkEvidenceSearch (ElabEnvParts
                       -> Params.Span
@@ -551,8 +466,6 @@ data EvidenceSearch
                       -> Bool
                       -> Elab Bool)
 
--- | the environment of an elaboration: its parts, and the evidence
--- | search (`evidence`)
 type ElabEnv =
   { scope : Scope
   , globals : Globals.Globals
@@ -561,8 +474,7 @@ type ElabEnv =
   , self : Maybe String
   , insts : List InstLocal
   -- whether the implicit binders inserted here are a definition's own,
-  -- of the type it is declared at: those its text may refer to by name;
-  -- any other inserted is name-free (`BInserted`)
+  -- of the type it is declared at, which its text may refer to by name
   , named : Bool
   , evidence : EvidenceSearch
   }
@@ -578,7 +490,6 @@ partsOf e =
   , named = e.named
   }
 
--- | an environment of parts `e`, searching for evidence by `s`
 envOfParts : ElabEnvParts -> EvidenceSearch -> ElabEnv
 envOfParts e s =
   { scope = e.scope
@@ -591,8 +502,6 @@ envOfParts e s =
   , evidence = s
   }
 
--- | evidence found by where it is in the world, by the environment's
--- | search
 searchEvidence : ElabEnv
                -> Params.Span
                -> Int
@@ -629,128 +538,95 @@ emptyElabEnvFor s globals x =
   }
 
 gets : {a : Type} -> (StCore -> a) -> Elab a
-gets f = op (stEv (Get f)) val
+gets f = op (stateEvidence (Get f)) val
 
 putSt : StCore -> Elab Unit
-putSt c = op (stEv (Put c (MkUnit : Unit))) val
+putSt c = op (stateEvidence (Put c (MkUnit : Unit))) val
 
 modify : (StCore -> StCore) -> Elab Unit
 modify f = bind (gets f) putSt
 
 throwE : {a : Type} -> Diag -> Elab a
-throwE d = op (exEv (Throw d)) val
+throwE d = op (exceptionEvidence (Throw d)) val
 
--- | `m`; if it gives up, `h` of why, from the state it gave up in
+-- | `h` from the state `m` gave up in
 catchE : {a : Type} -> Elab a -> (Diag -> Elab a) -> Elab a
-catchE m h = op (exEv (Catch m h)) val
+catchE m h = op (exceptionEvidence (Catch m h)) val
 
--- | `chk`, once `ty` is known
 delay : Value.Ty -> Elab Unit -> Elab Unit
-delay ty chk = op (dfEv (Delay ty chk (MkUnit : Unit))) val
+delay ty chk = op (deferEvidence (Delay ty chk (MkUnit : Unit))) val
 
--- | `chk`, once `ty` is known; and `gs`, a guess of `ty`, if nothing else
--- | says it (whether it was made)
+-- | `gs`, a guess of `ty`, if nothing else says it
 delayGuessing : Value.Ty -> Elab Unit -> Elab Bool -> Elab Unit
 delayGuessing ty chk gs =
-  op (dfEv (DelayGuessing ty chk gs (MkUnit : Unit))) val
+  op (deferEvidence (DelayGuessing ty chk gs (MkUnit : Unit))) val
 
--- | a guess made: of the oldest delayed check that has one and still
--- | waits (whether one was made)
+-- | of the oldest delayed check that has one and still waits
 guess : Elab Bool
-guess = op (dfEv (Guess (\b -> b))) val
+guess = op (deferEvidence (Guess (\b -> b))) val
 
--- | whether a delayed check that still waits has a guess to make
 canGuess : Elab Bool
-canGuess = op (dfEv (CanGuess (\b -> b))) val
+canGuess = op (deferEvidence (CanGuess (\b -> b))) val
 
--- | an instance argument to find later (see `Wanted`)
 want : Params.Span -> (Bool -> Elab Bool) -> Elab Unit
-want sp f = op (dfEv (Want sp False f (MkUnit : Unit))) val
+want sp f = op (deferEvidence (Want sp False f (MkUnit : Unit))) val
 
--- | evidence, `h <: e`, to find later: as `want`, but left out of
--- | `commit`, which an instance's world may decide first
+-- | left out of `commit`: an instance's world may decide it first
 wantEvidence : Params.Span -> (Bool -> Elab Bool) -> Elab Unit
-wantEvidence sp f = op (dfEv (Want sp True f (MkUnit : Unit))) val
+wantEvidence sp f = op (deferEvidence (Want sp True f (MkUnit : Unit))) val
 
 -- | each waiting instance argument that is not evidence tried as at the
 -- | end (its one candidate taken, though that decides metavariables of
--- | its goal), one that fails undone and left waiting: whether any was
--- | found.  Settling's last resort, before a guess
+-- | its goal), one that fails undone: settling's last resort, before a
+-- | guess
 commit : Elab Bool
-commit = op (dfEv (Commit (\b -> b))) val
+commit = op (deferEvidence (Commit (\b -> b))) val
 
--- | run the delayed checks whose types are now known (and those they
--- | delay in turn), and find the instance arguments whose goals are
--- | (one not found yet waits on); with `all`, every delayed check, known
--- | or not, and no search
+-- | with `all`, every delayed check, known or not, and no search
 wake : Bool -> Elab Unit
-wake all = op (dfEv (Wake all (MkUnit : Unit))) val
+wake all = op (deferEvidence (Wake all (MkUnit : Unit))) val
 
--- | try each waiting instance argument; `final` refuses the ones whose
--- | goals never became determined.  Whether any was found.
+-- | `final` refuses the ones whose goals never became determined
 resolve : Bool -> Elab Bool
-resolve final = op (dfEv (Resolve final (\b -> b))) val
+resolve final = op (deferEvidence (Resolve final (\b -> b))) val
 
--- | whether a delayed check is ready to run
 pending : Elab Bool
-pending = op (dfEv (Pending (\b -> b))) val
+pending = op (deferEvidence (Pending (\b -> b))) val
 
 saveDelayed : Elab Saved
-saveDelayed = op (dfEv (SaveDelayed (\sv -> sv))) val
+saveDelayed = op (deferEvidence (SaveDelayed (\sv -> sv))) val
 
 restoreDelayed : Saved -> Elab Unit
-restoreDelayed sv = op (dfEv (RestoreDelayed sv (MkUnit : Unit))) val
+restoreDelayed sv = op (deferEvidence (RestoreDelayed sv (MkUnit : Unit))) val
 
 restoreWaiting : Saved -> Elab Unit
-restoreWaiting sv = op (dfEv (RestoreWaiting sv (MkUnit : Unit))) val
+restoreWaiting sv = op (deferEvidence (RestoreWaiting sv (MkUnit : Unit))) val
 
 traceE : Params.Span -> String -> (Unit -> String) -> Elab Unit
 traceE span kind text =
   op
-    (ntEv (Trace { span = span, kind = kind, text = text } (MkUnit : Unit)))
+    (notesEvidence
+       (Trace { span = span, kind = kind, text = text } (MkUnit : Unit)))
     val
 
 record : Noted -> Elab Unit
-record i = op (ntEv (Record i (MkUnit : Unit))) val
+record i = op (notesEvidence (Record i (MkUnit : Unit))) val
 
--- | a computation, its failure as a value (the state kept either way)
+-- | the state kept either way
 tryE : {a : Type} -> Elab a -> Elab (Either Diag a)
 tryE m = catchE (bind m (\x -> val (Right x))) (\d -> val (Left d))
 
--- | a trace event, kept in the state
 pushTrace : TraceEvent -> StCore -> StCore
-pushTrace ev c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = ev :: c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+pushTrace ev c = { c | trace = ev :: c.trace }
 
--- | ... made here (a record alias built in another module trips the host)
+-- | built here: a record alias built in another module trips the host
 pushTraceAt : Params.Span -> String -> (Unit -> String) -> StCore -> StCore
 pushTraceAt span kind text c =
   pushTrace { span = span, kind = kind, text = text } c
 
--- | an info, kept in the state
 pushInfo : Noted -> StCore -> StCore
-pushInfo i c =
-  { infos = i :: c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+pushInfo i c = { c | infos = i :: c.infos }
 
--- | elaborator codes are numbered from 300
 failWith : {a : Type} -> Params.Span -> Int -> String -> Elab a
 failWith sp code msg =
   throwE
@@ -771,8 +647,7 @@ failWithNote sp code msg note =
     , note = Just note
     }
 
--- | a failure that is not an error of its own: what it comes of is
--- | reported where it is.  Its code is no diagnostic's
+-- | not an error of its own: what it comes of is reported where it is
 failElsewhere : {a : Type} -> Params.Span -> String -> Elab a
 failElsewhere sp msg =
   throwE
@@ -781,103 +656,28 @@ failElsewhere sp msg =
 reportedElsewhere : Diag -> Bool
 reportedElsewhere d = d.code == (0 - 1)
 
--- state field updates, spelled once
 setMetas : Value.MetaCtx -> Int -> StCore -> StCore
-setMetas mc next c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = mc
-  , nextMeta = next
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+setMetas mc next c = { c | metas = mc, nextMeta = next }
 
 setPostponed : List Postponed -> StCore -> StCore
-setPostponed ps c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = ps
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+setPostponed ps c = { c | postponed = ps }
 
 setPoisoned : OrdMap.OrdMap Int Unit -> StCore -> StCore
-setPoisoned ps c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = ps
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+setPoisoned ps c = { c | poisoned = ps }
 
 setRecovered : List Diag -> StCore -> StCore
-setRecovered ds c =
-  { infos = c.infos
-  , recovered = ds
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = c.arms
-  }
+setRecovered ds c = { c | recovered = ds }
 
--- | the state as it was, all of it but the trace: what a try that failed
--- | goes back to, its diagnostics and notes dropped (the trace stays, so
--- | `heff explain` shows the try)
+-- | the trace stays, so `heff explain` shows the try
 backTo : StCore -> StCore -> StCore
-backTo before c =
-  { infos = before.infos
-  , recovered = before.recovered
-  , poisoned = before.poisoned
-  , metas = before.metas
-  , nextMeta = before.nextMeta
-  , postponed = before.postponed
-  , trace = c.trace
-  , selfKey = before.selfKey
-  , arms = before.arms
-  }
+backTo before c = { before | trace = c.trace }
 
--- | what was seen of an arm, kept
 pushArm : ArmSeen -> StCore -> StCore
-pushArm a c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = c.selfKey
-  , arms = a :: c.arms
-  }
+pushArm a c = { c | arms = a :: c.arms }
 
--- | what was seen of the arms, kept
 seeArms : List ArmSeen -> Elab Unit
 seeArms [] = val MkUnit
 seeArms (a :: rest) = bind (modify (pushArm a)) (\u -> seeArms rest)
 
 setSelfKey : Maybe String -> StCore -> StCore
-setSelfKey k c =
-  { infos = c.infos
-  , recovered = c.recovered
-  , poisoned = c.poisoned
-  , metas = c.metas
-  , nextMeta = c.nextMeta
-  , postponed = c.postponed
-  , trace = c.trace
-  , selfKey = k
-  , arms = c.arms
-  }
+setSelfKey k c = { c | selfKey = k }
