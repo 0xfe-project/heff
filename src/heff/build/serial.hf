@@ -1,10 +1,3 @@
--- Core syntax as text, for the cache (`heff.build.cache`): a stream of
--- tokens, every node a tag of fixed shape, counts before lists, and
--- strings length-prefixed (`3:abc`) so nothing is escaped.  `decode` is
--- the inverse of `encode`; what does not decode -- another compiler's
--- cache, a torn write -- is `Nothing`, and the cache treats it as
--- absent.
-
 module heff.build.serial
 
 import array as Array
@@ -15,9 +8,6 @@ import heff.elab.params as Params
 import heff.elab.primitive
 import heff.syntax.surface as Surface
 import heff.elab.syntax as Syntax
-
--- Writing: a list of tokens, joined with one space
---------------------------------------------------------------------------------
 
 tokStr : String -> String
 tokStr s = debug (strLength s) ^ ":" ^ s
@@ -39,8 +29,8 @@ tokPlicity Expl = "0"
 tokPlicity Impl = "1"
 tokPlicity Inst = "2"
 
--- (every encoder takes the tokens that follow, and conses its own in
--- front: linear, however deep the term)
+-- every encoder conses its tokens onto those that follow: linear,
+-- however deep the term
 encodeAbs : {a : Type}
           -> (a -> List String -> List String)
           -> Syntax.Abs a
@@ -49,20 +39,20 @@ encodeAbs : {a : Type}
 encodeAbs f (MkAbs x e) rest = "v" :: tokStr x :: f e rest
 encodeAbs f (AbsConst e) rest = "_" :: f e rest
 
-encodeListGo : {a : Type}
-             -> (a -> List String -> List String)
-             -> List a
-             -> List String
-             -> List String
-encodeListGo f [] rest = rest
-encodeListGo f (x :: xs) rest = f x (encodeListGo f xs rest)
+encodeEach : {a : Type}
+           -> (a -> List String -> List String)
+           -> List a
+           -> List String
+           -> List String
+encodeEach f [] rest = rest
+encodeEach f (x :: xs) rest = f x (encodeEach f xs rest)
 
 encodeMany : {a : Type}
            -> (a -> List String -> List String)
            -> List a
            -> List String
            -> List String
-encodeMany f xs rest = tokInt (List.length xs) :: encodeListGo f xs rest
+encodeMany f xs rest = tokInt (List.length xs) :: encodeEach f xs rest
 
 encodeDict : {a : Type}
            -> (a -> List String -> List String)
@@ -76,63 +66,64 @@ encodeDict f d rest =
     (Dict.toList d)
     rest
 
--- | the encoders, knotted
-type EK =
+type Encoders =
   { el : Syntax.Tm -> List String -> List String
   , ty : Syntax.Ty -> List String -> List String
   }
 
-encodeAlt : EK -> Pair (Array String) Syntax.Tm -> List String -> List String
+encodeAlt : Encoders
+          -> Pair (Array String) Syntax.Tm
+          -> List String
+          -> List String
 encodeAlt k (MkPair xs b) rest =
   encodeMany (\x rest2 -> tokStr x :: rest2) (Array.toList xs) (k.el b rest)
 
-encodeTermF : EK -> Syntax.Tm -> List String -> List String
-encodeTermF k (SLocal i) rest = "loc" :: tokInt i :: rest
-encodeTermF k (SGlobal x) rest = "glo" :: tokStr x :: rest
-encodeTermF k (SCode t) rest = "cod" :: k.ty t rest
-encodeTermF k (SApp f a) rest = "app" :: k.el f (k.el a rest)
-encodeTermF k (SLam t b) rest =
+encodeTermWith : Encoders -> Syntax.Tm -> List String -> List String
+encodeTermWith k (SLocal i) rest = "loc" :: tokInt i :: rest
+encodeTermWith k (SGlobal x) rest = "glo" :: tokStr x :: rest
+encodeTermWith k (SCode t) rest = "cod" :: k.ty t rest
+encodeTermWith k (SApp f a) rest = "app" :: k.el f (k.el a rest)
+encodeTermWith k (SLam t b) rest =
   "lam" :: k.ty t (encodeAbs (\e2 rest2 -> k.el e2 rest2) b rest)
-encodeTermF k (SCons d) rest =
+encodeTermWith k (SCons d) rest =
   "con" :: encodeDict (\e2 rest2 -> k.el e2 rest2) d rest
-encodeTermF k (SProj e2 l) rest = "prj" :: k.el e2 (tokStr l :: rest)
-encodeTermF k (STag t args) rest =
+encodeTermWith k (SProj e2 l) rest = "prj" :: k.el e2 (tokStr l :: rest)
+encodeTermWith k (STag t args) rest =
   "tag"
   :: tokStr t
   :: encodeMany (\a rest2 -> k.el a rest2) (Array.toList args) rest
-encodeTermF k (SMatch e2 cs) rest =
+encodeTermWith k (SMatch e2 cs) rest =
   "mat" :: k.el e2 (encodeDict (\alt rest2 -> encodeAlt k alt rest2) cs rest)
-encodeTermF k (SSpecialize e2 l v) rest =
+encodeTermWith k (SSpecialize e2 l v) rest =
   "spe" :: k.el e2 (tokStr l :: k.el v rest)
-encodeTermF k (SIs e2) rest = "is" :: k.el e2 rest
-encodeTermF k SOpaque rest = "opq" :: rest
-encodeTermF k SAbandon rest = "abn" :: rest
-encodeTermF k (SRec e2) rest = "rec" :: k.el e2 rest
-encodeTermF k (SFix t b) rest =
+encodeTermWith k (SIs e2) rest = "is" :: k.el e2 rest
+encodeTermWith k SOpaque rest = "opq" :: rest
+encodeTermWith k SAbandon rest = "abn" :: rest
+encodeTermWith k (SRec e2) rest = "rec" :: k.el e2 rest
+encodeTermWith k (SFix t b) rest =
   "fix" :: k.ty t (encodeAbs (\e2 rest2 -> k.el e2 rest2) b rest)
-encodeTermF k (SImplicit x e2) rest = "imp" :: tokStr x :: k.el e2 rest
-encodeTermF k (SPrim x) rest = "prm" :: tokStr (primName x) :: rest
--- (zonked away before a definition is stored; decoding refuses it)
-encodeTermF k (SMetaApp _ _ _) rest = "meta" :: rest
-encodeTermF k (SLitInt i) rest = "int" :: tokStr (debug i) :: rest
-encodeTermF k (SLitFloat x) rest = "flt" :: tokStr (debug x) :: rest
-encodeTermF k (SLitString s) rest = "str" :: tokStr s :: rest
-encodeTermF k (SLitBytes s) rest = "byt" :: tokStr s :: rest
-encodeTermF k (SLitRune c) rest = "rn" :: tokStr (debug c) :: rest
-encodeTermF k (SLitFixed w n) rest =
+encodeTermWith k (SImplicit x e2) rest = "imp" :: tokStr x :: k.el e2 rest
+encodeTermWith k (SPrim x) rest = "prm" :: tokStr (primName x) :: rest
+-- zonked away before a definition is stored; decoding refuses it
+encodeTermWith k (SMetaApp _ _ _) rest = "meta" :: rest
+encodeTermWith k (SLitInt i) rest = "int" :: tokStr (debug i) :: rest
+encodeTermWith k (SLitFloat x) rest = "flt" :: tokStr (debug x) :: rest
+encodeTermWith k (SLitString s) rest = "str" :: tokStr s :: rest
+encodeTermWith k (SLitBytes s) rest = "byt" :: tokStr s :: rest
+encodeTermWith k (SLitRune c) rest = "rn" :: tokStr (debug c) :: rest
+encodeTermWith k (SLitFixed w n) rest =
   "fxl" :: fixedName w :: tokStr (debug n) :: rest
-encodeTermF k (SLitFloat32 x) rest = "f32" :: tokStr (debug x) :: rest
+encodeTermWith k (SLitFloat32 x) rest = "f32" :: tokStr (debug x) :: rest
 
--- (an implicit argument's default: `j` and it, or `n`, none)
-encodeDefault : EK -> Maybe Syntax.Tm -> List String -> List String
+encodeDefault : Encoders -> Maybe Syntax.Tm -> List String -> List String
 encodeDefault k (Just d) rest = "j" :: k.el d rest
 encodeDefault k Nothing rest = "n" :: rest
 
-encodeTypeF : EK -> Syntax.Ty -> List String -> List String
-encodeTypeF k (SU SmallU) rest = "u" :: "0" :: rest
-encodeTypeF k (SU LargeU) rest = "u" :: "1" :: rest
-encodeTypeF k (SDecode e) rest = "de" :: k.el e rest
-encodeTypeF k (SFunction level dom cod implicit dflt) rest =
+encodeTypeWith : Encoders -> Syntax.Ty -> List String -> List String
+encodeTypeWith k (SU SmallU) rest = "u" :: "0" :: rest
+encodeTypeWith k (SU LargeU) rest = "u" :: "1" :: rest
+encodeTypeWith k (SDecode e) rest = "de" :: k.el e rest
+encodeTypeWith k (SFunction level dom cod implicit dflt) rest =
   "fn"
   :: tokLevel level
   :: k.ty
@@ -141,44 +132,40 @@ encodeTypeF k (SFunction level dom cod implicit dflt) rest =
        (\t2 rest2 -> k.ty t2 rest2)
        cod
        (tokPlicity implicit :: encodeDefault k dflt rest))
-encodeTypeF k (SRecord level fs ds) rest =
+encodeTypeWith k (SRecord level fs ds) rest =
   "rc"
   :: tokLevel level
   :: encodeDict
     (\t2 rest2 -> k.ty t2 rest2)
     fs
     (encodeDict (\e2 rest2 -> k.el e2 rest2) ds rest)
-encodeTypeF k (SSum vs) rest =
+encodeTypeWith k (SSum vs) rest =
   "sm"
   :: encodeDict
     (\ts rest2 ->
        encodeMany (\t2 rest3 -> k.ty t2 rest3) (Array.toList ts) rest2)
     vs
     rest
-encodeTypeF k (SIsTy t2) rest = "ist" :: k.ty t2 rest
-encodeTypeF k SPrimInt rest = "pi" :: rest
-encodeTypeF k SPrimFloat rest = "pf" :: rest
-encodeTypeF k SPrimString rest = "ps" :: rest
-encodeTypeF k SPrimRune rest = "pr" :: rest
-encodeTypeF k (SPrimArray t2) rest = "pa" :: k.ty t2 rest
-encodeTypeF k (SFixed w) rest = "px" :: fixedName w :: rest
+encodeTypeWith k (SIsTy t2) rest = "ist" :: k.ty t2 rest
+encodeTypeWith k SPrimInt rest = "pi" :: rest
+encodeTypeWith k SPrimFloat rest = "pf" :: rest
+encodeTypeWith k SPrimString rest = "ps" :: rest
+encodeTypeWith k SPrimRune rest = "pr" :: rest
+encodeTypeWith k (SPrimArray t2) rest = "pa" :: k.ty t2 rest
+encodeTypeWith k (SFixed w) rest = "px" :: fixedName w :: rest
 
-ek : EK
-ek =
-  { el = \e rest -> encodeTermF ek e rest
-  , ty = \t rest -> encodeTypeF ek t rest
+encoders : Encoders
+encoders =
+  { el = \e rest -> encodeTermWith encoders e rest
+  , ty = \t rest -> encodeTypeWith encoders t rest
   }
 
 encodeEl : Syntax.Tm -> String
-encodeEl e = joinWith " " (ek.el e Nil)
+encodeEl e = joinWith " " (encoders.el e Nil)
 
 encodeTy : Syntax.Ty -> String
-encodeTy t = joinWith " " (ek.ty t Nil)
+encodeTy t = joinWith " " (encoders.ty t Nil)
 
--- Reading: decoders (`heff.build.decoder`), in sequence
---------------------------------------------------------------------------------
-
--- (a fixed-width type, by its name)
 takeFixed : Dec Fixed
 takeFixed = do
   w <- word
@@ -202,8 +189,7 @@ levelOf _ = fail
 takeLevel : Dec Params.Level
 takeLevel = bind word levelOf
 
--- | the decoders, knotted
-type DK = { el : Dec Syntax.Tm, ty : Dec Syntax.Ty }
+type Decoders = { el : Dec Syntax.Tm, ty : Dec Syntax.Ty }
 
 absOf : {a : Type} -> Dec a -> String -> Dec (Syntax.Abs a)
 absOf d "v" = do
@@ -229,107 +215,105 @@ takeDict d = do
   ps <- many (takePair d)
   pure (Dict.fromList ps)
 
-takeAlt : DK -> Dec (Pair (Array String) Syntax.Tm)
+takeAlt : Decoders -> Dec (Pair (Array String) Syntax.Tm)
 takeAlt k = do
   xs <- many str
   b <- k.el
   pure (MkPair (Array.fromList xs) b)
 
--- (a term, after the word saying which)
-termOf : DK -> String -> Dec Syntax.Tm
-termOf k "loc" = do
+termAfter : Decoders -> String -> Dec Syntax.Tm
+termAfter k "loc" = do
   n <- int
   pure (SLocal n)
-termOf k "glo" = do
+termAfter k "glo" = do
   x <- str
   pure (SGlobal x)
-termOf k "cod" = do
+termAfter k "cod" = do
   t <- k.ty
   pure (SCode t)
-termOf k "app" = do
+termAfter k "app" = do
   f <- k.el
   a <- k.el
   pure (SApp f a)
-termOf k "lam" = do
+termAfter k "lam" = do
   t <- k.ty
   b <- takeAbs k.el
   pure (SLam t b)
-termOf k "con" = do
+termAfter k "con" = do
   d <- takeDict k.el
   pure (SCons d)
-termOf k "prj" = do
+termAfter k "prj" = do
   e <- k.el
   l <- str
   pure (SProj e l)
-termOf k "tag" = do
+termAfter k "tag" = do
   t <- str
   args <- many k.el
   pure (STag t (Array.fromList args))
-termOf k "mat" = do
+termAfter k "mat" = do
   e <- k.el
   cs <- takeDict (takeAlt k)
   pure (SMatch e cs)
-termOf k "spe" = do
+termAfter k "spe" = do
   e <- k.el
   l <- str
   v <- k.el
   pure (SSpecialize e l v)
-termOf k "is" = do
+termAfter k "is" = do
   e <- k.el
   pure (SIs e)
-termOf k "opq" = pure SOpaque
-termOf k "abn" = pure SAbandon
-termOf k "rec" = do
+termAfter k "opq" = pure SOpaque
+termAfter k "abn" = pure SAbandon
+termAfter k "rec" = do
   e <- k.el
   pure (SRec e)
-termOf k "fix" = do
+termAfter k "fix" = do
   t <- k.ty
   b <- takeAbs k.el
   pure (SFix t b)
-termOf k "imp" = do
+termAfter k "imp" = do
   x <- str
   e <- k.el
   pure (SImplicit x e)
-termOf k "prm" = do
+termAfter k "prm" = do
   x <- str
   p <- found (primOfName x)
   pure (SPrim p)
-termOf k "int" = do
+termAfter k "int" = do
   x <- str
   pure (SLitInt (Surface.intOfText x))
-termOf k "flt" = do
+termAfter k "flt" = do
   x <- str
   pure (SLitFloat (Surface.floatOfText x))
-termOf k "str" = do
+termAfter k "str" = do
   x <- str
   pure (SLitString x)
-termOf k "byt" = do
+termAfter k "byt" = do
   x <- str
   pure (SLitBytes x)
-termOf k "rn" = do
+termAfter k "rn" = do
   x <- str
   pure (SLitRune (Surface.intOfText x))
-termOf k "fxl" = do
+termAfter k "fxl" = do
   w <- takeFixed
   x <- str
   pure (SLitFixed w (Surface.intOfText x))
-termOf k "f32" = do
+termAfter k "f32" = do
   x <- str
   pure (SLitFloat32 (Surface.floatOfText x))
-termOf k _ = fail
+termAfter k _ = fail
 
-decodeTermF : DK -> Dec Syntax.Tm
-decodeTermF k = bind word (termOf k)
+decodeTermWith : Decoders -> Dec Syntax.Tm
+decodeTermWith k = bind word (termAfter k)
 
--- (an implicit argument's default, if there is one)
-defaultOf : DK -> String -> Dec (Maybe Syntax.Tm)
+defaultOf : Decoders -> String -> Dec (Maybe Syntax.Tm)
 defaultOf k "j" = do
   d <- k.el
   pure (Just d)
 defaultOf k "n" = pure Nothing
 defaultOf k _ = fail
 
-takeDefault : DK -> Dec (Maybe Syntax.Tm)
+takeDefault : Decoders -> Dec (Maybe Syntax.Tm)
 takeDefault k = bind word (defaultOf k)
 
 universeOf : String -> Dec Syntax.Ty
@@ -337,56 +321,55 @@ universeOf "0" = pure (SU SmallU)
 universeOf "1" = pure (SU LargeU)
 universeOf _ = fail
 
--- (a variant's fields)
-takeFields : DK -> Dec (Array Syntax.Ty)
+takeFields : Decoders -> Dec (Array Syntax.Ty)
 takeFields k = do
   ts <- many k.ty
   pure (Array.fromList ts)
 
--- (a type, after the word saying which)
-typeOf : DK -> String -> Dec Syntax.Ty
-typeOf k "u" = bind word universeOf
-typeOf k "de" = do
+typeAfter : Decoders -> String -> Dec Syntax.Ty
+typeAfter k "u" = bind word universeOf
+typeAfter k "de" = do
   e <- k.el
   pure (SDecode e)
-typeOf k "fn" = do
+typeAfter k "fn" = do
   level <- takeLevel
   dom <- k.ty
   cod <- takeAbs k.ty
   implicit <- takePlicity
   dflt <- takeDefault k
   pure (SFunction level dom cod implicit dflt)
-typeOf k "rc" = do
+typeAfter k "rc" = do
   level <- takeLevel
   fs <- takeDict k.ty
   ds <- takeDict k.el
   pure (SRecord level fs ds)
-typeOf k "sm" = do
+typeAfter k "sm" = do
   vs <- takeDict (takeFields k)
   pure (SSum vs)
-typeOf k "ist" = do
+typeAfter k "ist" = do
   t <- k.ty
   pure (SIsTy t)
-typeOf k "pi" = pure SPrimInt
-typeOf k "pf" = pure SPrimFloat
-typeOf k "ps" = pure SPrimString
-typeOf k "pr" = pure SPrimRune
-typeOf k "pa" = do
+typeAfter k "pi" = pure SPrimInt
+typeAfter k "pf" = pure SPrimFloat
+typeAfter k "ps" = pure SPrimString
+typeAfter k "pr" = pure SPrimRune
+typeAfter k "pa" = do
   t <- k.ty
   pure (SPrimArray t)
-typeOf k "px" = do
+typeAfter k "px" = do
   w <- takeFixed
   pure (SFixed w)
-typeOf k _ = fail
+typeAfter k _ = fail
 
-decodeTypeF : DK -> Dec Syntax.Ty
-decodeTypeF k = bind word (typeOf k)
+decodeTypeWith : Decoders -> Dec Syntax.Ty
+decodeTypeWith k = bind word (typeAfter k)
 
-dk : DK
-dk = { el = \s i -> decodeTermF dk s i, ty = \s i -> decodeTypeF dk s i }
+decoders : Decoders
+decoders =
+  { el = \s i -> decodeTermWith decoders s i
+  , ty = \s i -> decodeTypeWith decoders s i
+  }
 
--- | a term, inside a larger stream (the cache's own fields around it),
--- | or read whole (`whole`: the stream must end with it)
 -- | >>> run (whole takeEl) (encodeEl (SApp (SLam SPrimInt (MkAbs "x y" (SLocal 0))) (SLitString "a 3:b")))
 -- | Just (SApp (SLam SPrimInt (MkAbs "x y" (SLocal 0))) (SLitString "a 3:b"))
 -- | >>> run (whole takeEl) (encodeEl (SLitInt (0 - 42)))
@@ -398,11 +381,11 @@ dk = { el = \s i -> decodeTermF dk s i, ty = \s i -> decodeTypeF dk s i }
 -- | >>> run (whole takeEl) (encodeEl (SApp (SLam SPrimRune (MkAbs "c" (SLocal 0))) (SLitRune 128512)))
 -- | Just (SApp (SLam SPrimRune (MkAbs "c" (SLocal 0))) (SLitRune 128512))
 takeEl : Dec Syntax.Tm
-takeEl = dk.el
+takeEl = decoders.el
 
 -- | >>> run (whole takeTy) (encodeTy (SFunction Small SPrimInt (AbsConst (SDecode (SGlobal "m.T"))) Expl Nothing))
 -- | Just (SFunction Small SPrimInt (AbsConst (SDecode (SGlobal "m.T"))) Expl Nothing)
 -- | >>> run (whole takeTy) (encodeTy (SFunction Small SPrimString (AbsConst SPrimInt) Impl (Just (SGlobal "m.d"))))
 -- | Just (SFunction Small SPrimString (AbsConst SPrimInt) Impl (Just (SGlobal "m.d")))
 takeTy : Dec Syntax.Ty
-takeTy = dk.ty
+takeTy = decoders.ty

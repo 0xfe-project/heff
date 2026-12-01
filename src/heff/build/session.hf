@@ -1,10 +1,3 @@
--- A program, elaborated through the cache: a module whose making is
--- unchanged is thawed from `.heff/<module>.hc` instead of elaborated
--- again; a fresh module that elaborated clean is frozen back
--- (`heff.build.cache`).  The file asked for -- the last source -- is
--- always elaborated: its watches and spans are wanted.  In any world
--- with the disk in it: the command line's, the language server's.
-
 module heff.build.session
 
 import co
@@ -25,20 +18,18 @@ cacheDir ps = Load.under ps (Load.under ps ps.root ".heff") Cache.versionDir
 cachePath : Load.Paths -> String -> String
 cachePath ps m = Load.under ps (cacheDir ps) (m ^ ".hc")
 
-thawTry : {e : HFunctor}
-        -> {{ev : filesystem <: e}}
-        -> Load.Paths
-        -> Driver.Source
-        -> CacheAcc
-        -> Co e (Maybe Driver.Thawed)
-thawTry ps s acc = do
+thawFromDisk : {e : HFunctor}
+             -> {{ev : filesystem <: e}}
+             -> Load.Paths
+             -> Driver.Source
+             -> CacheAcc
+             -> Co e (Maybe Driver.Thawed)
+thawFromDisk ps s acc = do
   mtxt <- Files.readFile (cachePath ps s.module)
   pure (case mtxt of
     Just txt -> Cache.melt acc.hashes acc.done s txt
     Nothing -> Nothing)
 
--- (a module kept: its definitions' hashes those it was frozen with if
--- it was thawed, else computed)
 cacheKeep : CacheAcc -> Maybe Driver.Thawed -> Driver.Checked -> CacheAcc
 cacheKeep acc th c =
   { done = List.append acc.done [c]
@@ -50,24 +41,26 @@ cacheKeep acc th c =
 cacheStep : CacheAcc -> Driver.Source -> Maybe Driver.Thawed -> CacheAcc
 cacheStep acc s th = cacheKeep acc th (Driver.elabNext acc.done s th)
 
--- | ... a module imported, made lean as soon as it is checked: the types
--- | of its names and its trace are asked of the file asked for alone, and
--- | kept they hold on to every environment they were found in
+-- | an imported module is made lean at once: only the file asked for is
+-- | asked for its names' types and its trace, which, kept, hold on to
+-- | every environment they were found in
 cacheStepLean : CacheAcc -> Driver.Source -> Maybe Driver.Thawed -> CacheAcc
 cacheStepLean acc s th =
   cacheKeep acc th (Driver.lean (Driver.elabNext acc.done s th))
 
-cachedGo : {e : HFunctor}
-         -> {{ev : filesystem <: e}}
-         -> Load.Paths
-         -> List Driver.Source
-         -> CacheAcc
-         -> Co e CacheAcc
-cachedGo ps [] acc = pure acc
-cachedGo ps [s] acc = pure (cacheStep acc s Nothing)
-cachedGo ps (s :: rest) acc = do
-  th <- thawTry ps s acc
-  cachedGo ps rest (cacheStepLean acc s th)
+elaborateThroughCache : {e : HFunctor}
+                      -> {{ev : filesystem <: e}}
+                      -> Load.Paths
+                      -> List Driver.Source
+                      -> CacheAcc
+                      -> Co e CacheAcc
+elaborateThroughCache ps [] acc = pure acc
+-- the file asked for, the last, is always elaborated: its watches and
+-- spans are wanted
+elaborateThroughCache ps [s] acc = pure (cacheStep acc s Nothing)
+elaborateThroughCache ps (s :: rest) acc = do
+  th <- thawFromDisk ps s acc
+  elaborateThroughCache ps rest (cacheStepLean acc s th)
 
 freezeOne : {e : HFunctor}
           -> {{ev : filesystem <: e}}
@@ -94,27 +87,20 @@ freezeAll ps acc (p :: rest) = do
   freezeOne ps acc p
   freezeAll ps acc rest
 
-zipSC : List Driver.Source
-      -> List Driver.Checked
-      -> List (Pair Driver.Source Driver.Checked)
-zipSC (s :: ss) (c :: cs) = MkPair s c :: zipSC ss cs
-zipSC _ _ = Nil
-
--- | the program, each module elaborated or thawed, the fresh clean
--- | ones frozen back; with each definition's hash (heff.build.cache's:
--- | what it is made of and what it uses, transitively)
 cachedAcc : {e : HFunctor}
           -> {{ev : filesystem <: e}}
           -> Load.Loaded
           -> Co e CacheAcc
 cachedAcc l = do
-  acc <- cachedGo l.paths l.sources { done = Nil, hashes = OrdMap.empty }
+  acc <-
+    elaborateThroughCache
+      l.paths
+      l.sources
+      { done = Nil, hashes = OrdMap.empty }
   ok <- Files.makeDirectory (cacheDir l.paths)
-  freezeAll l.paths acc (zipSC l.sources acc.done)
+  freezeAll l.paths acc (List.zip l.sources acc.done)
   pure acc
 
--- | the program, each module elaborated or thawed, the fresh clean
--- | ones frozen back
 cachedProgram : {e : HFunctor}
               -> {{ev : filesystem <: e}}
               -> Load.Loaded
@@ -123,16 +109,11 @@ cachedProgram l = do
   acc <- cachedAcc l
   pure acc.done
 
--- | a module elaborated, kept to be used again: and the cache's text of
--- | it, which tells whether what it is made of is still what it was
 type Kept = { checked : Driver.Checked, frozen : String }
 
--- | a program elaborated as `cachedWhere` does: its modules, and the
--- | modules elaborated in it that can be kept, by path
 type Elaborated =
   { program : List Driver.Checked, kept : OrdMap.OrdMap String Kept }
 
--- (the program so far, and the modules elaborated anew in it)
 type WhereAcc =
   { acc : CacheAcc, fresh : List (Pair Driver.Source Driver.Checked) }
 
@@ -140,17 +121,13 @@ whereAdded : WhereAcc -> Driver.Source -> Driver.Checked -> WhereAcc
 whereAdded w s c =
   { acc = cacheKeep w.acc Nothing c, fresh = MkPair s c :: w.fresh }
 
--- (a module elaborated anew, made lean)
 whereFresh : WhereAcc -> Driver.Source -> WhereAcc
 whereFresh w s =
   whereAdded w s (Driver.lean (Driver.elabNext w.acc.done s Nothing))
 
--- (a module the cache had, or kept, as it was)
 whereKept : WhereAcc -> Driver.Thawed -> Driver.Checked -> WhereAcc
 whereKept w th c = { acc = cacheKeep w.acc (Just th) c, fresh = w.fresh }
 
--- (a module `full` takes: the one kept, if its text and what it is made
--- of are as they were, else elaborated anew)
 whereFull : OrdMap.OrdMap String Kept -> WhereAcc -> Driver.Source -> WhereAcc
 whereFull kept w s = case OrdMap.lookup kept s.path of
   Just k ->
@@ -161,30 +138,28 @@ whereFull kept w s = case OrdMap.lookup kept s.path of
     else whereFresh w s
   Nothing -> whereFresh w s
 
--- (a module `full` does not take: thawed from the cache, if it can be)
 whereThawed : WhereAcc -> Driver.Source -> Maybe Driver.Thawed -> WhereAcc
 whereThawed w s (Just th) =
   whereKept w th (Driver.elabNext w.acc.done s (Just th))
 whereThawed w s Nothing = whereFresh w s
 
-cachedWhereGo : {e : HFunctor}
-              -> {{ev : filesystem <: e}}
-              -> (Driver.Source -> Bool)
-              -> OrdMap.OrdMap String Kept
-              -> Load.Paths
-              -> List Driver.Source
-              -> WhereAcc
-              -> Co e WhereAcc
-cachedWhereGo full kept ps [] w = pure w
-cachedWhereGo full kept ps (s :: rest) w =
-  if full s then cachedWhereGo full kept ps rest (whereFull kept w s)
+elaborateWhere : {e : HFunctor}
+               -> {{ev : filesystem <: e}}
+               -> (Driver.Source -> Bool)
+               -> OrdMap.OrdMap String Kept
+               -> Load.Paths
+               -> List Driver.Source
+               -> WhereAcc
+               -> Co e WhereAcc
+elaborateWhere full kept ps [] w = pure w
+elaborateWhere full kept ps (s :: rest) w =
+  if full s then elaborateWhere full kept ps rest (whereFull kept w s)
   else do
-    th <- thawTry ps s w.acc
-    cachedWhereGo full kept ps rest (whereThawed w s th)
+    th <- thawFromDisk ps s w.acc
+    elaborateWhere full kept ps rest (whereThawed w s th)
 
--- (the modules elaborated anew, frozen: those `full` takes kept, the
--- others into the cache -- a text `full` takes may be one not on disk,
--- a renaming tried)
+-- a text `full` takes may be one not on disk, a renaming tried: it is
+-- kept, not written to the cache
 keepFresh : {e : HFunctor}
           -> {{ev : filesystem <: e}}
           -> (Driver.Source -> Bool)
@@ -210,12 +185,6 @@ keepFresh full ps acc kept (MkPair s c :: rest) =
         keepFresh full ps acc kept rest
     Nothing -> keepFresh full ps acc kept rest
 
--- | the program, the modules `full` takes elaborated (their names, and
--- | where each is written, wanted) -- or, where their text and what they
--- | are made of are as they were, those `kept` --, the others thawed
--- | from the cache where they can be; every module made lean.  Those
--- | elaborated anew are frozen: those `full` takes kept, the others back
--- | into the cache.
 cachedWhere : {e : HFunctor}
             -> {{ev : filesystem <: e}}
             -> (Driver.Source -> Bool)
@@ -225,7 +194,7 @@ cachedWhere : {e : HFunctor}
             -> Co e Elaborated
 cachedWhere full kept ps sources = do
   w <-
-    cachedWhereGo
+    elaborateWhere
       full
       kept
       ps

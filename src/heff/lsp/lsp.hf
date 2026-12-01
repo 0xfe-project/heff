@@ -1,21 +1,9 @@
--- A language server (the Language Server Protocol, over stdio) for `.hf`
--- files: diagnostics, hover, go to definition, completion, formatting,
--- an outline, the occurrences of a name in the document, splitting a
--- variable into cases, the module claim's name (a quick fix, and
--- `heff/moduleName` for an editor to write it); and, over the whole
--- project, references and renaming, and the symbols of every file.
---
--- A document is elaborated with what it imports, from its text in the
--- editor; an import open in the editor is read from there too, else from
--- disk.  The project -- every file under its root, with what each
--- imports -- is elaborated when it is asked about, and kept until a
--- document changes; for a name's references and renaming, only the
--- files whose text has the name are elaborated, what else they import
--- thawed from the cache.  A local's are found in its document alone.  The server pulls: it awaits a
--- message, or the time a document's check waits for, and its state goes
--- along the loop.  A failure of heff's own -- elaborating a document,
--- answering a message -- is caught: said of the document, or answered
--- the request as an error, and the server serves on.
+-- A document is elaborated from its text in the editor, and an import
+-- open in the editor is read from there too.  The project is elaborated
+-- when it is asked about, and kept until a document changes; for a
+-- name's references and renaming, only the files whose text has the name
+-- are elaborated, what else they import thawed from the cache.  A
+-- failure of heff's own is caught, said, and the server serves on.
 
 module heff.lsp.lsp
 
@@ -38,20 +26,12 @@ import rune as Rune
 import std.filesystem
 import heff.util.files as Files
 import std.path as Path
-import uint8 as UInt8
-
--- State
---------------------------------------------------------------------------------
+import string as String
 
 type Doc = { uri : String, text : String }
 
--- | a document's last elaboration, of what text
 type Elaborated = { text : String, program : List Driver.Checked }
 
--- | a project elaborated: every file of it (`names` nothing), or those
--- | whose text has one of `names`, a name's references being looked for;
--- | whether no document has changed since; and the modules elaborated
--- | in it, kept to be used again while they are as they were
 type Project =
   { root : String
   , names : Maybe (List String)
@@ -60,11 +40,6 @@ type Project =
   , kept : OrdMap.OrdMap String Session.Kept
   }
 
--- | the documents open, by path; the last elaboration of each; when a
--- | document changed in the editor is to be checked (the typing paused);
--- | the project last elaborated, by its root, and for which names
--- | (elaborated again when a document has changed); whether the client tells of files changed on disk when
--- | asked to (`watch`); the standard library
 type St =
   { docs : OrdMap.OrdMap String Doc
   , checked : OrdMap.OrdMap String Elaborated
@@ -94,19 +69,19 @@ mkSt docs checked due project watch shutdown lib =
   }
 
 withDocs : OrdMap.OrdMap String Doc -> St -> St
-withDocs d s = mkSt d s.checked s.due s.project s.watch s.shutdown s.lib
+withDocs d s = { s | docs = d }
 
 withChecked : OrdMap.OrdMap String Elaborated -> St -> St
-withChecked c s = mkSt s.docs c s.due s.project s.watch s.shutdown s.lib
+withChecked c s = { s | checked = c }
 
 withDue : OrdMap.OrdMap String Int -> St -> St
-withDue t s = mkSt s.docs s.checked t s.project s.watch s.shutdown s.lib
+withDue t s = { s | due = t }
 
 withProject : Maybe Project -> St -> St
-withProject p s = mkSt s.docs s.checked s.due p s.watch s.shutdown s.lib
+withProject p s = { s | project = p }
 
 withWatch : Bool -> St -> St
-withWatch w s = mkSt s.docs s.checked s.due s.project w s.shutdown s.lib
+withWatch w s = { s | watch = w }
 
 mkDoc : String -> String -> Doc
 mkDoc uri text = { uri = uri, text = text }
@@ -128,30 +103,16 @@ mkProject root names program current kept =
   , kept = kept
   }
 
--- | the project, to be elaborated again: a document has changed
 staled : St -> St
 staled s = case s.project of
-  Just pr ->
-    withProject (Just (mkProject pr.root pr.names pr.program False pr.kept)) s
+  Just pr -> withProject (Just { pr | current = False }) s
   Nothing -> s
 
 shutDown : St -> St
-shutDown s = mkSt s.docs s.checked s.due s.project s.watch True s.lib
-
--- JSON
---------------------------------------------------------------------------------
-
-jtrue : Json
-jtrue = JBool True
-
-jfalse : Json
-jfalse = JBool False
+shutDown s = { s | shutdown = True }
 
 message : List (Pair String Json) -> Json
 message fs = obj (kv "jsonrpc" (jstr "2.0") :: fs)
-
--- Positions
---------------------------------------------------------------------------------
 
 lineEnd : String -> Int -> Int
 lineEnd src i = fromMaybe (strLength src) (indexOf "\n" src i)
@@ -161,21 +122,16 @@ lineEnd src i = fromMaybe (strLength src) (indexOf "\n" src i)
 -- UTF-8, so a line is walked a rune at a time, each one unit of UTF-16
 -- or, beyond U+FFFF, two.
 
--- (how many units of UTF-16 a rune takes)
 units16 : Int -> Int
 units16 c = if c >= 65536 then 2 else 1
 
--- (the units of UTF-16 of the runes that start from `i` and before `j`,
--- `n` more)
-units16Go : String -> Int -> Int -> Int -> Int
-units16Go src i j n =
+units16Between : String -> Int -> Int -> Int -> Int
+units16Between src i j n =
   if i >= j || i >= strLength src then n
-  else if byteAt src i < 128 then units16Go src (i + 1) j (n + 1)
+  else if byteAt src i < 128 then units16Between src (i + 1) j (n + 1)
   else (let r = runeAt src i
-        in units16Go src (i + r.width) j (n + units16 (Rune.toInt r.rune)))
+        in units16Between src (i + r.width) j (n + units16 (Rune.toInt r.rune)))
 
--- (from `i`, `n` units of UTF-16 in, by the line's end `e`: the start of
--- the rune there, or `e`)
 offset16 : String -> Int -> Int -> Int -> Int
 offset16 src i e n =
   if n <= 0 || i >= e then min i e
@@ -183,29 +139,25 @@ offset16 src i e n =
   else (let r = runeAt src i
         in offset16 src (i + r.width) e (n - units16 (Rune.toInt r.rune)))
 
--- (line `line` and `ch` units into it, from line `l`, which starts at `i`)
-offsetGo : String -> Int -> Int -> Int -> Int -> Int
-offsetGo src line ch i l =
+offsetAtLine : String -> Int -> Int -> Int -> Int -> Int
+offsetAtLine src line ch i l =
   if l >= line then offset16 src i (lineEnd src i) ch
   else case indexOf "\n" src i of
-    Just e -> offsetGo src line ch (e + 1) (l + 1)
+    Just e -> offsetAtLine src line ch (e + 1) (l + 1)
     Nothing -> strLength src
 
--- | an LSP position as an offset
 -- | >>> List.map (offsetOf "a\n😀bc" 1) [0, 2, 3, 9]
 -- | [2, strLength "a\n😀", strLength "a\n😀b", strLength "a\n😀bc"]
 offsetOf : String -> Int -> Int -> Int
-offsetOf src line ch = offsetGo src line ch 0 0
+offsetOf src line ch = offsetAtLine src line ch 0 0
 
--- (`i`, on its line and column)
 positionAt : String -> Int -> Render.LineCol -> Json
 positionAt src i lc =
   obj
     [ kv "line" (num lc.line)
-    , kv "character" (num (units16Go src (i - lc.off) i 0))
+    , kv "character" (num (units16Between src (i - lc.off) i 0))
     ]
 
--- | an offset as an LSP position
 -- | >>> List.map (\i -> stringify (position "a\n😀bc" i)) [2, strLength "a\n😀", 99]
 -- | ["{\"line\":1,\"character\":0}", "{\"line\":1,\"character\":2}", "{\"line\":1,\"character\":4}"]
 position : String -> Int -> Json
@@ -222,7 +174,6 @@ range src sp =
     , kv "end" (position src (max sp.start sp.end))
     ]
 
--- | the offset a `textDocument/...` request is at
 offsetIn : String -> Json -> Int
 offsetIn src params =
   offsetOf
@@ -232,9 +183,6 @@ offsetIn src params =
 
 wholeSpan : String -> Params.Span
 wholeSpan text = Query.mkSpan 0 (strLength text)
-
--- The world
---------------------------------------------------------------------------------
 
 reply : {e : HFunctor} -> {{wire : RPC.rpc <: e}} -> Json -> Json -> Co e Unit
 reply id result = RPC.send (message [kv "id" id, kv "result" result])
@@ -270,16 +218,12 @@ publish uri ds =
     "textDocument/publishDiagnostics"
     (obj [kv "uri" (jstr uri), kv "diagnostics" (JArray ds)])
 
--- Diagnostics
---------------------------------------------------------------------------------
-
 severityNum : Severity -> Int
 severityNum SError = 1
 severityNum SWarning = 2
 severityNum SDebug = 4
 
--- | the message and note of a diagnostic, without the source snippet (an
--- | editor shows the span itself)
+-- | without the source snippet: an editor shows the span itself
 diagMessage : Diag -> String
 diagMessage d@{ note = Just n } = d.msg ^ "\n" ^ n
 diagMessage d@{ note = Nothing } = d.msg
@@ -309,7 +253,6 @@ importSpan imports m = case List.find
   Just i -> i.span
   Nothing -> zeroSpan
 
--- (what did not load, at the `import` line that names it)
 loadError : List Import.Import -> String -> Diag
 loadError imports e =
   mkDiag
@@ -321,7 +264,6 @@ loadError imports e =
      Nothing -> zeroSpan)
     e
 
--- (a module imported that does not elaborate, at its `import` line)
 brokenImport : List Import.Import -> Driver.Checked -> Maybe Diag
 brokenImport imports c =
   if not (List.null (Driver.errorsIn c))
@@ -340,16 +282,9 @@ brokenImport imports c =
           ^ (if List.length (Driver.errorsIn c) == 1 then "" else "s")))
   else Nothing
 
-dropLast : {a : Type} -> List a -> List a
-dropLast xs = List.reverse (List.drop 1 (List.reverse xs))
+allButLast : {a : Type} -> List a -> List a
+allButLast xs = fromMaybe Nil (List.init xs)
 
-catMaybesL : {a : Type} -> List (Maybe a) -> List a
-catMaybesL [] = Nil
-catMaybesL (Just x :: rest) = x :: catMaybesL rest
-catMaybesL (Nothing :: rest) = catMaybesL rest
-
--- | a document's own diagnostics; what did not load; the modules it
--- | imports that do not elaborate, at their `import` lines
 diagsOf : String -> List Driver.Checked -> List String -> List Diag
 diagsOf src program errors =
   List.append
@@ -358,12 +293,10 @@ diagsOf src program errors =
      Nothing -> Nil)
     (List.append
        (List.map (\e -> loadError (Import.readImports src).imports e) errors)
-       (catMaybesL
-          (List.map
-             (\c -> brokenImport (Import.readImports src).imports c)
-             (dropLast program))))
+       (List.mapMaybe
+          (\c -> brokenImport (Import.readImports src).imports c)
+          (allButLast program)))
 
--- | a document's text as the editor has it, else the disk's
 readOpen : {e : HFunctor}
          -> {{disk : filesystem <: e}}
          -> St
@@ -376,19 +309,14 @@ readOpen st p = case OrdMap.lookup st.docs p of
 keptOf : List Driver.Checked -> List Driver.Checked
 keptOf program = case List.last program of
   Just c ->
-    List.append (List.map Driver.lean (dropLast program)) [Driver.traceless c]
+    List.append (List.map Driver.lean (allButLast program)) [Driver.traceless c]
   Nothing -> Nil
 
--- | what a document's elaboration comes to: what is kept of the program,
--- | and the diagnostics to publish
 type Analysed = { program : List Driver.Checked, diags : List Json }
 
 mkAnalysed : List Driver.Checked -> List Json -> Analysed
 mkAnalysed program diags = { program = program, diags = diags }
 
--- (a document's elaboration, of the program loaded: what is kept of it
--- -- the document's names with their types, for hover; of what it
--- imports, what a query over it needs -- and what is wrong)
 analysisFrom : Doc -> Load.Loaded -> List Driver.Checked -> Analysed
 analysisFrom d l full =
   mkAnalysed
@@ -408,25 +336,19 @@ analysed st f d = do
   full <- Session.cachedProgram l
   pure (analysisFrom d l full)
 
--- A check that did not finish
---------------------------------------------------------------------------------
-
 -- An elaboration that stops -- abandons, fails in the runtime -- leaves
 -- nothing of what it found.  The document's declarations before the
 -- one it stopped at are elaborated again, alone, to say what they have
 -- wrong, and to have them for a hover; which one it stopped at is
--- searched for, halving.  (Each declaration is elaborated after those
+-- searched for, halving: each declaration is elaborated after those
 -- above it, so the text up to one elaborates if the whole did up to
--- there.)
+-- there.
 
--- | a declaration at the top level of a document: where it starts, the
--- | comments right above it with it, and its name's span
 type TopDecl = { cut : Int, name : Params.Span }
 
 mkTopDecl : Int -> Params.Span -> TopDecl
 mkTopDecl cut name = { cut = cut, name = name }
 
--- | a line of a text: its offset, and what it says
 type Line = { at : Int, text : String }
 
 linesFrom : String -> Int -> List Line
@@ -435,14 +357,12 @@ linesFrom src i =
   else { at = i, text = strSlice src i (lineEnd src i) }
     :: linesFrom src (lineEnd src i + 1)
 
--- (where the word of a line from `i` ends)
 wordEnd : String -> Int -> Int
 wordEnd l i =
   if i >= strLength l || contains (strSlice l i (i + 1)) " \t\r(){}[]:,="
   then i
   else wordEnd l (i + 1)
 
--- (where the spaces from `i` end)
 spaceEnd : String -> Int -> Int
 spaceEnd l i =
   if i < strLength l && (byteAt l i == 32 || byteAt l i == 9)
@@ -452,7 +372,6 @@ spaceEnd l i =
 firstWord : String -> String
 firstWord l = strSlice l 0 (wordEnd l 0)
 
--- (a word a declaration's name comes after)
 declKeyword : String -> Bool
 declKeyword w =
   List.any
@@ -467,8 +386,6 @@ declKeyword w =
     , "infixr"
     ]
 
--- (the span of what a declaration's line names, in the line: a word, or
--- the one after its keyword)
 namedIn : String -> Params.Span
 namedIn l =
   if declKeyword (firstWord l)
@@ -478,19 +395,15 @@ namedIn l =
       (wordEnd l (spaceEnd l (wordEnd l 0)))
   else Query.mkSpan 0 (max 1 (wordEnd l 0))
 
--- (what tells a declaration from the next: its name, and its keyword)
 keyOf : String -> String
 keyOf l =
   strSlice l (namedIn l).start (namedIn l).end
   ^ " "
   ^ (if declKeyword (firstWord l) then firstWord l else "")
 
--- (a comment at the start of a line)
 commentLine : String -> Bool
 commentLine l = startsWith "--" l || startsWith "{-" l
 
--- (a line a declaration starts with, or goes on with: at the start of
--- its line, no comment, no claim or import)
 declLine : String -> Bool
 declLine l =
   strLength l > 0
@@ -501,31 +414,25 @@ declLine l =
 shiftedBy : Int -> Params.Span -> Params.Span
 shiftedBy n sp = Query.mkSpan (sp.start + n) (sp.end + n)
 
--- (the declarations of the lines: the key of the one before, and where
--- the comments right above began)
-declsGo : List Line -> String -> Maybe Int -> List TopDecl
-declsGo [] key above = Nil
-declsGo (l :: rest) key above =
-  if commentLine l.text then declsGo rest key (Just (fromMaybe l.at above))
+topDeclsFrom : List Line -> String -> Maybe Int -> List TopDecl
+topDeclsFrom [] key above = Nil
+topDeclsFrom (l :: rest) key above =
+  if commentLine l.text then topDeclsFrom rest key (Just (fromMaybe l.at above))
   else if declLine l.text && not (strEq (keyOf l.text) key)
   then mkTopDecl (fromMaybe l.at above) (shiftedBy l.at (namedIn l.text))
-    :: declsGo rest (keyOf l.text) Nothing
-  else declsGo rest key Nothing
+    :: topDeclsFrom rest (keyOf l.text) Nothing
+  else topDeclsFrom rest key Nothing
 
--- | the declarations at the top level of a text, in order
 -- | >>> List.map (\(t : TopDecl) -> t.cut) (topDecls "module m\n\n-- | one\nx : Int\nx = 1\n\ndata T = A\n")
 -- | [10, 34]
 topDecls : String -> List TopDecl
-topDecls src = declsGo (linesFrom src 0) "" Nothing
+topDecls src = topDeclsFrom (linesFrom src 0) "" Nothing
 
--- (where the text of the first `k` declarations ends)
 cutOf : String -> List TopDecl -> Int -> Int
-cutOf src ds k = case List.head (List.drop k ds) of
+cutOf src ds k = case List.index ds k of
   Just t -> t.cut
   Nothing -> strLength src
 
--- | a document elaborated as far as its text up to `cut` goes (not kept
--- | in the cache)
 analysedUpTo : {e : HFunctor}
              -> {{disk : filesystem <: e}}
              -> St
@@ -542,42 +449,39 @@ analysedUpTo st f d cut = do
       st.lib
       f
   acc <-
-    Session.cachedGo l.paths l.sources { done = Nil, hashes = OrdMap.empty }
+    Session.elaborateThroughCache
+      l.paths
+      l.sources
+      { done = Nil, hashes = OrdMap.empty }
   pure (analysisFrom d l acc.done)
 
--- | where an elaboration stopped: what the declarations before have, and
--- | the declaration, if it is known
 type Stopped = { analysis : Analysed, at : Maybe TopDecl }
 
 mkStopped : Analysed -> Maybe TopDecl -> Stopped
 mkStopped a t = { analysis = a, at = t }
 
--- (the first `lo` declarations elaborate, as `a` says; the first `hi`
--- do not)
-stoppedGo : {e : HFunctor}
-          -> {{disk : filesystem <: e}}
-          -> {{wire : RPC.rpc <: e}}
-          -> St
-          -> String
-          -> Doc
-          -> List TopDecl
-          -> Int
-          -> Int
-          -> Analysed
-          -> Co e Stopped
-stoppedGo st f d ds lo hi a =
-  if hi - lo <= 1 then pure (mkStopped a (List.head (List.drop lo ds)))
+stoppedBetween : {e : HFunctor}
+               -> {{disk : filesystem <: e}}
+               -> {{wire : RPC.rpc <: e}}
+               -> St
+               -> String
+               -> Doc
+               -> List TopDecl
+               -> Int
+               -> Int
+               -> Analysed
+               -> Co e Stopped
+stoppedBetween st f d ds lo hi a =
+  if hi - lo <= 1 then pure (mkStopped a (List.index ds lo))
   else do
     r <-
       RPC.attempt
         (\u -> analysedUpTo st f d (cutOf d.text ds ((lo + hi) / 2)))
     either
-        (\why -> stoppedGo st f d ds lo ((lo + hi) / 2) a)
-        (\a2 -> stoppedGo st f d ds ((lo + hi) / 2) hi a2)
+        (\why -> stoppedBetween st f d ds lo ((lo + hi) / 2) a)
+        (\a2 -> stoppedBetween st f d ds ((lo + hi) / 2) hi a2)
         r
 
--- | the diagnostic of an elaboration that stopped: at the declaration
--- | it stopped at, else at the start
 stopDiag : String -> String -> Maybe TopDecl -> Json
 stopDiag src why (Just t) =
   diagnostic
@@ -596,15 +500,12 @@ stopDiag src why Nothing =
        zeroSpan
        ("heff could not finish checking this file (" ^ why ^ ")"))
 
--- (the declarations before where it stopped, with the stop said)
 stoppedAnalysis : String -> String -> Stopped -> Analysed
 stoppedAnalysis src why s =
   mkAnalysed
     s.analysis.program
     (List.append s.analysis.diags [stopDiag src why s.at])
 
--- (an elaboration that stopped, of none of the declarations: in what the
--- document imports, or its text before them)
 stoppedFrom : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> {{wire : RPC.rpc <: e}}
@@ -618,10 +519,9 @@ stoppedFrom : {e : HFunctor}
 stoppedFrom st f d why ds (Left _) =
   pure (mkAnalysed Nil [stopDiag d.text why Nothing])
 stoppedFrom st f d why ds (Right a) = do
-  s <- stoppedGo st f d ds 0 (List.length ds) a
+  s <- stoppedBetween st f d ds 0 (List.length ds) a
   pure (stoppedAnalysis d.text why s)
 
--- | a document whose elaboration stopped: what can be said of it
 stoppedAt : {e : HFunctor}
           -> {{disk : filesystem <: e}}
           -> {{wire : RPC.rpc <: e}}
@@ -635,7 +535,6 @@ stoppedAt st f d why = do
     RPC.attempt (\u -> analysedUpTo st f d (cutOf d.text (topDecls d.text) 0))
   stoppedFrom st f d why (topDecls d.text) r
 
--- (a document's elaboration, finished or not)
 analysisOr : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -647,8 +546,6 @@ analysisOr : {e : HFunctor}
 analysisOr st f d (Right a) = pure a
 analysisOr st f d (Left why) = stoppedAt st f d why
 
--- | elaborate a document open, and publish what is wrong with it; an
--- | elaboration that fails is a diagnostic too
 check : {e : HFunctor}
       -> {{disk : filesystem <: e}}
       -> {{wire : RPC.rpc <: e}}
@@ -677,7 +574,6 @@ checkAll st (f :: rest) = do
   st2 <- check st f
   checkAll st2 rest
 
--- (the documents whose last elaboration had `f` in it)
 dependentsOf : St -> String -> List String
 dependentsOf st f =
   List.map
@@ -688,7 +584,6 @@ dependentsOf st f =
           && List.any (\(c : Driver.Checked) -> strEq c.path f) (snd p).program)
        (OrdMap.toList st.checked))
 
--- | a document, and those open that import it (as last elaborated)
 checkNow : {e : HFunctor}
          -> {{disk : filesystem <: e}}
          -> {{wire : RPC.rpc <: e}}
@@ -698,13 +593,6 @@ checkNow : {e : HFunctor}
 checkNow st f = do
   st2 <- check (withDue (OrdMap.delete st.due f) st) f
   checkAll st2 (dependentsOf st f)
-
--- The project
---------------------------------------------------------------------------------
-
-nubPaths : List String -> List String
-nubPaths [] = Nil
-nubPaths (x :: xs) = x :: nubPaths (List.keepIf (\y -> not (strEq y x)) xs)
 
 nubSources : List Driver.Source -> List Driver.Source
 nubSources [] = Nil
@@ -730,24 +618,18 @@ type WithProgram = { st : St, program : List Driver.Checked }
 mkWithProgram : St -> List Driver.Checked -> WithProgram
 mkWithProgram st program = { st = st, program = program }
 
--- (a program, or none where its elaboration failed: what is asked of it
--- answered empty)
 elaboratedOr : Either String Session.Elaborated -> Session.Elaborated
 elaboratedOr (Right e) = e
 elaboratedOr (Left why) = { program = Nil, kept = OrdMap.empty }
 
--- (a project elaborated for the names `had` serves one wanted for
--- `wanted`: every file elaborated serves any)
 covers : Maybe (List String) -> Maybe (List String) -> Bool
 covers Nothing wanted = True
 covers (Just had) (Just wanted) = List.all (\n -> List.elem n had) wanted
 covers (Just had) Nothing = False
 
--- (whether a text has one of the names)
 mentions : List String -> String -> Bool
 mentions names text = List.any (\n -> contains n text) names
 
--- (the files whose text has one of the names)
 mentionedIn : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> St
@@ -760,8 +642,6 @@ mentionedIn st names (p :: rest) = do
   more <- mentionedIn st names rest
   pure (if mentions names (fromMaybe "" t) then p :: more else more)
 
--- (the files of a project that may have one of the names: every one,
--- for no names)
 filesNamed : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> St
@@ -771,20 +651,15 @@ filesNamed : {e : HFunctor}
 filesNamed st Nothing files = pure files
 filesNamed st (Just names) files = mentionedIn st names files
 
--- (a module whose names are wanted: one that may have one of them)
 wanted : Maybe (List String) -> Driver.Source -> Bool
 wanted Nothing s = True
 wanted (Just names) s = mentions names s.source
 
--- (the modules kept from the project elaborated before, at the root)
 keptAt : St -> String -> OrdMap.OrdMap String Session.Kept
 keptAt st root = case st.project of
   Just pr -> if strEq pr.root root then pr.kept else OrdMap.empty
   Nothing -> OrdMap.empty
 
--- | the files, with what each imports, elaborated as one program: those
--- | `full` takes elaborated, or kept from before, the others thawed from
--- | the cache where they can be
 elabFiles : {e : HFunctor}
           -> {{disk : filesystem <: e}}
           -> (String -> Co e (Maybe String))
@@ -795,15 +670,12 @@ elabFiles : {e : HFunctor}
           -> List String
           -> Co e Session.Elaborated
 elabFiles read lib full kept f files = do
-  sources <- loadAll read lib (nubPaths files)
+  sources <- loadAll read lib (List.unique files)
   ps <- Load.pathsFor lib f
   Session.cachedWhere full kept ps (nubSources sources)
 
--- | the project at `root` elaborated, as far as the names go (all of it,
--- | for none): the files whose text has one of them, and `f`, with what
--- | each imports.  A module whose text has one is elaborated; the others
--- | are thawed from the cache where they can be, since no name of theirs
--- | is one of them.
+-- | a module whose text has none of the names may be thawed from the
+-- | cache: no name of its is one of them
 projectAnew : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> {{wire : RPC.rpc <: e}}
@@ -838,8 +710,6 @@ projectAnew st root f names = do
             st)
          e.program)
 
--- | the project a document is in, as far as the names go (all of it,
--- | for none), an open file as its text is in the editor
 projectFor : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -856,7 +726,6 @@ projectFor st f names = do
       else projectAnew st ps.root f names
     Nothing -> projectAnew st ps.root f names
 
--- | the project a document is in, every file of it elaborated
 project : {e : HFunctor}
         -> {{disk : filesystem <: e}}
         -> {{wire : RPC.rpc <: e}}
@@ -865,7 +734,6 @@ project : {e : HFunctor}
         -> Co e WithProgram
 project st f = projectFor st f Nothing
 
--- | ... every file of it whose text has one of the names
 mentioning : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -874,9 +742,6 @@ mentioning : {e : HFunctor}
            -> List String
            -> Co e WithProgram
 mentioning st f names = projectFor st f (Just names)
-
--- Requests
---------------------------------------------------------------------------------
 
 capabilities : Json
 capabilities =
@@ -887,23 +752,21 @@ capabilities =
          [ kv
            "textDocumentSync"
            (obj
-              [ kv "openClose" jtrue
+              [ kv "openClose" (JBool True)
               , kv "change" (num 1)
-              , kv "save" (obj [kv "includeText" jfalse])
+              , kv "save" (obj [kv "includeText" (JBool False)])
               ])
-         , kv "hoverProvider" jtrue
-         , kv "definitionProvider" jtrue
-         , kv "documentFormattingProvider" jtrue
-         -- (after `M.`, the module's definitions)
+         , kv "hoverProvider" (JBool True)
+         , kv "definitionProvider" (JBool True)
+         , kv "documentFormattingProvider" (JBool True)
          , kv
            "completionProvider"
            (obj [kv "triggerCharacters" (JArray [jstr "."])])
-         , kv "referencesProvider" jtrue
-         , kv "documentHighlightProvider" jtrue
-         , kv "renameProvider" (obj [kv "prepareProvider" jtrue])
-         , kv "documentSymbolProvider" jtrue
-         , kv "workspaceSymbolProvider" jtrue
-         -- (splitting a variable into cases; the module claim's name)
+         , kv "referencesProvider" (JBool True)
+         , kv "documentHighlightProvider" (JBool True)
+         , kv "renameProvider" (obj [kv "prepareProvider" (JBool True)])
+         , kv "documentSymbolProvider" (JBool True)
+         , kv "workspaceSymbolProvider" (JBool True)
          , kv
            "codeActionProvider"
            (obj
@@ -928,8 +791,6 @@ uriOf st p = case OrdMap.lookup st.docs p of
   Just d -> pure d.uri
   Nothing -> RPC.pathUri p
 
--- | the document a request is about, elaborated as its text is now: its
--- | text, and the program (the document last), or nothing
 type Asked = { st : St, text : String, program : List Driver.Checked }
 
 mkAsked : St -> String -> List Driver.Checked -> Asked
@@ -963,7 +824,6 @@ withProgram st p = do
           st2 <- check st f
           pure (asked st2 f d.text)
 
--- (a hover's text: the type, and the documentation, if there is some)
 withDoc : String -> String -> String
 withDoc t "" = "```heff\n" ^ t ^ "\n```"
 withDoc t doc = "```heff\n" ^ t ^ "\n```\n\n---\n\n" ^ doc
@@ -985,7 +845,6 @@ hoverOf a p = case List.last a.program of
     Nothing -> JNull
   Nothing -> JNull
 
--- (where what the name at the position refers to is in the document)
 highlightsOf : Asked -> Json -> Json
 highlightsOf a p =
   JArray
@@ -1023,23 +882,6 @@ docSymbol src y =
     , kv "children" (JArray (List.map (\m -> childJson src m) y.children))
     ]
 
--- (ASCII letters to lower case: what a symbol query is matched by)
-lowerGo : String -> Int -> String -> String
-lowerGo s i acc =
-  if i >= strLength s then acc
-  else lowerGo
-      s
-      (i + 1)
-      (acc
-       ^ (if 65 <= byteAt s i && byteAt s i <= 90
-          then fromByte (UInt8.fromInt (byteAt s i + 32))
-          else strSlice s i (i + 1)))
-
-lower : String -> String
-lower s = lowerGo s 0 ""
-
--- | what the name at a request's position refers to, in the project of
--- | its document: the name, and every occurrence of it
 type Pointed =
   { path : String
   , target : Query.Target
@@ -1060,9 +902,6 @@ pointedAt : List Driver.Checked -> String -> Query.Found -> Pointed
 pointedAt program f t =
   mkPointed f t.target t.name (Query.occurrences program t.target t.name)
 
--- (a local: in its document alone; a global or a member: in the files
--- of the project that may refer to it -- else, where they could not be
--- elaborated, in the document's program)
 pointedIn : {e : HFunctor}
           -> {{disk : filesystem <: e}}
           -> {{wire : RPC.rpc <: e}}
@@ -1085,8 +924,6 @@ pointedIn a f off t@{ target = { local = Nothing } } = do
                f
                t)))
 
--- | what the name at a request's position refers to, as the document's
--- | elaboration says, and every occurrence of it
 withTarget : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -1122,7 +959,6 @@ locations st (o :: rest) = do
   js <- locations st rest
   pure (j :: js)
 
--- | occurrences, by file
 type ByFile = { path : String, occurrences : List Query.Occurrence }
 
 mkByFile : String -> List Query.Occurrence -> ByFile
@@ -1135,9 +971,8 @@ byFile : List Query.Occurrence -> List ByFile
 byFile os =
   List.map
     (\p -> mkByFile p (inFile p os))
-    (nubPaths (List.map (\(o : Query.Occurrence) -> o.path) os))
+    (List.unique (List.map (\(o : Query.Occurrence) -> o.path) os))
 
--- (each file's text with every occurrence in it renamed)
 renamedText : String -> List Query.Occurrence -> String
 renamedText new os =
   List.foldr
@@ -1171,10 +1006,6 @@ textOf texts p = case List.find
   Just q -> Just (snd q)
   Nothing -> Nothing
 
--- (where the target is after the renaming: a local's binder moved by
--- the occurrences renamed before it)
--- (how far a local's binder moves: the occurrences renamed before it,
--- each longer or shorter by the difference)
 shiftOf : Pointed -> String -> Params.Span -> Int
 shiftOf t new b =
   (strLength new - strLength t.name)
@@ -1186,18 +1017,17 @@ shiftOf t new b =
 
 renamedTarget : Pointed -> String -> Query.Target
 renamedTarget t@{ target = { local = Just b } } new =
-  Query.localT
+  Query.localTarget
     t.target.key
     (Query.mkSpan
        (b.start + shiftOf t new b)
        (b.start + shiftOf t new b + strLength new))
 renamedTarget t@{ target = { local = Nothing, member = Just _ } } new =
-  Query.memberT t.target.key new
+  Query.memberTarget t.target.key new
 renamedTarget t@{ target = { local = Nothing, member = Nothing } } new =
-  Query.globalT
+  Query.globalTarget
     (strSlice t.target.key 0 (strLength t.target.key - strLength t.name) ^ new)
 
--- (a renaming whose program, elaborated again, failed: refused)
 renameFailed : Pointed -> String -> String -> Maybe String
 renameFailed t new why =
   Just
@@ -1236,30 +1066,23 @@ renameVerdict before t new errorsBefore errorsAfter after =
            ^ "` is already a name some of these occurrences would refer to")
       else Nothing))
 
--- | Why renaming would change what the program means, if it would: with
--- | every occurrence renamed, the project is elaborated again, and the
--- | new name must be written as often as the old one was, each time
--- | referring to what was renamed -- not captured by a name already
--- | there -- and no file may have more errors than it had.
--- (the files of a program a renaming changes, and every file that
--- imports one of them, directly or not: nothing else can have more
--- errors, or another occurrence.  The program is in the order of its
--- imports, so one pass finds them)
-affectedGo : List String -> List String -> List Driver.Checked -> List String
-affectedGo changed mods [] = Nil
-affectedGo changed mods (c :: rest) =
+-- nothing but a file a renaming changes, or one importing it, can have
+-- more errors or another occurrence; the program is in the order of its
+-- imports, so one pass finds them
+affectedPaths : List String -> List String -> List Driver.Checked -> List String
+affectedPaths changed mods [] = Nil
+affectedPaths changed mods (c :: rest) =
   if List.elem c.path changed
      || List.any (\d -> List.elem d mods) c.deps
-  then c.path :: affectedGo changed (c.module :: mods) rest
-  else affectedGo changed mods rest
+  then c.path :: affectedPaths changed (c.module :: mods) rest
+  else affectedPaths changed mods rest
 
 inPaths : List String -> List Driver.Checked -> List Driver.Checked
 inPaths paths program =
   List.keepIf (\(c : Driver.Checked) -> List.elem c.path paths) program
 
--- (what a renaming is held to: a local's document, as elaborated; else
--- the files of the project that have the old name or the new -- no other
--- file can come to mean something else)
+-- only a file that has the old name or the new can come to mean
+-- something else
 renameBase : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -1286,7 +1109,7 @@ renameChecked st t new = do
   before <- renameBase st t new
   affected <-
     pure
-      (affectedGo
+      (affectedPaths
          (List.map (\(b : ByFile) -> b.path) (byFile t.occurrences))
          Nil
          before.program)
@@ -1336,7 +1159,6 @@ changesOf st new (b :: rest) = do
   pure
       (MkPair u (JArray (List.map (\o -> editOf new o) b.occurrences)) :: more)
 
--- (the documents' roots, each once)
 rootsOf : {e : HFunctor}
         -> {{disk : filesystem <: e}}
         -> St
@@ -1412,7 +1234,7 @@ symbolsJson st query (c :: rest) = do
       st
       c
       (List.keepIf
-         (\(y : Query.DocSymbol) -> contains query (lower y.name))
+         (\(y : Query.DocSymbol) -> contains query (String.toLower y.name))
          (Query.symbols c))
   more <- symbolsJson st query rest
   pure (List.append here more)
@@ -1511,9 +1333,6 @@ formattedIn st id d fix = case Format.formatIn fix d.text of
              ])
       pure st
 
--- | a document laid out anew, its operators cut as the fixities of what
--- | it imports say; one that cannot be is left as it is, and nothing is
--- | said of it (its diagnostics say what is wrong)
 formatted : {e : HFunctor}
           -> {{disk : filesystem <: e}}
           -> {{wire : RPC.rpc <: e}}
@@ -1535,25 +1354,17 @@ formatted st id p = do
         l <- Load.loadProgramWith (\q -> readOpen st q) st.lib f
         formattedIn st id d (Driver.fixitiesIn l.sources)
 
--- Splitting a variable into cases
---------------------------------------------------------------------------------
-
--- | the type of a variable of an equation that does not use it: the
--- | document elaborated again, after what it imports as elaborated
--- | already, with the equation's body the variable alone
--- (the type of the variable, from the document probed)
 probedIn : List Driver.Checked
          -> Split.Spot
          -> Maybe Driver.Source
          -> Maybe String
 probedIn program s (Just source) =
   Split.typeUsedAt
-    (Driver.elabNext (dropLast program) source Nothing)
+    (Driver.elabNext (allButLast program) source Nothing)
     s.name
     (Split.probeAt s)
 probedIn program s Nothing = Nothing
 
--- (a type, or none where finding it failed)
 typeOr : Either String (Maybe String) -> Maybe String
 typeOr (Right t) = t
 typeOr (Left why) = Nothing
@@ -1634,20 +1445,15 @@ splitIn st f uri program c off = case Split.spotAt c off of
         Nothing -> Nil
       Nothing -> Nil)
 
--- (a kind of code action asked for that a rewrite is of)
 rewriteKind : Json -> Bool
 rewriteKind (JString k) = startsWith k "refactor.rewrite"
 rewriteKind _ = False
 
--- | whether a request for code actions takes a rewrite: it names no
--- | kinds, or one a rewrite is of
 wantsRewrite : Json -> Bool
 wantsRewrite p = case arr ["context", "only"] p of
   Just ks -> List.any rewriteKind ks
   Nothing -> True
 
--- | the code actions at the start of a request's range: splitting the
--- | pattern variable there into cases
 codeActions : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> {{wire : RPC.rpc <: e}}
@@ -1674,23 +1480,15 @@ codeActions a p = do
       Nothing -> pure Nil
     Nothing -> pure Nil
 
--- The module claim
---------------------------------------------------------------------------------
-
--- (the claim `module n` reads back as naming `n`, nothing wrong with it)
 claimReads : String -> Maybe Import.Claim -> Bool
 claimReads n (Just h@{ name = Just m, error = Nothing }) = strEq m n
 claimReads n _ = False
 
--- (a name a claim can say, else none)
 claimable : String -> Maybe String
 claimable n =
   if claimReads n (Import.readImports ("module " ^ n ^ "\n")).claim then Just n
   else Nothing
 
--- | the name a file's module claim is to say: the one the loader gives the
--- | file (the one E0156 asks for), if a claim can say it; none for a
--- | manifest, which has no claim
 claimOf : {e : HFunctor}
         -> {{disk : filesystem <: e}}
         -> St
@@ -1702,15 +1500,12 @@ claimOf st f =
     ps <- Load.pathsFor st.lib f
     pure (claimable (Load.moduleOf ps f))
 
--- (where a claim's name `m` is: the first thing after `module`)
 nameSpanIn : String -> Import.Claim -> String -> Params.Span
 nameSpanIn src h m =
   let from = h.span.start + 6
   in let at = from + fromMaybe 1 (indexOf m (strSlice src from h.span.end) 0)
   in Query.mkSpan at (at + strLength m)
 
--- (the claim written anew: a whole one where there is none, the name
--- after a `module (x)` that has none, the name for a wrong one)
 claimEdit : String
           -> String
           -> Maybe Import.Claim
@@ -1723,25 +1518,20 @@ claimEdit src n (Just h@{ name = Nothing }) =
 claimEdit src n (Just h@{ name = Just m }) =
   if strEq m n then Nothing else Just (MkPair (nameSpanIn src h m) n)
 
--- (a diagnostic of the claim's name: missing, E0156, or wrong, E0157)
 claimCode : Maybe String -> Bool
 claimCode (Just c) = strEq c "E0156" || strEq c "E0157"
 claimCode Nothing = False
 
--- (the diagnostics a request for code actions is for, of the claim's name)
 claimDiags : Json -> List Json
 claimDiags p =
   List.keepIf
     (\d -> claimCode (str ["code"] d))
     (fromMaybe Nil (arr ["context", "diagnostics"] p))
 
--- (a kind of code action asked for that a quick fix is of)
 quickfixKind : Json -> Bool
 quickfixKind (JString k) = startsWith k "quickfix"
 quickfixKind _ = False
 
--- | whether a request for code actions takes a quick fix: it names no
--- | kinds, or one a quick fix is of
 wantsQuickfix : Json -> Bool
 wantsQuickfix p = case arr ["context", "only"] p of
   Just ks -> List.any quickfixKind ks
@@ -1758,7 +1548,7 @@ claimAction uri src n ds (MkPair sp text) =
     [ kv "title" (jstr ("Write the module claim `module " ^ n ^ "`"))
     , kv "kind" (jstr "quickfix")
     , kv "diagnostics" (JArray ds)
-    , kv "isPreferred" jtrue
+    , kv "isPreferred" (JBool True)
     , kv
       "edit"
       (obj
@@ -1773,7 +1563,6 @@ claimAction uri src n ds (MkPair sp text) =
          ])
     ]
 
--- (the quick fix for the document `d`, its claim to say `n`)
 claimFix : Doc -> List Json -> Maybe String -> List Json
 claimFix d ds (Just n) = case claimEdit
     d.text
@@ -1783,9 +1572,6 @@ claimFix d ds (Just n) = case claimEdit
   Nothing -> Nil
 claimFix d ds Nothing = Nil
 
--- | the quick fix for a claim that names the module otherwise, or not
--- | at all, where the request is for that diagnostic: the claim the
--- | file is to have
 claimFixes : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{wire : RPC.rpc <: e}}
@@ -1805,8 +1591,6 @@ claimFixes st p = do
       Nothing -> pure Nil
     Nothing -> pure Nil
 
--- | `heff/moduleName`: the name a file's module claim is to say, else `null`
--- | (for an editor to write the claim of a file just made)
 moduleNamed : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> {{wire : RPC.rpc <: e}}
@@ -1889,7 +1673,6 @@ request st m id p =
          Just c -> List.map (\y -> docSymbol a.text y) (Query.symbols c)
          Nothing -> Nil))
     pure a.st
-  -- (in the projects of the documents open)
   else if strEq m "workspace/symbol"
   then do
     roots <- rootsOf st (OrdMap.keys st.docs)
@@ -1897,7 +1680,7 @@ request st m id p =
     js <-
       symbolsJson
         wp.st
-        (lower (fromMaybe "" (str ["query"] p)))
+        (String.toLower (fromMaybe "" (str ["query"] p)))
         (nubCheckedPaths wp.program)
     reply id (JArray js)
     pure wp.st
@@ -1942,9 +1725,6 @@ request st m id p =
     replyError id (0 - 32601) ("no method " ^ m)
     pure st
 
--- Notifications
---------------------------------------------------------------------------------
-
 registration : Json
 registration =
   message
@@ -1971,7 +1751,7 @@ registration =
          ])
     ]
 
--- (full sync: the last change is the whole text)
+-- full sync: the last change is the whole text
 lastChange : Json -> Maybe String
 lastChange p = case arr ["contentChanges"] p of
   Just cs -> case List.last cs of
@@ -2004,15 +1784,14 @@ notified st m p = do
   if strEq m "exit"
   then do
     RPC.quit (if st.shutdown then 0 else 1)
-  -- (the files of a project, changed on disk -- by `jj`, `git`,
-  -- another editor -- are told of: the client is asked to)
+  -- files changed on disk -- by `jj`, `git`, another editor -- are told
+  -- of only when the client is asked to
   else if strEq m "initialized"
   then if st.watch
     then do
       RPC.send registration
       pure st
     else pure st
-  -- (what the documents open import may be what changed)
   else if strEq m "workspace/didChangeWatchedFiles"
   then checkAll st (OrdMap.keys st.docs)
   else case mf of
@@ -2033,7 +1812,6 @@ notified st m p = do
       then case lastChange p of
         Just text -> do
           t <- RPC.now
-          -- (checked once the typing pauses)
           pure
               (withDue
                  (OrdMap.insert st.due f (t + 200))
@@ -2046,10 +1824,8 @@ notified st m p = do
           Just d -> publish d.uri Nil
           Nothing -> pure MkUnit
         pure (closed st f)
-      -- (`$/...`, and what we do not know)
       else pure st
 
--- (a text, as the file is on disk)
 asOnDisk : {e : HFunctor}
          -> {{disk : filesystem <: e}}
          -> Maybe String
@@ -2062,9 +1838,8 @@ asOnDisk (Just f) (Just text) = do
     Nothing -> False)
 asOnDisk _ _ = pure False
 
--- | whether what the project was elaborated from stays as it was: a
--- | document saved, or opened or closed as it is on disk, changes
--- | nothing; a document changed in the editor, or files on disk, do
+-- | a document saved, or opened or closed as it is on disk, changes
+-- | nothing
 keepsProject : {e : HFunctor}
              -> {{disk : filesystem <: e}}
              -> {{wire : RPC.rpc <: e}}
@@ -2100,13 +1875,8 @@ notification : {e : HFunctor}
              -> Json
              -> Co e St
 notification st m p = do
-  -- (a document changed: the project is elaborated again when asked
-  -- about)
   keep <- keepsProject st m p
   notified (if keep then st else staled st) m p
-
--- The loop
---------------------------------------------------------------------------------
 
 handle : {e : HFunctor}
        -> {{disk : filesystem <: e}}
@@ -2123,17 +1893,15 @@ handle st msg = case str ["method"] msg of
         pure st
       else request st m id (fromMaybe JNull (field "params" msg))
     Nothing -> notification st m (fromMaybe JNull (field "params" msg))
-  -- (a response: we ask nothing)
+  -- a response: we ask nothing
   Nothing -> pure st
 
--- (the documents whose typing has paused by `t`)
 dueBy : St -> Int -> List String
 dueBy st t =
   List.map
     (\(q : Pair String Int) -> fst q)
     (List.keepIf (\(q : Pair String Int) -> snd q <= t) (OrdMap.toList st.due))
 
--- (how long until the next document is due, if one is)
 nextDue : St -> Int -> Maybe Int
 nextDue st t = case OrdMap.values st.due of
   [] -> Nothing
@@ -2150,8 +1918,6 @@ checkDue st (f :: rest) = do
   st2 <- checkNow st f
   checkDue st2 rest
 
--- (a request whose handling failed, answered with an error that says
--- so; a notification, a response, nothing)
 failedReply : {e : HFunctor}
             -> {{wire : RPC.rpc <: e}}
             -> Maybe Json
@@ -2162,8 +1928,8 @@ failedReply (Just id) (Just m) why =
   replyError id (0 - 32603) ("heff failed answering " ^ m ^ " (" ^ why ^ ")")
 failedReply _ _ why = pure MkUnit
 
--- | the state after a message: a handling that failed -- a bug of
--- | heff's -- is answered, if it was a request, and what it did undone
+-- | a handling that failed -- a bug of heff's -- is answered, if it was
+-- | a request, and what it did undone
 handled : {e : HFunctor}
         -> {{wire : RPC.rpc <: e}}
         -> St
@@ -2175,19 +1941,16 @@ handled st msg (Left why) = do
   failedReply (field "id" msg) (str ["method"] msg) why
   pure st
 
--- (the documents not due any more)
 undue : OrdMap.OrdMap String Int -> List String -> OrdMap.OrdMap String Int
 undue due [] = due
 undue due (f :: rest) = undue (OrdMap.delete due f) rest
 
--- | the state after the documents due are checked; where that failed,
--- | they are not due any more, not checked again and again
+-- | where checking failed, the documents are not due any more, not
+-- | checked again and again
 dueChecked : St -> List String -> Either String St -> St
 dueChecked st fs (Right st2) = st2
 dueChecked st fs (Left why) = withDue (undue st.due fs) st
 
--- | serve, from a state: a message answered, or the documents due checked,
--- | until the client says `exit` or goes away
 serveFrom : {e : HFunctor}
           -> {{disk : filesystem <: e}}
           -> {{wire : RPC.rpc <: e}}
@@ -2205,11 +1968,8 @@ serveFrom st = do
       t2 <- RPC.now
       r <- RPC.attempt (\u -> checkDue st (dueBy st t2))
       serveFrom (dueChecked st (dueBy st t2) r)
-    -- (the client went away without `exit`)
     Closed -> RPC.quit 1
 
--- | serve on stdin/stdout, on the host `h0` (the standard library, the
--- | style of paths)
 serve : {e : HFunctor}
       -> {{disk : filesystem <: e}}
       -> {{wire : RPC.rpc <: e}}
@@ -2225,9 +1985,4 @@ serve h0 = do
          Nothing
          False
          False
-         { lib = lib
-         , mod = h0.mod
-         , cwd = h0.cwd
-         , style = h0.style
-         , heff = h0.heff
-         })
+         { h0 | lib = lib })

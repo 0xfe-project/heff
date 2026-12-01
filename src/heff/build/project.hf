@@ -1,33 +1,11 @@
--- A project's package.hf: a heff file, read without elaborating it.  It
--- holds one definition, `package`, a record of strings and lists of
--- records (the manifest's type is its type, for the editor and for
--- `heff publish`); its imports and the signature are passed over:
---
---   import manifest
---
---   package : Package
---   package =
---     { module = "github.com/someone/hello"
---     , heff = "0.1.0"
---     , require = [{ name = "json", path = "github.com/x/json", version = "1.2.0" }]
---     , replace = [{ name = "json", dir = "../json" }]
---     }
---
--- Nothing else is read: no definition but `package`, no expression but
--- a literal.  A field that has a default in the manifest's type may be left
--- out, as there (`require` and `replace` are empty lists, a build.hf's
--- `ships` too).  What is read is checked: a version is `a.b.c` (a
--- required one may be a commit's pseudo-version, `N.0.0-TIME-COMMIT`), a
--- required package's path ends in `/vN` when its version's major N is 2
--- or more (and only then), names are not required twice, a replaced name
--- is required.
+-- A project's package.hf, read without elaborating it: no definition
+-- but `package`, no expression but a literal.
 
 module heff.build.project
 
 import array as Array
 import heff.syntax.fmt.lex as Lex
 
--- | a literal of package.hf (or a build.hf), and the token it starts at
 data Lit
   = LStr String Lex.Tok
   | LTag String Lex.Tok
@@ -40,22 +18,17 @@ litTok (LTag _ t) = t
 litTok (LList _ t) = t
 litTok (LRec _ t) = t
 
--- | what is wrong, and where (an offset into the text)
 type Problem = { at : Int, msg : String }
 
 problemAt : Lex.Tok -> String -> Problem
 problemAt t msg = { at = t.start, msg = msg }
 
--- (a literal read, and the token after it; or what is wrong)
 type Got a = Either Problem (Pair a Int)
 
--- | what reads a literal, and the lists and records that hold literals,
--- | call one another through this record
 type LitReader = { lit : Array Lex.Tok -> Int -> Got Lit }
 
--- (what is wrong where a token past the end of the text is asked for:
--- the reader stops at the token the lexer ends it with, and asks for
--- none past it -- were it to, it is said there)
+-- the reader stops at the token the lexer ends the text with, so
+-- this is said only if it asks past it
 pastTheEnd : {a : Type} -> Array Lex.Tok -> Either Problem a
 pastTheEnd ts =
   Left
@@ -70,14 +43,13 @@ pastTheEnd ts =
 isPunct : String -> Lex.Tok -> Bool
 isPunct x t = strEq t.kind "punct" && strEq t.text x
 
--- (a list's items from `i`, those so far in `acc`, last first)
-itemsGo : LitReader -> Array Lex.Tok -> Int -> List Lit -> Got (List Lit)
-itemsGo r ts i acc = case r.lit ts i of
+readItems : LitReader -> Array Lex.Tok -> Int -> List Lit -> Got (List Lit)
+readItems r ts i acc = case r.lit ts i of
   Left p -> Left p
   Right (MkPair x j) -> case Array.index ts j of
     Nothing -> pastTheEnd ts
     Just t ->
-      if isPunct "," t then itemsGo r ts (j + 1) (x :: acc)
+      if isPunct "," t then readItems r ts (j + 1) (x :: acc)
       else if isPunct "]" t
       then Right (MkPair (List.reverse (x :: acc)) (j + 1))
       else Left
@@ -85,13 +57,12 @@ itemsGo r ts i acc = case r.lit ts i of
              t
              "expected `,` or `]`: an item is a literal, nothing is computed")
 
--- (a record's fields from `i`)
-fieldsGo : LitReader
-         -> Array Lex.Tok
-         -> Int
-         -> List (Pair String Lit)
-         -> Got (List (Pair String Lit))
-fieldsGo r ts i acc = case Array.index ts i of
+readFields : LitReader
+           -> Array Lex.Tok
+           -> Int
+           -> List (Pair String Lit)
+           -> Got (List (Pair String Lit))
+readFields r ts i acc = case Array.index ts i of
   Nothing -> pastTheEnd ts
   Just name ->
     if not (strEq name.kind "var")
@@ -107,7 +78,7 @@ fieldsGo r ts i acc = case Array.index ts i of
             Nothing -> pastTheEnd ts
             Just t ->
               if isPunct "," t
-              then fieldsGo r ts (j + 1) (MkPair name.text x :: acc)
+              then readFields r ts (j + 1) (MkPair name.text x :: acc)
               else if isPunct "}" t
               then Right
                   (MkPair
@@ -126,8 +97,8 @@ recordAt : Lex.Tok -> Got (List (Pair String Lit)) -> Got Lit
 recordAt t (Left p) = Left p
 recordAt t (Right (MkPair fs j)) = Right (MkPair (LRec fs t) j)
 
-litF : LitReader -> Array Lex.Tok -> Int -> Got Lit
-litF r ts i = case Array.index ts i of
+readLit : LitReader -> Array Lex.Tok -> Int -> Got Lit
+readLit r ts i = case Array.index ts i of
   Nothing -> pastTheEnd ts
   Just t ->
     if strEq t.kind "str" then Right (MkPair (LStr t.text t) (i + 1))
@@ -137,24 +108,19 @@ litF r ts i = case Array.index ts i of
           Nothing -> pastTheEnd ts
           Just next ->
             if isPunct "]" next then Right (MkPair (LList Nil t) (i + 2))
-            else listAt t (itemsGo r ts (i + 1) Nil))
-    else if isPunct "{" t then recordAt t (fieldsGo r ts (i + 1) Nil)
+            else listAt t (readItems r ts (i + 1) Nil))
+    else if isPunct "{" t then recordAt t (readFields r ts (i + 1) Nil)
     else Left
         (problemAt
            t
            "a manifest holds strings, tags `X`, lists `[...]` and records `{...}`, nothing else")
 
 litReader : LitReader
-litReader = { lit = \ts i -> litF litReader ts i }
-
--- The declarations
---------------------------------------------------------------------------------
+litReader = { lit = \ts i -> readLit litReader ts i }
 
 startsDecl : Lex.Tok -> Bool
 startsDecl t = strEq t.kind "eof" || (t.first && t.col == 0)
 
--- (the next declaration's first token, from `i` on: the token the lexer
--- ends with, at the latest; from past it, where it is)
 nextDecl : Array Lex.Tok -> Int -> Int
 nextDecl ts i = case Array.index ts i of
   Just t -> if startsDecl t then i else nextDecl ts (i + 1)
@@ -163,16 +129,13 @@ nextDecl ts i = case Array.index ts i of
 isSym : String -> Lex.Tok -> Bool
 isSym x t = strEq t.kind "sym" && strEq t.text x
 
--- | the literal `name` is defined as in `file` (package.hf, `package`;
--- | a build.hf, `build`), the declarations from `i` on read (`found`: it,
--- | if it has been met)
-declsGo : String
-        -> String
-        -> Array Lex.Tok
-        -> Int
-        -> Maybe Lit
-        -> Either Problem Lit
-declsGo file name ts i found = case Array.index ts i of
+readDecls : String
+          -> String
+          -> Array Lex.Tok
+          -> Int
+          -> Maybe Lit
+          -> Either Problem Lit
+readDecls file name ts i found = case Array.index ts i of
   Nothing -> pastTheEnd ts
   Just t ->
     if strEq t.kind "eof"
@@ -180,11 +143,11 @@ declsGo file name ts i found = case Array.index ts i of
           Just x -> Right x
           Nothing -> Left (problemAt t (file ^ " defines no `" ^ name ^ "`")))
     else if strEq t.kind "kw" && strEq t.text "import"
-    then declsGo file name ts (nextDecl ts (i + 1)) found
+    then readDecls file name ts (nextDecl ts (i + 1)) found
     else if strEq t.kind "var"
             && strEq t.text name
             && maybe False (isSym ":") (Array.index ts (i + 1))
-    then declsGo file name ts (nextDecl ts (i + 1)) found
+    then readDecls file name ts (nextDecl ts (i + 1)) found
     else if strEq t.kind "var"
             && strEq t.text name
             && maybe False (isSym "=") (Array.index ts (i + 1))
@@ -196,7 +159,7 @@ declsGo file name ts i found = case Array.index ts i of
             Right (MkPair x j) -> case Array.index ts j of
               Nothing -> pastTheEnd ts
               Just after ->
-                if startsDecl after then declsGo file name ts j (Just x)
+                if startsDecl after then readDecls file name ts j (Just x)
                 else Left
                     (problemAt
                        after
@@ -211,17 +174,10 @@ declsGo file name ts i found = case Array.index ts i of
             ^ name
             ^ "` (its signature and its definition), nothing else"))
 
--- What it says
---------------------------------------------------------------------------------
-
--- | a package required: the name it is imported by, where it is fetched
--- | from, its least version
 type Require = { name : String, path : String, version : String }
 
--- | a required package taken from a directory instead
 type Replace = { name : String, dir : String }
 
--- | what a package.hf says
 type Package =
   { module : String
   , heff : String
@@ -229,23 +185,14 @@ type Package =
   , replace : List Replace
   }
 
-rangeFrom : Int -> Int -> List Int
-rangeFrom i n = if i >= n then Nil else i :: rangeFrom (i + 1) n
-
-headM : List Int -> Maybe Int
-headM (x :: _) = Just x
-headM [] = Nothing
-
--- (the digits of a version's part: no sign, no leading zero)
 isNumber : String -> Bool
 isNumber s =
   strLength s > 0
   && List.all
     (\c -> 48 <= c && c <= 57)
-    (List.map (\i -> byteAt s i) (rangeFrom 0 (strLength s)))
+    (List.map (\i -> byteAt s i) (List.range 0 (strLength s - 1)))
   && (strLength s == 1 || not (byteAt s 0 == 48))
 
--- | a version's three numbers, if it is `a.b.c`
 version : String -> Maybe (List Int)
 version v = case split "." v of
   [a, b, c] ->
@@ -254,7 +201,6 @@ version v = case split "." v of
     else Nothing
   _ -> Nothing
 
--- (the bytes of a pseudo-version's time, and of its commit)
 isDigit : Int -> Bool
 isDigit c = 48 <= c && c <= 57
 
@@ -262,9 +208,9 @@ isHex : Int -> Bool
 isHex c = isDigit c || (97 <= c && c <= 102)
 
 allBytes : (Int -> Bool) -> String -> Bool
-allBytes ok s = List.all (\i -> ok (byteAt s i)) (rangeFrom 0 (strLength s))
+allBytes ok s =
+  List.all (\i -> ok (byteAt s i)) (List.range 0 (strLength s - 1))
 
--- (a pseudo-version's base: `N.0.0`)
 isPseudoBase : Maybe (List Int) -> Bool
 isPseudoBase (Just [_, b, c]) = b == 0 && c == 0
 isPseudoBase _ = False
@@ -280,14 +226,9 @@ pseudoParts [base, time, commit] =
   else Nothing
 pseudoParts _ = Nothing
 
--- | a pseudo-version's commit, if it is one: `N.0.0-TIME-COMMIT`, what
--- | `heff get` records for a commit no tag is on -- its time (UTC,
--- | `YYYYMMDDhhmmss`) and the first 12 hex digits of its hash
 pseudoCommit : String -> Maybe (Pair String String)
 pseudoCommit v = pseudoParts (split "-" v)
 
--- (a version's numbers, and what orders versions of the same numbers:
--- "" for a release, a pseudo-version's time and commit before it)
 keyFrom : String -> Maybe (Pair String String) -> Pair (List Int) String
 keyFrom v (Just (MkPair time commit)) =
   MkPair
@@ -298,8 +239,6 @@ keyFrom v Nothing = MkPair (fromMaybe Nil (version v)) ""
 versionKey : String -> Pair (List Int) String
 versionKey v = keyFrom v (pseudoCommit v)
 
--- | a version a package is required at: `a.b.c`, a release, or a
--- | commit's pseudo-version
 -- | >>> isVersion "1.2.0"
 -- | True
 -- | >>> isVersion "0.0.0-20261017093000-3fa9c1e2b4d7"
@@ -313,8 +252,6 @@ versionKey v = keyFrom v (pseudoCommit v)
 isVersion : String -> Bool
 isVersion v = List.length (fst (versionKey v)) == 3
 
--- | a heff of version `running` builds a project written for `wanted`:
--- | the same major, and not older; under 1.0.0, the same minor
 -- | >>> compatible [0, 1, 0] [0, 1, 3]
 -- | True
 -- | >>> compatible [0, 1, 4] [0, 1, 3]
@@ -329,13 +266,9 @@ compatible [wa, wb, wc] [ra, rb, rc] =
   else ra == wa && (rb > wb || (rb == wb && rc >= wc))
 compatible _ _ = False
 
--- (a path's last part)
-lastPart : String -> String
-lastPart p = case List.reverse (split "/" p) of
-  x :: _ -> x
-  [] -> p
+lastPathPart : String -> String
+lastPathPart p = fromMaybe p (List.last (split "/" p))
 
--- | `/vN` the path must end in for a version of major `n`, if any
 majorSuffix : Int -> Maybe String
 majorSuffix n = if n >= 2 then Just ("v" ^ debug n) else Nothing
 
@@ -345,20 +278,15 @@ isMajorPart x =
   && strEq (strSlice x 0 1) "v"
   && isNumber (strSlice x 1 (strLength x))
 
--- | what a package's name is: a module name's first part, so lowercase
--- | (a capitalised name is a tag)
 nameRule : String
 nameRule = "a lowercase letter, then lowercase letters, digits and `_`"
 
--- | the first part of the modules a project's tests are, so no package's
 testsModule : String
 testsModule = "test"
 
--- (a byte of a package's name: a lowercase letter, a digit or `_`)
 isNameByte : Int -> Bool
 isNameByte c = (97 <= c && c <= 122) || (48 <= c && c <= 57) || c == 95
 
--- | why `x` cannot name a package, if it cannot
 -- | >>> whyNoName "json"
 -- | Nothing
 -- | >>> whyNoName "myApp"
@@ -372,39 +300,30 @@ whyNoName x =
      || not
        (List.all
           isNameByte
-          (List.map (\i -> byteAt x i) (rangeFrom 0 (strLength x))))
+          (List.map (\i -> byteAt x i) (List.range 0 (strLength x - 1))))
   then Just nameRule
   else if strEq x testsModule
   then Just ("the project's tests are the modules under `" ^ testsModule ^ "`")
   else Nothing
 
--- | a name a package is imported by: a module name's first part
 isName : String -> Bool
 isName x = case whyNoName x of
   Just _ -> False
   Nothing -> True
 
--- Reading the literal into a Package
---------------------------------------------------------------------------------
-
 type Check a = Either Problem a
 
--- | a field of a manifest's record, and what it is where it is left out,
--- | if it may be: the manifest type's default, there at the record
 type Field = { name : String, left : Maybe (Lex.Tok -> Lit) }
 
 required : String -> Field
 required x = { name = x, left = Nothing }
 
--- (a field that is an empty list where it is left out)
 orNone : String -> Field
 orNone x = { name = x, left = Just (\t -> LList Nil t) }
 
--- (a field that is `False` where it is left out)
 orFalse : String -> Field
 orFalse x = { name = x, left = Just (\t -> LTag "False" t) }
 
--- (`a`, `a and b`, `a, b and c`)
 andList : List String -> String
 andList [] = ""
 andList [x] = x
@@ -416,8 +335,6 @@ leftOutNames [] = Nil
 leftOutNames (f@{ left = Just _ } :: rest) = f.name :: leftOutNames rest
 leftOutNames ({ left = Nothing } :: rest) = leftOutNames rest
 
--- | the fields a record of the type has, in order, and which of them it
--- | may leave out (as the elaborator says it, `heff check`)
 fieldsSaid : List Field -> String
 fieldsSaid fields =
   "the fields are "
@@ -426,8 +343,6 @@ fieldsSaid fields =
   ^ (if List.null (leftOutNames fields) then ""
      else " (" ^ andList (leftOutNames fields) ^ " may be left out)")
 
--- (the next field written, if it is `x`: its literal, and the fields
--- written after it)
 taken : String
       -> List (Pair String Lit)
       -> Maybe (Pair Lit (List (Pair String Lit)))
@@ -435,7 +350,6 @@ taken x (MkPair y v :: more) =
   if strEq x y then Just (MkPair v more) else Nothing
 taken x [] = Nothing
 
--- (what field `f` is where it is left out, if it may be; at `t`)
 leftOut : Lex.Tok -> Field -> Maybe Lit
 leftOut t { left = Just mk } = Just (mk t)
 leftOut t { left = Nothing } = Nothing
@@ -444,8 +358,6 @@ consLit : Lit -> Maybe (List Lit) -> Maybe (List Lit)
 consLit v (Just vs) = Just (v :: vs)
 consLit v Nothing = Nothing
 
--- (each field: the next written, if it is that one, else what it is left
--- out; at the record's token `t`)
 fieldsIn : Lex.Tok -> List Field -> List (Pair String Lit) -> Maybe (List Lit)
 fieldsIn t [] [] = Just Nil
 fieldsIn t [] (_ :: _) = Nothing
@@ -455,8 +367,6 @@ fieldsIn t (f :: rest) written = case taken f.name written of
     Just v -> consLit v (fieldsIn t rest written)
     Nothing -> Nothing
 
--- (a record with these fields, in this order, as the type has them, those
--- with a default perhaps left out)
 fieldsAre : List Field -> Lit -> Check (List Lit)
 fieldsAre fields (LRec fs t) = case fieldsIn t fields fs of
   Just xs -> Right xs
@@ -490,21 +400,18 @@ nameOf x = case str x of
     Just why ->
       Left (problemAt (litTok x) ("`" ^ n ^ "` cannot name a package: " ^ why))
 
--- | what is wrong with fetching version `v` from `path`, if anything: its
--- | `/vN` and the version's major disagree
 majorMismatch : String -> String -> Maybe String
 majorMismatch path v = case majorSuffix
-    (fromMaybe 0 (headM (fst (versionKey v)))) of
+    (fromMaybe 0 (List.head (fst (versionKey v)))) of
   Just suffix ->
-    if strEq (lastPart path) suffix then Nothing
+    if strEq (lastPathPart path) suffix then Nothing
     else Just ("version " ^ v ^ " is fetched from a path ending in /" ^ suffix)
   Nothing ->
-    if isMajorPart (lastPart path)
+    if isMajorPart (lastPathPart path)
     then Just
         ("version " ^ v ^ " is fetched from a path without a /vN ending")
     else Nothing
 
--- (the path's `/vN` agrees with the version's major)
 pathFor : Lit -> String -> Check String
 pathFor x v = case str x of
   Left p -> Left p
@@ -512,7 +419,6 @@ pathFor x v = case str x of
     Just why -> Left (problemAt (litTok x) why)
     Nothing -> Right path
 
--- (a version required: a release, or a commit's pseudo-version)
 requiredOf : Lit -> Check String
 requiredOf x = case str x of
   Left p -> Left p
@@ -547,21 +453,11 @@ replaceOf x = case fieldsAre [required "name", required "dir"] x of
       Right dir -> Right { name = name, dir = dir }
   Right _ -> Left (problemAt (litTok x) "expected a record `{...}`")
 
-consCheck : {a : Type} -> Check a -> Check (List a) -> Check (List a)
-consCheck (Left p) _ = Left p
-consCheck (Right y) (Left p) = Left p
-consCheck (Right y) (Right ys) = Right (y :: ys)
-
-allOf : {a : Type} -> (Lit -> Check a) -> List Lit -> Check (List a)
-allOf f [] = Right Nil
-allOf f (x :: rest) = consCheck (f x) (allOf f rest)
-
--- (the first name required twice, and where)
-twiceGo : List String -> List (Pair String Lit) -> Maybe (Pair String Lit)
-twiceGo seen [] = Nothing
-twiceGo seen (MkPair n x :: rest) =
+firstRepeated : List String -> List (Pair String Lit) -> Maybe (Pair String Lit)
+firstRepeated seen [] = Nothing
+firstRepeated seen (MkPair n x :: rest) =
   if List.elem n seen then Just (MkPair n x)
-  else twiceGo (n :: seen) rest
+  else firstRepeated (n :: seen) rest
 
 requiredNames : List Lit -> List Require -> List (Pair String Lit)
 requiredNames xs rs = List.zipWith (\x (r : Require) -> MkPair r.name x) xs rs
@@ -569,35 +465,21 @@ requiredNames xs rs = List.zipWith (\x (r : Require) -> MkPair r.name x) xs rs
 replacedNames : List Lit -> List Replace -> List (Pair String Lit)
 replacedNames xs rs = List.zipWith (\x (r : Replace) -> MkPair r.name x) xs rs
 
--- (a replaced name that is not required)
 unrequired : List String -> List (Pair String Lit) -> Maybe (Pair String Lit)
-unrequired names [] = Nothing
-unrequired names (MkPair n x :: rest) =
-  if List.elem n names then unrequired names rest else Just (MkPair n x)
+unrequired names named =
+  List.find (\(p : Pair String Lit) -> not (List.elem (fst p) names)) named
 
--- heff's own package
---------------------------------------------------------------------------------
--- The package `heff` is heff's: its library and its source.  The
--- compiler keeps the name: no package requires it or replaces it (it
--- comes with heff), and a project names itself so only where heff is
--- built or installed from.
-
--- | the package heff is
 heffModule : String
 heffModule = "heff"
 
--- (a problem with heff's own package: E0347)
 reserved : String -> String
 reserved msg = "error[E0347]: " ^ msg
 
--- | what is said of a project naming itself heff's own package where
--- | heff is not built or installed from
 claimMsg : String
 claimMsg =
   reserved
     "the package `heff` is heff's own, and this is not the checkout heff is built in or was installed from: name the project otherwise"
 
--- | what is said of requiring heff's own package
 requireMsg : String
 requireMsg =
   reserved
@@ -610,23 +492,19 @@ replaceMsg n =
      ^ n
      ^ "` is the package `heff`, heff's own, which comes with heff: it is not replaced")
 
--- (the first of `named` whose name is one of `names`)
 firstNamed : List String -> List (Pair String Lit) -> Maybe (Pair String Lit)
-firstNamed names [] = Nothing
-firstNamed names (MkPair n x :: rest) =
-  if List.elem n names then Just (MkPair n x) else firstNamed names rest
+firstNamed names named =
+  List.find (\(p : Pair String Lit) -> List.elem (fst p) names) named
 
 requiredPaths : List Lit -> List Require -> List (Pair String Lit)
 requiredPaths xs rs = List.zipWith (\x (r : Require) -> MkPair r.path x) xs rs
 
--- (the names heff's own package is required by)
 heffNames : List Require -> List String
 heffNames rs =
   List.map
     (\(r : Require) -> r.name)
     (List.keepIf (\(r : Require) -> strEq r.path heffModule) rs)
 
--- (heff's own package is neither replaced nor required)
 checkHeff : List Lit -> List Require -> List Lit -> List Replace -> Check Unit
 checkHeff rxs rs pxs ps = case firstNamed
     (heffNames rs)
@@ -637,10 +515,10 @@ checkHeff rxs rs pxs ps = case firstNamed
     Nothing -> Right MkUnit
 
 checkNames : List Lit -> List Require -> List Lit -> List Replace -> Check Unit
-checkNames rxs rs pxs ps = case twiceGo Nil (requiredNames rxs rs) of
+checkNames rxs rs pxs ps = case firstRepeated Nil (requiredNames rxs rs) of
   Just (MkPair n x) ->
     Left (problemAt (litTok x) ("`" ^ n ^ "` is required twice"))
-  Nothing -> case twiceGo Nil (replacedNames pxs ps) of
+  Nothing -> case firstRepeated Nil (replacedNames pxs ps) of
     Just (MkPair n x) ->
       Left (problemAt (litTok x) ("`" ^ n ^ "` is replaced twice"))
     Nothing -> case unrequired
@@ -658,18 +536,17 @@ packageOf4 m h rq rp = case str m of
     Left p -> Left p
     Right hv -> case items rq of
       Left p -> Left p
-      Right rxs -> case allOf requireOf rxs of
+      Right rxs -> case traverse requireOf rxs of
         Left p -> Left p
         Right rs -> case items rp of
           Left p -> Left p
-          Right pxs -> case allOf replaceOf pxs of
+          Right pxs -> case traverse replaceOf pxs of
             Left p -> Left p
             Right ps -> case checkNames rxs rs pxs ps of
               Left p -> Left p
               Right _ ->
                 Right { module = mpath, heff = hv, require = rs, replace = ps }
 
--- (a package.hf's fields)
 packageFields : List Field
 packageFields =
   [required "module", required "heff", orNone "require", orNone "replace"]
@@ -680,29 +557,13 @@ packageOf x = case fieldsAre packageFields x of
   Right [m, h, rq, rp] -> packageOf4 m h rq rp
   Right _ -> Left (problemAt (litTok x) "expected a record `{...}`")
 
-lexedTokens : Lex.Lexed -> List Lex.Tok
-lexedTokens l = l.tokens
-
-lexedErrors : Lex.Lexed -> List Lex.Err
-lexedErrors l = l.errors
-
--- (a package.hf's text, its `package` literal read)
 packageLit : String -> Check Lit
-packageLit src = case lexedErrors (Lex.lex src) of
+packageLit src =
+  let lexed : Lex.Lexed = Lex.lex src
+  in case lexed.errors of
   e :: _ -> Left { at = e.start, msg = e.msg }
-  [] ->
-    declsGo
-      "package.hf"
-      "package"
-      (Array.fromList (lexedTokens (Lex.lex src)))
-      0
-      Nothing
+  [] -> readDecls "package.hf" "package" (Array.fromList lexed.tokens) 0 Nothing
 
-packageFrom : Check Lit -> Check Package
-packageFrom (Left p) = Left p
-packageFrom (Right x) = packageOf x
-
--- | a package.hf's text, read
 -- | >>> readPackage "import manifest\n\npackage : Package\npackage =\n  { module = \"m\"\n  , heff = \"0.1.0\"\n  , require = [{ name = \"json\", path = \"x.org/json\", version = \"1.2.0\" }]\n  , replace = []\n  }\n"
 -- | Right { module = "m", heff = "0.1.0", require = [{ name = "json", path = "x.org/json", version = "1.2.0" }], replace = [] }
 -- | >>> readPackage "package = { module = \"m\", heff = \"0.1\", require = [], replace = [] }"
@@ -734,7 +595,7 @@ packageFrom (Right x) = packageOf x
 -- | >>> readPackage "helper = 1\npackage = { module = \"m\", heff = \"0.1.0\", require = [], replace = [] }"
 -- | Left { at = 0, msg = "package.hf holds imports, and `package` (its signature and its definition), nothing else" }
 readPackage : String -> Check Package
-readPackage src = packageFrom (packageLit src)
+readPackage src = either (\p -> Left p) packageOf (packageLit src)
 
 claimAt : Check (List Lit) -> Problem
 claimAt (Right (m :: _)) = problemAt (litTok m) claimMsg
@@ -744,24 +605,11 @@ claimOf : Check Lit -> Problem
 claimOf (Right x) = claimAt (fieldsAre packageFields x)
 claimOf (Left _) = { at = 0, msg = claimMsg }
 
--- | what is said of the package.hf `src`, naming itself heff's own
--- | package where heff is not built or installed from: at its `module`
 -- | >>> (claimed "package = { module = \"heff\", heff = \"0.1.0\" }").at
 -- | 21
 claimed : String -> Problem
 claimed src = claimOf (packageLit src)
 
--- A program's build.hf
---------------------------------------------------------------------------------
-
--- | what a build.hf says: app/X/main.hf is the program X, its computation
--- | `run` compiled by `backend` (`C`, `Page`: "c", "page"); `ships`, the
--- | files and directories of the project's root that `heff install` puts
--- | in the heff home with it, beside bin/; `fuel`, whether it is built
--- | with fuel: each loop ticked, for std.fuel's `limited`;
--- | `includeDirs` and `libDirs`, where the C compiler also looks for the
--- | headers and the libraries its modules' C needs (from the project's
--- | root, where relative)
 type Build =
   { backend : String
   , run : String
@@ -777,9 +625,6 @@ backendOf (LTag "Page" t) = Right "page"
 backendOf (LTag b t) = Left (problemAt t ("no backend " ^ b ^ ": C or Page"))
 backendOf x = Left (problemAt (litTok x) "expected a backend: C or Page")
 
--- | what is wrong with a program shipping `n`, if anything: it is the
--- | name of a file or a directory of the project's root (and, so, of the
--- | heff home, where bin/ is the programs')
 shipWrong : String -> Maybe String
 shipWrong "bin" =
   Just
@@ -806,7 +651,7 @@ shippedOf x = case str x of
 shipsOf : Lit -> Check (List String)
 shipsOf x = case items x of
   Left p -> Left p
-  Right xs -> allOf shippedOf xs
+  Right xs -> traverse shippedOf xs
 
 boolOf : Lit -> Check Bool
 boolOf (LTag "True" t) = Right True
@@ -823,9 +668,8 @@ dirOf x = case str x of
 dirsOf : Lit -> Check (List String)
 dirsOf x = case items x of
   Left p -> Left p
-  Right xs -> allOf dirOf xs
+  Right xs -> traverse dirOf xs
 
--- (the search directories of a build whose other fields are read)
 buildDirs : String -> String -> List String -> Bool -> Lit -> Lit -> Check Build
 buildDirs backend run ships fuel i l = case dirsOf i of
   Left p -> Left p
@@ -866,7 +710,6 @@ buildOf x = case fieldsAre
   Right [b, r, s, f, i, l] -> buildOf6 b r s f i l
   Right _ -> Left (problemAt (litTok x) "expected a record `{...}`")
 
--- | a build.hf's text, read
 -- | >>> readBuild "import manifest\n\nbuild : Build\nbuild = { backend = C, run = \"main\", ships = [] }\n"
 -- | Right { backend = "c", run = "main", ships = [], fuel = False, includeDirs = [], libDirs = [] }
 -- | >>> readBuild "build = { backend = C, run = \"main\", ships = [\"lib\", \"package.hf\"] }"
@@ -894,36 +737,33 @@ buildOf x = case fieldsAre
 -- | >>> readBuild "build = { backend = C, run = \"main\", includeDirs = [\"vendor/include\"], libDirs = [\"/opt/lib\"] }"
 -- | Right { backend = "c", run = "main", ships = [], fuel = False, includeDirs = ["vendor/include"], libDirs = ["/opt/lib"] }
 readBuild : String -> Check Build
-readBuild src = case lexedErrors (Lex.lex src) of
+readBuild src =
+  let lexed : Lex.Lexed = Lex.lex src
+  in case lexed.errors of
   e :: _ -> Left { at = e.start, msg = e.msg }
-  [] -> case declsGo
+  [] -> case readDecls
       "build.hf"
       "build"
-      (Array.fromList (lexedTokens (Lex.lex src)))
+      (Array.fromList lexed.tokens)
       0
       Nothing of
     Left p -> Left p
     Right x -> buildOf x
 
--- Versions, and where they are fetched from
---------------------------------------------------------------------------------
+numbersNewer : List Int -> List Int -> Bool
+numbersNewer (x :: xs) (y :: ys) = x > y || (x == y && numbersNewer xs ys)
+numbersNewer _ _ = False
 
-newerGo : List Int -> List Int -> Bool
-newerGo (x :: xs) (y :: ys) = x > y || (x == y && newerGo xs ys)
-newerGo _ _ = False
-
--- (of the same numbers: a release is newer than a pseudo-version, and
--- pseudo-versions are ordered by time, then commit)
+-- of the same numbers: a release (`""`) is newer than a pseudo-version,
+-- and pseudo-versions are ordered by time, then commit
 laterOf : String -> String -> Bool
 laterOf a b =
   if strEq a "" then not (strEq b "") else not (strEq b "") && strLt b a
 
 newerKey : Pair (List Int) String -> Pair (List Int) String -> Bool
 newerKey (MkPair xs a) (MkPair ys b) =
-  newerGo xs ys || (not (newerGo ys xs) && laterOf a b)
+  numbersNewer xs ys || (not (numbersNewer ys xs) && laterOf a b)
 
--- | version `a` is newer than `b`; a pseudo-version `N.0.0-TIME-COMMIT`
--- | is older than release `N.0.0`
 -- | >>> newer "1.10.0" "1.9.3"
 -- | True
 -- | >>> newer "1.2.0" "1.2.0"
@@ -941,43 +781,27 @@ newerKey (MkPair xs a) (MkPair ys b) =
 newer : String -> String -> Bool
 newer a b = newerKey (versionKey a) (versionKey b)
 
--- | the pseudo-version of a commit of the package at `path`, by its time
--- | (UTC, `YYYYMMDDhhmmss`) and hash: of the path's major, `N.0.0-...`
--- | for a path ending in `/vN`, else `0.0.0-...`
 -- | >>> pseudoVersion "x.org/j" "20261017093000" "3fa9c1e2b4d7a0b1c2d3e4f5a6b7c8d9e0f1a2b3"
 -- | "0.0.0-20261017093000-3fa9c1e2b4d7"
 -- | >>> pseudoVersion "x.org/j/v2" "20261017093000" "3fa9c1e2b4d7a0b1c2d3e4f5a6b7c8d9e0f1a2b3"
 -- | "2.0.0-20261017093000-3fa9c1e2b4d7"
 pseudoVersion : String -> String -> String -> String
 pseudoVersion path time hash =
-  (if isMajorPart (lastPart path)
-   then strSlice (lastPart path) 1 (strLength (lastPart path))
-   else "0")
+  let last = lastPathPart path
+  in (if isMajorPart last then strSlice last 1 (strLength last) else "0")
   ^ ".0.0-"
   ^ time
   ^ "-"
   ^ strSlice hash 0 12
 
--- | the repository a package is fetched from: its path, without a `/vN`
--- | (each major is a tag of the one repository)
 -- | >>> repoOf "github.com/x/json/v2"
 -- | "github.com/x/json"
 repoOf : String -> String
 repoOf path =
-  if isMajorPart (lastPart path)
-  then strSlice path 0 (strLength path - strLength (lastPart path) - 1)
+  let last = lastPathPart path
+  in if isMajorPart last
+  then strSlice path 0 (strLength path - strLength last - 1)
   else path
-
--- heff.sum
---------------------------------------------------------------------------------
--- A line for each version of a package the project reaches, fetched (not
--- replaced): its path, its version, and the git tree its tag (or, for a
--- pseudo-version, its commit) is of --
---
---   github.com/x/json 1.2.0 tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904
---   github.com/x/yaml 0.0.0-20261017093000-3fa9c1e2b4d7 tree:9a0b...
---
--- A tag moved to another tree since is an error.
 
 type Sum = { path : String, version : String, hash : String }
 
@@ -994,38 +818,34 @@ sumLine at line = case words line of
           "a line of heff.sum is a path, a version and a tree, and nothing else"
       }
 
-sumGo : Int -> List String -> Check (List Sum)
-sumGo at [] = Right Nil
-sumGo at (l :: rest) = case sumLine at l of
+sumLines : Int -> List String -> Check (List Sum)
+sumLines at [] = Right Nil
+sumLines at (l :: rest) = case sumLine at l of
   Left p -> Left p
   Right xs ->
     either
       (\p -> Left p)
-      (\ys -> Right (List.append xs ys))
-      (sumGo (at + strLength l + 1) rest)
+      (\ys -> Right (xs ++ ys))
+      (sumLines (at + strLength l + 1) rest)
 
--- | a heff.sum's text, read
 -- | >>> readSum "a.org/x 1.0 tree:1\n"
 -- | Left { at = 0, msg = "`1.0` is no version: write `a.b.c`" }
 readSum : String -> Check (List Sum)
-readSum text = sumGo 0 (split "\n" text)
+readSum text = sumLines 0 (split "\n" text)
 
--- | the tree heff.sum says version `v` of `path` is, if it says one
 sumOf : List Sum -> String -> String -> Maybe String
-sumOf sums path v = case List.keepIf
+sumOf sums path v = case List.find
     (\(s : Sum) -> strEq s.path path && strEq s.version v)
     sums of
-  s :: _ -> Just s.hash
-  [] -> Nothing
+  Just s -> Just s.hash
+  Nothing -> Nothing
 
--- (what orders a version among the others, as `newer` does: its numbers,
--- then whether it is a release -- after a pseudo-version of the same
--- numbers -- then a pseudo-version's time and commit)
+-- a release goes after a pseudo-version of the same numbers, as in
+-- `newer`
 versionOrder : String -> Pair (List Int) (Pair Bool String)
 versionOrder v = case versionKey v of
   MkPair xs later -> MkPair xs (MkPair (strEq later "") later)
 
--- | heff.sum's text: a line each, by path, then version
 -- | >>> showSum (either (\_ -> Nil) id (readSum "b.org/y 1.0.0 tree:2\n\na.org/x 1.10.0 tree:1\na.org/x 1.9.0 tree:0\n"))
 -- | "a.org/x 1.9.0 tree:0\na.org/x 1.10.0 tree:1\nb.org/y 1.0.0 tree:2\n"
 showSum : List Sum -> String
@@ -1036,15 +856,10 @@ showSum sums =
        (\(s : Sum) -> s.path ^ " " ^ s.version ^ " " ^ s.hash ^ "\n")
        (List.sortOn (\(s : Sum) -> (s.path, versionOrder s.version)) sums))
 
--- Writing package.hf
---------------------------------------------------------------------------------
-
--- (a string as a literal)
 quoted : String -> String
 quoted s =
   "\"" ^ joinWith "\\\"" (split "\"" (joinWith "\\\\" (split "\\" s))) ^ "\""
 
--- (`, x = [a, b]`, a list field; nothing, where it is empty, its default)
 listField : String -> List String -> String
 listField x [] = ""
 listField x items = ", " ^ x ^ " = [" ^ joinWith ", " items ^ "]"
@@ -1062,8 +877,6 @@ showRequire r =
 showReplace : Replace -> String
 showReplace r = "{ name = " ^ quoted r.name ^ ", dir = " ^ quoted r.dir ^ " }"
 
--- | a Package as package.hf's literal (laid out by the formatter after),
--- | an empty list left out
 showPackage : Package -> String
 showPackage pk =
   "{ module = "
@@ -1074,9 +887,8 @@ showPackage pk =
   ^ listField "replace" (List.map showReplace pk.replace)
   ^ " }"
 
--- (where `package`'s literal is, from the declaration at `i` on)
-spanGo : Array Lex.Tok -> Int -> Maybe (Pair Int Int)
-spanGo ts i = case Array.index ts i of
+packageSpanFrom : Array Lex.Tok -> Int -> Maybe (Pair Int Int)
+packageSpanFrom ts i = case Array.index ts i of
   Nothing -> Nothing
   Just t ->
     if strEq t.kind "eof" then Nothing
@@ -1090,15 +902,13 @@ spanGo ts i = case Array.index ts i of
               Nothing -> Nothing
             Nothing -> Nothing
           Left _ -> Nothing)
-    else spanGo ts (nextDecl ts (i + 1))
+    else packageSpanFrom ts (nextDecl ts (i + 1))
 
--- | package.hf's text, `package` defined as `pk` instead, the rest as it
--- | was (its comments, its imports)
 -- | >>> withPackage "-- mine\npackage =\n  { module = \"m\", heff = \"0.1.0\" } -- end\n" { module = "m", heff = "0.1.0", require = [{ name = "j", path = "x.org/j", version = "1.0.0" }], replace = Nil }
 -- | "-- mine\npackage =\n  { module = \"m\", heff = \"0.1.0\", require = [{ name = \"j\", path = \"x.org/j\", version = \"1.0.0\" }] } -- end\n"
 withPackage : String -> Package -> String
-withPackage src pk = case spanGo
-    (Array.fromList (lexedTokens (Lex.lex src)))
+withPackage src pk = case packageSpanFrom
+    (Array.fromList (Lex.lex src).tokens)
     0 of
   Just (MkPair from to) ->
     strSlice src 0 from ^ showPackage pk ^ strSlice src to (strLength src)

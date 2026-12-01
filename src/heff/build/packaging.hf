@@ -1,7 +1,3 @@
--- A package made and published: `heff publish` checks a project,
--- holds its watches and its tests, and tags its version in git, the tag
--- pushed; `heff init` lays a new project out.
-
 module heff.build.packaging
 
 import co
@@ -18,23 +14,18 @@ import std.io
 import std.path as Path
 import std.process
 
--- Publishing
---------------------------------------------------------------------------------
-
--- (the watches of the files, checked, and their tests run: how many
--- hold, of how many, and whether every file checked)
-testAll : {e : HFunctor}
-        -> {{io : stdio <: e}}
-        -> {{sys : process <: e}}
-        -> {{disk : filesystem <: e}}
-        -> {{rep : Report.report <: e}}
-        -> List String
-        -> TestRes
-        -> Co e TestRes
-testAll [] acc = pure acc
-testAll (f :: rest) acc = do
+testEach : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{rep : Report.report <: e}}
+         -> List String
+         -> TestRes
+         -> Co e TestRes
+testEach [] acc = pure acc
+testEach (f :: rest) acc = do
   t <-
-    testOneF
+    testOneFile
       { seed = defaultSeed
       , pattern = ""
       , jobs = 1
@@ -43,7 +34,7 @@ testAll (f :: rest) acc = do
       }
       f
   r <- testedHere t
-  testAll rest (addRes acc r)
+  testEach rest (addRes acc r)
 
 publishFails : {e : HFunctor}
              -> {{io : stdio <: e}}
@@ -54,13 +45,12 @@ publishFails why = do
   printErr ("heff publish: " ^ why)
   exit 1
 
--- (git, run: what is wrong if it fails)
-gitOk : {e : HFunctor}
-      -> {{sys : process <: e}}
-      -> String
-      -> List String
-      -> Co e (Maybe String)
-gitOk what argv = do
+gitFailure : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> String
+           -> List String
+           -> Co e (Maybe String)
+gitFailure what argv = do
   r <- run { command = "git", args = argv }
   pure
       (if succeeded r then Nothing
@@ -73,11 +63,11 @@ publishTag : {e : HFunctor}
            -> Project.Package
            -> Co e Unit
 publishTag v pk = do
-  tagged <- gitOk "not tagged" ["tag", "-a", "v" ^ v, "-m", "v" ^ v]
+  tagged <- gitFailure "not tagged" ["tag", "-a", "v" ^ v, "-m", "v" ^ v]
   case tagged of
     Just why -> publishFails why
     Nothing -> do
-      pushed <- gitOk "tagged, not pushed" ["push", "origin", "v" ^ v]
+      pushed <- gitFailure "tagged, not pushed" ["push", "origin", "v" ^ v]
       case pushed of
         Just why -> publishFails why
         Nothing ->
@@ -121,13 +111,13 @@ publishGit v pk src = do
       }
   if not (succeeded status)
   then publishFails ("not in a git repository: " ^ trim (ranErr status))
-  else if not (strEq (trim (ranOut status)) "")
+  else if not (strEq (trim (status.out)) "")
   then publishFails "what is published is what is committed: commit first"
   else if succeeded tag
   then publishFails ("v" ^ v ^ " is tagged already")
   else do
-    files <- hfFilesGo [src] Nil
-    r <- testAll files noRes
+    files <- hfFilesUnder [src] Nil
+    r <- testEach files noRes
     publishTested v pk r
 
 publishChecked : {e : HFunctor}
@@ -147,11 +137,6 @@ publishChecked v l pk = case Project.majorMismatch pk.module v of
       Left why -> publishFails why
       Right _ -> publishGit v pk (Load.under l.paths l.paths.root "src")
 
--- | publish the project, at the working directory, as version V: its
--- | package.hf a Package, its path's `/vN` its major,
--- | its src/ one directory, every file of it checked, its watches
--- | holding and its tests too, all of it committed -- then tagged `vV`,
--- | the tag pushed
 publishCmd : {e : HFunctor}
            -> {{io : stdio <: e}}
            -> {{sys : process <: e}}
@@ -178,19 +163,14 @@ publishCmd v = case Project.version v of
             then publishFails "package.hf is no Package (lib/manifest.hf)"
             else publishChecked v l pk
 
--- | the project's name: DIR's, or (DIR being `.`) that of the working
--- | directory, CWD
 projectName : Path.Style -> String -> String -> String
 projectName st "." cwd = HostPath.basename st cwd
 projectName st dir _ = HostPath.basename st dir
 
--- (the directory a project's name is of: DIR, or the working directory)
-nameSource : String -> String -> String
-nameSource "." cwd = cwd
-nameSource dir _ = dir
+nameDirectory : String -> String -> String
+nameDirectory "." cwd = cwd
+nameDirectory dir _ = dir
 
--- (byte `i` of a directory's name as a package's name might have it: a
--- capital lowercased, a byte no name has `_`)
 nameByteOf : String -> Int -> String
 nameByteOf s i =
   if 65 <= byteAt s i && byteAt s i <= 90
@@ -199,19 +179,15 @@ nameByteOf s i =
   then strSlice s i (i + 1)
   else "_"
 
--- (a name, its leading digit put after a letter)
 letterFirst : String -> String
 letterFirst "" = "app"
 letterFirst x = if 48 <= byteAt x 0 && byteAt x 0 <= 57 then "pkg_" ^ x else x
 
--- (a name, unless it is one no package may have)
 unreserved : String -> String
 unreserved x =
   if Project.isName x && not (strEq x Project.heffModule) then x
   else x ^ "_app"
 
--- | a package's name like a directory's, to suggest for it: lowercase,
--- | each run of other bytes `_`
 -- | >>> nameLike "MyApp"
 -- | "myapp"
 -- | >>> nameLike "my-app"
@@ -234,10 +210,8 @@ nameLike x =
                    ""
                    (List.map
                       (nameByteOf x)
-                      (Project.rangeFrom 0 (strLength x))))))))
+                      (List.range 0 (strLength x - 1))))))))
 
--- (what is wrong with a directory's name, NAME, as a new project's: why
--- it is no package's name, or that it is heff's own)
 nameProblem : String -> Maybe String -> Maybe String
 nameProblem name (Just why) =
   Just
@@ -253,8 +227,6 @@ nameProblem name Nothing =
   then Just "heff: `heff` is heff's own package: name the project otherwise"
   else Nothing
 
--- | what is wrong with NAME, of the directory SHOWN, as a new project's
--- | name, if anything: no name at all said so, never taken as one
 initProblem : String -> String -> Maybe String
 initProblem shown "" =
   Just
@@ -263,7 +235,6 @@ initProblem shown "" =
      ^ " has no name to name a package by: say the project's directory, as `heff init DIR`")
 initProblem shown name = nameProblem name (Project.whyNoName name)
 
--- (a new project's package.hf: the package NAME, for heff VERSION)
 packageText : String -> String -> String
 packageText name v =
   joinWith
@@ -275,7 +246,6 @@ packageText name v =
     , ""
     ]
 
--- (a new project's module, src/NAME.hf)
 moduleText : String -> String
 moduleText name =
   joinWith
@@ -293,7 +263,6 @@ moduleText name =
     , ""
     ]
 
--- (a new project's program NAME, app/NAME/main.hf)
 programText : String -> String
 programText name =
   joinWith
@@ -314,8 +283,6 @@ programText name =
     , ""
     ]
 
--- (how a new project's program is built, app/NAME/build.hf: its `main`,
--- through C)
 buildText : String
 buildText =
   joinWith
@@ -332,7 +299,6 @@ buildText =
     , ""
     ]
 
--- (a new project's test, test/greeting.hf)
 testText : String -> String
 testText name =
   joinWith
@@ -352,9 +318,6 @@ testText name =
     , ""
     ]
 
--- | the files of a new project NAME, for heff VERSION: what each is, and
--- | its text -- a module, a program using it and a test of it, laid out
--- | as `heff build`, `heff test` and `heff install` take a project
 projectFiles : String -> String -> List (Pair String String)
 projectFiles name v =
   [ MkPair "package.hf" (packageText name v)
@@ -365,43 +328,38 @@ projectFiles name v =
   , MkPair "test/greeting.hf" (testText name)
   ]
 
--- | the files of `projectFiles` that are there already in DIR
-existing : {e : HFunctor}
-         -> {{sys : process <: e}}
-         -> {{disk : filesystem <: e}}
-         -> String
-         -> List (Pair String String)
-         -> Co e (List String)
-existing dir [] = pure Nil
-existing dir (MkPair f text :: rest) = do
+existingFiles : {e : HFunctor}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> String
+              -> List (Pair String String)
+              -> Co e (List String)
+existingFiles dir [] = pure Nil
+existingFiles dir (MkPair f text :: rest) = do
   st <- styleNow
   there <- Files.readFile (HostPath.join st dir f)
-  others <- existing dir rest
+  others <- existingFiles dir rest
   case there of
     Just _ -> pure (f :: others)
     Nothing -> pure others
 
-writeAll : {e : HFunctor}
-         -> {{io : stdio <: e}}
-         -> {{sys : process <: e}}
-         -> {{disk : filesystem <: e}}
-         -> String
-         -> List (Pair String String)
-         -> Co e Bool
-writeAll dir [] = pure True
-writeAll dir (MkPair f text :: rest) = do
+writeEach : {e : HFunctor}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> String
+          -> List (Pair String String)
+          -> Co e Bool
+writeEach dir [] = pure True
+writeEach dir (MkPair f text :: rest) = do
   st <- styleNow
   made <- Files.makeDirectory (HostPath.dirname st (HostPath.join st dir f))
   ok <- Files.writeFile (HostPath.join st dir f) (laidOut f text)
-  if made && ok then writeAll dir rest
+  if made && ok then writeEach dir rest
   else do
     printErr ("heff: cannot write " ^ HostPath.join st dir f)
     pure False
 
--- | a new project in DIR, NAME being DIR's: its package.hf, a .gitignore,
--- | a module of its package (`src/NAME.hf`), the program NAME
--- | (`app/NAME/`) and a test (`test/greeting.hf`); nothing is written
--- | over
 initCmd : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{sys : process <: e}}
@@ -412,10 +370,10 @@ initCmd dir = do
   cwd <- cwdNow
   v <- ownVersion
   st <- styleNow
-  name <- pure (projectName st dir cwd)
-  files <- pure (projectFiles name (fromMaybe "0.1.0" v))
-  there <- existing dir files
-  case initProblem (nameSource dir cwd) name of
+  let name = projectName st dir cwd
+  let files = projectFiles name (fromMaybe "0.1.0" v)
+  there <- existingFiles dir files
+  case initProblem (nameDirectory dir cwd) name of
     Just why -> do
       printErr why
       exit 1
@@ -429,7 +387,7 @@ initCmd dir = do
              ^ " already; nothing written")
         exit 1
       [] -> do
-        ok <- writeAll dir files
+        ok <- writeEach dir files
         if ok
         then print
             ("heff: a new project in "

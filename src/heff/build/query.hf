@@ -1,7 +1,3 @@
--- What a tool asks of a file elaborated: the elaboration's trace, the
--- name at an offset (its type, where it is defined, what may be written
--- there), every occurrence of what a name refers to, and an outline.
-
 module heff.build.query
 
 import heff.syntax.diagnostic
@@ -18,14 +14,7 @@ import heff.lsp.render as Render
 import heff.elab.syntax as Syntax
 import heff.elab.toplevel as TopLevel
 import std.ordmap as OrdMap
-
--- Small things
---------------------------------------------------------------------------------
-
-catMaybesQ : {a : Type} -> List (Maybe a) -> List a
-catMaybesQ [] = Nil
-catMaybesQ (Just x :: rest) = x :: catMaybesQ rest
-catMaybesQ (Nothing :: rest) = catMaybesQ rest
+import string as String
 
 sameSpan : Params.Span -> Params.Span -> Bool
 sameSpan a b = a.start == b.start && a.end == b.end
@@ -33,7 +22,6 @@ sameSpan a b = a.start == b.start && a.end == b.end
 mkSpan : Int -> Int -> Params.Span
 mkSpan s e = { start = s, end = e }
 
--- | a character of a name (a module path's `/` too)
 isNameChar : Int -> Bool
 isNameChar c =
   c == 95
@@ -43,29 +31,22 @@ isNameChar c =
   || 65 <= c && c <= 90
   || 48 <= c && c <= 57
 
--- | is `x`, at `p` in `src`, a word: not part of a longer name?
 wordAt : String -> Int -> String -> Bool
 wordAt src p x =
   (p == 0 || not (isNameChar (byteAt src (p - 1))))
   && not (isNameChar (byteAt src (p + strLength x)))
 
--- | the first occurrence of a name, as a word, in a span (else the span)
-nameInGo : String -> String -> Params.Span -> Int -> Params.Span
-nameInGo src x sp from = case indexOf x src from of
+nameFrom : String -> String -> Params.Span -> Int -> Params.Span
+nameFrom src x sp from = case indexOf x src from of
   Just p ->
     if p + strLength x <= sp.end
     then if wordAt src p x then mkSpan p (p + strLength x)
-      else nameInGo src x sp (p + 1)
+      else nameFrom src x sp (p + 1)
     else sp
   Nothing -> sp
 
 nameIn : String -> String -> Params.Span -> Params.Span
-nameIn src x sp = nameInGo src x sp sp.start
-
-stripPrefixS : String -> String -> Maybe String
-stripPrefixS pre s =
-  if startsWith pre s then Just (strSlice s (strLength pre) (strLength s))
-  else Nothing
+nameIn src x sp = nameFrom src x sp sp.start
 
 nubByStart : List Params.Span -> List Params.Span
 nubByStart [] = Nil
@@ -75,16 +56,12 @@ nubByStart (x :: xs) =
 sortSpans : List Params.Span -> List Params.Span
 sortSpans xs = List.sortOn (\(a : Params.Span) -> a.start) xs
 
--- The trace
---------------------------------------------------------------------------------
-
 atLine : String -> Params.Span -> String
 atLine src sp =
   debug ((Render.lineCol src sp.start).line + 1)
   ^ ":"
   ^ debug ((Render.lineCol src sp.start).col + 1)
 
--- | the elaboration trace of a file, one line per event: where, what
 explain : Driver.Checked -> List String
 explain c =
   List.append
@@ -101,33 +78,21 @@ explain c =
           ^ d.msg)
        c.diags)
 
--- The name at an offset
---------------------------------------------------------------------------------
-
 infoLen : Environment.Info -> Int
 infoLen i = i.span.end - i.span.start
 
--- (a name past its qualifier: `lookup` of `std.ordmap.lookup`)
-lastPart : String -> Int -> String
-lastPart x i =
-  if i <= 0 then x
-  else if byteAt x (i - 1) == 46 then strSlice x i (strLength x)
-  else lastPart x (i - 1)
-
--- | whether a global's name (or a member's, a tag's or a field's) is
--- | written where it was found: not one the lowering used there
--- | (`prelude.typeOf` for a `let mut` variable's type, a tuple's `Pair`
--- | and `MkUnit`).  A local is the variable written, if renamed
+-- | not a name the lowering used there (`prelude.typeOf` for a `let mut`
+-- | variable's type, a tuple's `Pair` and `MkUnit`)
 writtenAt : String -> Environment.Info -> Bool
 writtenAt src { key = Nothing } = True
 writtenAt src i =
   contains
-    (lastPart i.name (strLength i.name))
+    (fromMaybe i.name (List.last (split "." i.name)))
     (strSlice src i.span.start i.span.end)
 
--- | the name at an offset: one written there, the innermost.  (What `do`
--- | is read into, `bind`, is no name written: its span is the block's,
--- | wider than the name, and it must not hide what is in the block.)
+-- | what `do` is read into, `bind`, is no name written: its span is the
+-- | block's, wider than the name, and it must not hide what is in the
+-- | block
 infoAt : Driver.Checked -> Int -> Maybe Environment.Info
 infoAt c off =
   List.head
@@ -135,7 +100,7 @@ infoAt c off =
        (\(a : Environment.Info) -> infoLen a)
        (List.keepIf
           (\(i : Environment.Info) ->
-             -- (a field is written with its `.`: `.x`)
+             -- a field is written with its `.`: `.x`
              infoLen
                i
              <= strLength i.name + 1
@@ -144,7 +109,6 @@ infoAt c off =
              && writtenAt c.source i)
           c.top.infos))
 
--- | what the name at an offset resolved to, and its type
 typeAt : Driver.Checked -> Int -> Maybe String
 typeAt c off = case infoAt c off of
   Just i ->
@@ -170,17 +134,8 @@ typedFrom : String -> Int -> Int
 typedFrom src i =
   if i > 0 && isTypedChar (byteAt src (i - 1)) then typedFrom src (i - 1) else i
 
-lastDot : String -> Int -> Maybe Int
-lastDot s i =
-  if i < 0 then Nothing
-  else if byteAt s i == 46 then Just i
-  else lastDot s (i - 1)
-
--- | a name that may be written, its type, and whether it is a local's
 type Completion = { label : String, detail : String, local : Bool }
 
--- (what a completion says of the name `x`: its type; where more than
--- one definition has it, which they are)
 completionDetail : Driver.Checked -> String -> String
 completionDetail c x = case Globals.resolve c.top.globals x of
   Defined _ e -> Driver.showTySx c.top.globals (Readback.readbTy 0 e.type_)
@@ -193,35 +148,30 @@ completionOf : Driver.Checked -> String -> String -> String -> Maybe Completion
 completionOf c typed qualifier x =
   if startsWith typed x && (not (strEq qualifier "") || not (contains "." x))
   then Just
-      { label = fromMaybe x (stripPrefixS qualifier x)
+      { label = String.trimPrefix qualifier x
       , detail = completionDetail c x
       , local = False
       }
   else Nothing
 
 qualifierOf : String -> String
-qualifierOf typed = case lastDot typed (strLength typed - 1) of
+qualifierOf typed = case String.lastIndexOf "." typed of
   Just i -> strSlice typed 0 (i + 1)
   Nothing -> ""
 
 typedAt : Driver.Checked -> Int -> String
 typedAt c offset = strSlice c.source (typedFrom c.source offset) offset
 
--- (a primitive is named by its key, by no alias)
 primitiveName : String -> Syntax.Tm -> Maybe String
 primitiveName k (SPrim _) = Just k
 primitiveName k _ = Nothing
 
--- | the primitives in scope, the library's
 primitivesIn : Globals.Globals -> List String
 primitivesIn g =
-  catMaybesQ
-    (List.map
-       (\(p : Pair String Globals.Entry) ->
-          primitiveName (fst p) (snd p).syntax)
-       (Globals.globalsList g))
+  (List.mapMaybe
+     (\(p : Pair String Globals.Entry) -> primitiveName (fst p) (snd p).syntax)
+     (Globals.globalsList g))
 
--- | `abandon`, a hole while a definition is being written
 keywordCompletions : String -> List Completion
 keywordCompletions typed =
   if startsWith typed "abandon"
@@ -232,15 +182,11 @@ keywordCompletions typed =
        ]
   else Nil
 
--- (whether only spaces, one at least, are between the line's start and
--- `i`: where a statement of a block starts)
 startsStatement : String -> Int -> Int -> Bool
 startsStatement src i n =
   if i > 0 && byteAt src (i - 1) == 32 then startsStatement src (i - 1) (n + 1)
   else n > 0 && (i == 0 || byteAt src (i - 1) == 10)
 
--- | `with`, where a statement of a block starts (`from`, where the name
--- | being typed does): a `with` statement
 statementCompletions : String -> Int -> String -> List Completion
 statementCompletions src from typed =
   if startsStatement src from 0 && startsWith typed "with"
@@ -255,9 +201,8 @@ keyless : Environment.Info -> Bool
 keyless { key = Nothing } = True
 keyless _ = False
 
--- (a local's type: what elaboration noted at a use of it, where it
--- elaborated one -- not at its binder, nor in a definition that does not
--- check)
+-- a local's type is what elaboration noted at a use of it -- not at
+-- its binder, nor in a definition that does not check
 localDetail : Driver.Checked -> Locals.Locals -> Locals.Binder -> String
 localDetail c ls b = case List.find
     (\(i : Environment.Info) ->
@@ -275,8 +220,6 @@ localCompletion : Driver.Checked -> Locals.Locals -> Locals.Binder -> Completion
 localCompletion c ls b =
   { label = b.name, detail = localDetail c ls b, local = True }
 
--- | the locals in scope where the name being typed is, that start as it
--- | does (none after `M.`)
 localCompletions : Driver.Checked -> Int -> String -> List Completion
 localCompletions c offset typed =
   if contains "." typed then Nil
@@ -287,11 +230,6 @@ localCompletions c offset typed =
             (\(b : Locals.Binder) -> startsWith typed b.name)
             (Locals.inScopeAt c.decls offset))
 
--- | What may be written where the name being typed ends, at `offset`:
--- | the locals in scope and the names in scope that start as it does
--- | (a global a local shadows not), the primitives and `abandon` too,
--- | each with its type; `with` where a statement starts.  After `M.`,
--- | the definitions of the module imported as `M`, without the `M.`.
 completionsAt : Driver.Checked -> Int -> List Completion
 completionsAt c offset =
   let locals = localCompletions c offset (typedAt c offset)
@@ -307,44 +245,32 @@ completionsAt c offset =
        (List.keepIf
           (\(g : Completion) ->
              not (List.any (\(l : Completion) -> strEq l.label g.label) locals))
-          (catMaybesQ
-             (List.map
-                (\x ->
-                   completionOf
-                     c
-                     (typedAt c offset)
-                     (qualifierOf (typedAt c offset))
-                     x)
-                (Driver.nubStrD
+          (List.mapMaybe
+             (\x ->
+                completionOf
+                  c
+                  (typedAt c offset)
+                  (qualifierOf (typedAt c offset))
+                  x)
+             (List.unique
+                (List.append
+                   (List.map (\(o : Driver.Own) -> o.name) c.own)
                    (List.append
-                      (List.map (\(o : Driver.Own) -> o.name) c.own)
+                      (OrdMap.keys c.top.globals.aliases)
                       (List.append
-                         (OrdMap.keys c.top.globals.aliases)
-                         (List.append
-                            (OrdMap.keys c.top.globals.ambiguous)
-                            (primitivesIn c.top.globals)))))))))
+                         (OrdMap.keys c.top.globals.ambiguous)
+                         (primitivesIn c.top.globals))))))))
 
--- References
---------------------------------------------------------------------------------
-
--- | What a name refers to: a global, by its key; a tag or a field
--- | (`member`) of the type `key` names; or a local (`local`: where its
--- | binder is) of the file `key` is the path of.
 type Target = { key : String, member : Maybe String, local : Maybe Params.Span }
 
-globalT : String -> Target
-globalT k = { key = k, member = Nothing, local = Nothing }
+globalTarget : String -> Target
+globalTarget k = { key = k, member = Nothing, local = Nothing }
 
-memberT : String -> String -> Target
-memberT k m = { key = k, member = Just m, local = Nothing }
+memberTarget : String -> String -> Target
+memberTarget k m = { key = k, member = Just m, local = Nothing }
 
-localT : String -> Params.Span -> Target
-localT path b = { key = path, member = Nothing, local = Just b }
-
-eqMaybeStr : Maybe String -> Maybe String -> Bool
-eqMaybeStr Nothing Nothing = True
-eqMaybeStr (Just a) (Just b) = strEq a b
-eqMaybeStr _ _ = False
+localTarget : String -> Params.Span -> Target
+localTarget path b = { key = path, member = Nothing, local = Just b }
 
 eqMaybeSpan : Maybe Params.Span -> Maybe Params.Span -> Bool
 eqMaybeSpan Nothing Nothing = True
@@ -354,11 +280,9 @@ eqMaybeSpan _ _ = False
 eqTarget : Target -> Target -> Bool
 eqTarget a b =
   strEq a.key b.key
-  && eqMaybeStr a.member b.member
+  && a.member == b.member
   && eqMaybeSpan a.local b.local
 
--- | a name written in a file; the span is the name's alone; `defines`:
--- | where it is defined
 type Occurrence =
   { path : String, source : String, span : Params.Span, defines : Bool }
 
@@ -371,7 +295,6 @@ keyOf c x = case List.find (\(o : Driver.Own) -> strEq o.name x) c.own of
   Just o -> Just o.key
   Nothing -> Nothing
 
--- (the name alone: a tag's `'` is not part of it)
 site : Target -> String -> Params.Span -> Site
 site t x sp =
   { target = t
@@ -381,12 +304,13 @@ site t x sp =
 
 globalSites : Driver.Checked -> String -> List Params.Span -> List Site
 globalSites c x sps = case keyOf c x of
-  Just k -> List.map (\sp -> site (globalT k) x sp) sps
+  Just k -> List.map (\sp -> site (globalTarget k) x sp) sps
   Nothing -> Nil
 
 memberSites : Driver.Checked -> String -> List Named -> List Site
 memberSites c x ms = case keyOf c x of
-  Just k -> List.map (\(m : Named) -> site (memberT k m.name) m.name m.span) ms
+  Just k ->
+    List.map (\(m : Named) -> site (memberTarget k m.name) m.name m.span) ms
   Nothing -> Nil
 
 tagOf : Params.Spanned (Presyntax.Variant Presyntax.Expr) -> Maybe Named
@@ -398,10 +322,9 @@ fieldOf : Params.Spanned (Presyntax.FieldDecl Presyntax.Expr Presyntax.Expr)
 fieldOf (At (DeclareField x sp _ _) _) = Just { name = x, span = sp }
 fieldOf _ = Nothing
 
--- (a `data`'s tags, a record type's fields)
 sumTags : Presyntax.Expr -> List Named
-sumTags (At (ESum alts) _) = catMaybesQ (List.map tagOf alts)
-sumTags (At (ESig fs) _) = catMaybesQ (List.map fieldOf fs)
+sumTags (At (ESum alts) _) = List.mapMaybe tagOf alts
+sumTags (At (ESig fs) _) = List.mapMaybe fieldOf fs
 sumTags _ = Nil
 
 equationHead : Params.Spanned (Presyntax.Equation Presyntax.Expr) -> Params.Span
@@ -410,53 +333,43 @@ equationHead (At (MkEquation _ fsp _ _ _) _) = fsp
 declSites : Driver.Checked -> Presyntax.Decl -> List Site
 declSites c (At (DeclEquations f fsp _ _ eqs) _) =
   globalSites c f (fsp :: List.map equationHead eqs)
--- (a definition with named arguments, `data Pair a b = ...`: its name
--- and its tags; a record type, its fields)
 declSites c (At (DeclDefine x xsp _ _ body) _) =
   List.append (globalSites c x [xsp]) (memberSites c x (sumTags body))
 declSites c (At (DeclTheory x xsp _ (At (ESig fs) _)) _) =
   List.append
     (globalSites c x [xsp])
-    (memberSites c x (catMaybesQ (List.map fieldOf fs)))
+    (memberSites c x (List.mapMaybe fieldOf fs))
 declSites c (At (DeclPrimitive x sp _) _) = globalSites c x [sp]
 declSites c _ = Nil
 
--- | Where a file defines its names, as its notation says: each
--- | declaration's name, in its signature and at the head of each
--- | equation; a `data`'s tags; a `theory`'s fields, a record type's.  (A declaration that
--- | did not elaborate defines nothing to refer to.)
 sites : Driver.Checked -> List Site
 sites c = List.concatMap (\d -> declSites c d) c.decls
 
--- | where what the name at an offset refers to is defined, in a program
--- | (the file last): its file, and the span of its name there -- a
--- | global's definition, a local's binder
 type Definition = { path : String, source : String, span : Params.Span }
 
 type Defines = { c : Driver.Checked, name : String, span : Params.Span }
 
-definesGo : String
+definesIn : String
           -> Driver.Checked
           -> List Driver.Own
           -> List (Pair String Params.Span)
           -> Maybe Defines
-definesGo k c (o :: os) (MkPair _ sp :: sps) =
+definesIn k c (o :: os) (MkPair _ sp :: sps) =
   if strEq o.key k then Just { c = c, name = o.name, span = sp }
-  else definesGo k c os sps
-definesGo k c _ _ = Nothing
+  else definesIn k c os sps
+definesIn k c _ _ = Nothing
 
 definitionIn : Environment.Info -> String -> Defines -> Definition
 definitionIn i k d =
   { path = d.c.path
   , source = d.c.source
   , span =
-      -- (the name looked for is the one at the offset: a tag's is in its
-      -- type's declaration)
+      -- a tag's name is in its type's declaration
       case List.find
           (\(s : Site) ->
              eqTarget
                s.target
-               (if i.member then memberT k i.name else globalT k))
+               (if i.member then memberTarget k i.name else globalTarget k))
           (sites d.c) of
         Just s -> s.span
         Nothing -> nameIn d.c.source i.name d.span
@@ -468,8 +381,6 @@ atOff off sp = sp.start <= off && off <= sp.end
 atLocal : Int -> Locals.Local -> Bool
 atLocal off l = atOff off l.binder || List.any (\sp -> atOff off sp) l.uses
 
--- | where a local is bound, at its binder or a use; a record type's
--- | field used by the fields after it: where it is declared
 localDefinitionIn : Driver.Checked -> Locals.Locals -> Int -> Maybe Definition
 localDefinitionIn c ls off = case List.find (\l -> atLocal off l) ls.locals of
   Just l -> Just { path = c.path, source = c.source, span = l.binder }
@@ -483,8 +394,6 @@ orElse : {a : Type} -> Maybe a -> Maybe a -> Maybe a
 orElse (Just x) _ = Just x
 orElse Nothing y = y
 
--- (where the file first defines what a site of it defines: an
--- equation's head, its signature's name)
 firstSite : Driver.Checked -> List Site -> Site -> Definition
 firstSite c ss s =
   { path = c.path
@@ -494,7 +403,6 @@ firstSite c ss s =
       Nothing -> s.span
   }
 
--- | ... and a name where the file defines it: where it first does
 localDefinition : Driver.Checked -> Int -> Maybe Definition
 localDefinition c off =
   orElse
@@ -512,17 +420,15 @@ definitionAt program off = case List.last program of
     Just i -> case i.key of
       Nothing -> localDefinition c off
       Just k ->
-        -- (a primitive may be declared by more than one file: this
-        -- one's first)
+        -- a primitive may be declared by more than one file: this
+        -- one's first
         case List.head
-            (catMaybesQ
-               (List.map
-                  (\(c2 : Driver.Checked) -> definesGo k c2 c2.own c2.top.spans)
-                  (List.reverse program))) of
+            (List.mapMaybe
+               (\(c2 : Driver.Checked) -> definesIn k c2 c2.own c2.top.spans)
+               (List.reverse program)) of
           Just d -> Just (definitionIn i k d)
           Nothing -> Nothing
 
--- | a target found, and the name it is defined as
 type Found = { target : Target, name : String }
 
 ownNameOf : List Driver.Checked -> String -> Maybe String
@@ -546,7 +452,6 @@ siteFound program c off = case List.find
   Just s -> withName program s.target
   Nothing -> Nothing
 
--- (a field used by the fields after it: the field's)
 fieldFound : List Driver.Checked
            -> Driver.Checked
            -> Locals.Locals
@@ -561,7 +466,7 @@ fieldFound program c ls off = case List.find
   Nothing -> Nothing
 
 foundLocal : String -> Locals.Local -> Found
-foundLocal path l = { target = localT path l.binder, name = l.name }
+foundLocal path l = { target = localTarget path l.binder, name = l.name }
 
 localFound : Driver.Checked -> Locals.Locals -> Int -> Maybe Found
 localFound c ls off = case List.find (\l -> atLocal off l) ls.locals of
@@ -576,7 +481,9 @@ targetIn : List Driver.Checked
 targetIn program c ls off = case infoAt c off of
   Just i -> case i.key of
     Just k ->
-      withName program (if i.member then memberT k i.name else globalT k)
+      withName
+        program
+        (if i.member then memberTarget k i.name else globalTarget k)
     Nothing ->
       orElse
         (siteFound program c off)
@@ -586,27 +493,22 @@ targetIn program c ls off = case infoAt c off of
       (siteFound program c off)
       (orElse (fieldFound program c ls off) (localFound c ls off))
 
--- | the name at an offset, in a program (the file last), as what it
--- | refers to: a global or a member used there, or one the file defines
--- | there; a local, at its binder or a use; and the name it is defined as
 targetAt : List Driver.Checked -> Int -> Maybe Found
 targetAt program off = case List.last program of
   Just c -> targetIn program c (Locals.locals c.decls) off
   Nothing -> Nothing
 
--- (a name's use, as the elaborator recorded it: the name alone)
 useOf : Target -> String -> Environment.Info -> Maybe Params.Span
 useOf t name i =
-  if eqMaybeStr i.key (Just t.key)
-     && (if i.member then eqMaybeStr t.member (Just i.name)
-         else eqMaybeStr t.member Nothing)
+  if i.key == Just t.key
+     && (if i.member then t.member == Just i.name
+         else t.member == Nothing)
   then Just
       (mkSpan (max i.span.start (i.span.end - strLength name)) i.span.end)
   else Nothing
 
 type Word = { text : String, span : Params.Span }
 
--- (a line's words, split at spaces, where they are)
 wordsOf : Int -> String -> Int -> List Word -> List Word
 wordsOf base line i acc =
   if i >= strLength line then List.reverse acc
@@ -624,7 +526,6 @@ wordsOf base line i acc =
        }
        :: acc)
 
--- (a word that is the operator, or the name in backticks: where it is)
 nameWord : String -> Word -> Maybe Params.Span
 nameWord name x =
   if strEq x.text name && not (isNameChar (byteAt name 0)) then Just x.span
@@ -635,11 +536,10 @@ nameWord name x =
 fixityWords : String -> List Word -> List Params.Span
 fixityWords name ws@(w :: _) =
   if strEq w.text "infixl" || strEq w.text "infixr" || strEq w.text "infix"
-  then catMaybesQ (List.map (\(x : Word) -> nameWord name x) ws)
+  then (List.mapMaybe (\(x : Word) -> nameWord name x) ws)
   else Nil
 fixityWords name [] = Nil
 
--- (`infixl + - above ==`: its words that are the name)
 fixityLine : String -> String -> Int -> List Params.Span
 fixityLine name src p =
   fixityWords
@@ -656,7 +556,6 @@ lineStarts src =
     (\p -> p == 0 || byteAt src (p - 1) == 10)
     (List.range 0 (strLength src - 1))
 
--- (the words `name` from `i` up to `to` that `fits` takes)
 wordsIn : (Int -> Bool)
         -> String
         -> String
@@ -683,13 +582,12 @@ lineStartOf : String -> Int -> Int
 lineStartOf src p =
   if p > 0 && byteAt src (p - 1) /= 10 then lineStartOf src (p - 1) else p
 
--- (whether `p` is in a string, a line's quotes counted from `i`)
-inStringGo : String -> Int -> Int -> Bool -> Bool
-inStringGo src i p inside =
+inStringUpTo : String -> Int -> Int -> Bool -> Bool
+inStringUpTo src i p inside =
   if i >= p then inside
-  else if inside && byteAt src i == 92 then inStringGo src (i + 2) p inside
-  else if byteAt src i == 34 then inStringGo src (i + 1) p (not inside)
-  else inStringGo src (i + 1) p inside
+  else if inside && byteAt src i == 92 then inStringUpTo src (i + 2) p inside
+  else if byteAt src i == 34 then inStringUpTo src (i + 1) p (not inside)
+  else inStringUpTo src (i + 1) p inside
 
 spacesFrom : String -> Int -> Int
 spacesFrom src i = if byteAt src i == 32 then spacesFrom src (i + 1) else i
@@ -698,8 +596,6 @@ spacesBefore : String -> Int -> Int
 spacesBefore src i =
   if i > 0 && byteAt src (i - 1) == 32 then spacesBefore src (i - 1) else i
 
--- (a record's label, `{ x = ...` or `, x = ...`: the name at `p`, `n`
--- long)
 isLabelAt : String -> Int -> Int -> Bool
 isLabelAt src p n =
   byteAt src (spacesFrom src (p + n)) == 61
@@ -708,22 +604,17 @@ isLabelAt src p n =
   && (byteAt src (spacesBefore src p - 1) == 123
       || byteAt src (spacesBefore src p - 1) == 44)
 
--- (a field's name, not a tag's: not capitalised)
 isFieldMember : Maybe String -> Bool
 isFieldMember (Just m) = not (65 <= byteAt m 0 && byteAt m 0 <= 90)
 isFieldMember Nothing = False
 
--- | a name in a watch's expectation, as what it is there: in a string,
--- | nothing; a label (`{ x = ...`) or after a `.`, a field; else a global
--- | or a tag
 expectedFits : Target -> String -> Int -> Int -> Bool
 expectedFits t src n p =
-  not (inStringGo src (lineStartOf src p) p False)
+  not (inStringUpTo src (lineStartOf src p) p False)
   && (if isFieldMember t.member
       then isLabelAt src p n || (p > 0 && byteAt src (p - 1) == 46)
       else not (isLabelAt src p n))
 
--- (in a watch's expectation, a doc test's too, as text)
 expectedIn : Target -> String -> Driver.Checked -> List Params.Span
 expectedIn t name c =
   List.concatMap
@@ -752,18 +643,15 @@ fieldUsesOf ss ls =
 moreIn : Target -> String -> Driver.Checked -> List Params.Span
 moreIn t name c =
   List.append
-    (if eqMaybeStr t.member Nothing
+    (if t.member == Nothing
      then List.concatMap
          (\p -> fixityLine name c.source p)
          (lineStarts c.source)
      else Nil)
     (if isOperatorName name then Nil else expectedIn t name c)
 
--- (a module claim's entry naming a global, in the file that defines it:
--- the name in it, `(<+>)`'s operator)
 claimedAs : Target -> String -> Driver.Checked -> Import.Exposed -> Bool
-claimedAs t name c e =
-  strEq e.name name && eqMaybeStr (keyOf c name) (Just t.key)
+claimedAs t name c e = strEq e.name name && keyOf c name == Just t.key
 
 claimed : Target -> String -> Driver.Checked -> List Params.Span
 claimed t@{ member = Nothing, local = Nothing } name c = case c.exposes of
@@ -811,11 +699,11 @@ inFileSites t name c ss =
     c
     ss
     (List.append
-       (catMaybesQ (List.map (\i -> useOf t name i) c.top.infos))
+       (List.mapMaybe (\i -> useOf t name i) c.top.infos)
        (List.append
           (List.append (List.map (\(s : Site) -> s.span) ss) (claimed t name c))
-          -- (a field's uses among the fields after it: in the file
-          -- that declares it alone)
+          -- a field's uses among the fields after it are in the file
+          -- that declares it alone
           (if List.null ss then Nil
            else fieldUsesOf ss (Locals.locals c.decls))))
 
@@ -850,12 +738,6 @@ localOccurrences c b = case List.find
       (sortSpans (spansOfLocal l))
   Nothing -> Nil
 
--- | every occurrence in a program of what a name refers to (`name`, as
--- | it is defined), by file, in order: its definition, the module
--- | claim's entry for it, its uses -- the elaborator's record of each --
--- | and, as text, in the files that use it, in a fixity declaration (an
--- | operator) and in a watch's expectation (a local: its binder and its
--- | uses, in its file)
 occurrences : List Driver.Checked -> Target -> String -> List Occurrence
 occurrences program t@{ local = Just b } name = case List.find
     (\(c : Driver.Checked) -> strEq c.path t.key)
@@ -865,8 +747,6 @@ occurrences program t@{ local = Just b } name = case List.find
 occurrences program t@{ local = Nothing } name =
   List.concatMap (\c -> inFile t name c) (nubByPath program)
 
--- | the occurrences in a file (the program's last) of what the name at
--- | an offset refers to
 highlightsAt : List Driver.Checked -> Int -> List Occurrence
 highlightsAt program off = case List.last program of
   Just c -> case targetAt program off of
@@ -874,13 +754,11 @@ highlightsAt program off = case List.last program of
     Nothing -> Nil
   Nothing -> Nil
 
--- | a capitalised name (1), a variable (2), an operator (3), or none (0)
-isNameChar2 : Int -> Bool
-isNameChar2 d = d /= 47 && isNameChar d
+isPlainNameChar : Int -> Bool
+isPlainNameChar d = d /= 47 && isNameChar d
 
-allChars : (Int -> Bool) -> String -> Int -> Bool
-allChars p s i =
-  if i >= strLength s then True else p (byteAt s i) && allChars p s (i + 1)
+allBytes : (Int -> Bool) -> String -> Bool
+allBytes p s = List.all (\i -> p (byteAt s i)) (List.range 0 (strLength s - 1))
 
 punctuation : Int -> Bool
 punctuation d =
@@ -900,18 +778,16 @@ nameClass : String -> Int
 nameClass x =
   if strLength x == 0 then 0
   else if 65 <= byteAt x 0 && byteAt x 0 <= 90
-  then if allChars isNameChar2 x 0 then 1 else 0
+  then if allBytes isPlainNameChar x then 1 else 0
   else if byteAt x 0 == 95 || 97 <= byteAt x 0 && byteAt x 0 <= 122
-  then if allChars isNameChar2 x 0 then 2 else 0
-  else if allChars (\d -> not (isNameChar2 d) && not (punctuation d)) x 0 then 3
+  then if allBytes isPlainNameChar x then 2 else 0
+  else if allBytes (\d -> not (isPlainNameChar d) && not (punctuation d)) x
+  then 3
   else 0
 
--- | why a name cannot be renamed to another, if it cannot: a primitive is
--- | the runtime's; a name stays the kind it is (a variable, a capitalised
--- | name, an operator), and is not qualified
 renameRefused : Target -> String -> String -> Maybe String
 renameRefused t old new =
-  if eqMaybeStr t.member Nothing
+  if t.member == Nothing
      && eqMaybeSpan t.local Nothing
      && not (contains "." t.key)
   then Just ("`" ^ old ^ "` is a primitive: its name is the runtime's")
@@ -919,12 +795,6 @@ renameRefused t old new =
   then Just ("`" ^ new ^ "` is not a name of the kind `" ^ old ^ "` is")
   else Nothing
 
--- Documentation
---------------------------------------------------------------------------------
-
--- | the lines of the comment right above the line that starts at
--- | `start`, up to a line that is none (a blank one), each trimmed, in
--- | order
 commentAbove : String -> Int -> List String -> List String
 commentAbove src start acc =
   if start <= 0 then acc
@@ -937,26 +807,20 @@ commentAbove src start acc =
       (trim (strSlice src (lineStartOf src (start - 1)) (start - 1)) :: acc)
   else acc
 
--- (a line of a doc comment, `-- | text`: its text)
 docLine : String -> Maybe String
 docLine l =
   if startsWith "-- | " l then Just (strSlice l 5 (strLength l))
   else if strEq l "-- |" then Just ""
   else Nothing
 
--- | the doc comment of the definition whose first line starts at
--- | `start`: its lines' text, its doc tests (`>>> e`) among them
 docLines : String -> Int -> List String
-docLines src start = catMaybesQ (List.map docLine (commentAbove src start Nil))
+docLines src start = List.mapMaybe docLine (commentAbove src start Nil)
 
--- (laying a doc comment out as Markdown: the lines so far, last first;
--- whether in an example, and in its expectation)
 type DocMd = { out : List String, code : Bool, expecting : Bool }
 
 mkDocMd : List String -> Bool -> Bool -> DocMd
 mkDocMd out code expecting = { out = out, code = code, expecting = expecting }
 
--- (the code block, if one is open, closed)
 closeCode : DocMd -> List String
 closeCode m = if m.code then "```" :: m.out else m.out
 
@@ -971,8 +835,6 @@ docMdStep lang m l =
   then mkDocMd (l :: m.out) True True
   else mkDocMd (l :: closeCode m) False False
 
--- | a doc comment as Markdown: its text as it is, its doc tests, each
--- | with its expectation under it, a code block of the language `lang`
 docMarkdownIn : String -> List String -> String
 docMarkdownIn lang ls =
   joinWith
@@ -980,27 +842,18 @@ docMarkdownIn lang ls =
     (List.reverse
        (closeCode (List.foldl (docMdStep lang) (mkDocMd Nil False False) ls)))
 
--- | a doc comment as Markdown, its doc tests as heff
 docMarkdown : List String -> String
 docMarkdown ls = docMarkdownIn "heff" ls
 
--- | the documentation of the global the name at an offset resolved to,
--- | in a program (the file last): the doc comment above its definition,
--- | as Markdown ("" where there is none)
 docAt : List Driver.Checked -> Int -> String
 docAt program off = case definitionAt program off of
   Just d -> docMarkdown (docLines d.source (lineStartOf d.source d.span.start))
   Nothing -> ""
 
--- Symbols
---------------------------------------------------------------------------------
-
 type Child = { name : String, kind : Int, span : Params.Span }
 
--- | a file's definitions, for an outline: each with where it is, where
--- | its name is, and its tags or fields, or its local definitions (the
--- | kinds are the Language Server Protocol's: enum, interface, function,
--- | operator; enum member, field)
+-- | the kinds are the Language Server Protocol's: enum, interface,
+-- | function, operator; enum member, field
 type DocSymbol =
   { name : String
   , kind : Int
@@ -1016,7 +869,6 @@ kindOf x text =
   else if not (isNameChar (byteAt x 0)) then 25
   else 12
 
--- (one that did not elaborate, not even its type: still where it is)
 brokenSymbol : Driver.Checked -> Pair String Params.Span -> DocSymbol
 brokenSymbol c (MkPair x sp) =
   { name = x
@@ -1034,14 +886,11 @@ childOf : Bool -> Site -> Child
 childOf isData m =
   { name = m.name, kind = if isData then 22 else 8, span = m.span }
 
--- | a local definition (`where`), as a child of what it is in
 localChild : Presyntax.Decl -> List Child
 localChild (At (DeclEquations f fsp _ _ _) _) =
   [{ name = f, kind = 12, span = fsp }]
 localChild _ = Nil
 
--- | what a walk for local definitions looks in: the expressions in an
--- | expression, in a declaration, in the order they are written
 type Children =
   { e : Presyntax.Expr -> List Child, decl : Presyntax.Decl -> List Child }
 
@@ -1056,20 +905,19 @@ equationChildren : Children
                  -> List Child
 equationChildren r (At (MkEquation _ _ _ _ rhs) _) = r.e rhs
 
-localDeclF : Children -> Presyntax.Decl -> List Child
-localDeclF r (At (DeclEquations _ _ _ ty eqs) _) =
+localDeclChildren : Children -> Presyntax.Decl -> List Child
+localDeclChildren r (At (DeclEquations _ _ _ ty eqs) _) =
   List.append (r.e ty) (List.concatMap (\eq -> equationChildren r eq) eqs)
-localDeclF r (At (DeclDefine _ _ ps u body) _) =
+localDeclChildren r (At (DeclDefine _ _ ps u body) _) =
   List.append
     (List.concatMap (\m -> paramChildren r m) ps)
     (List.append (r.e u) (r.e body))
-localDeclF r (At (DeclTheory _ _ ps body) _) =
+localDeclChildren r (At (DeclTheory _ _ ps body) _) =
   List.append (List.concatMap (\m -> paramChildren r m) ps) (r.e body)
-localDeclF r (At (DeclPrimitive _ _ t) _) = r.e t
-localDeclF r (At (DeclTest _ _) _) = Nil
-localDeclF r (At (DeclWatch e) _) = r.e e
+localDeclChildren r (At (DeclPrimitive _ _ t) _) = r.e t
+localDeclChildren r (At (DeclTest _ _) _) = Nil
+localDeclChildren r (At (DeclWatch e) _) = r.e e
 
--- | the local definitions in a declaration, those in them too
 piChildren : Children
            -> Presyntax.PiBinder Presyntax.Expr Presyntax.Expr
            -> List Child
@@ -1124,45 +972,49 @@ catchChildren : Children
 catchChildren r (MkCatchArm b ss) =
   List.append (lamChildren r b) (List.concatMap (\m -> stmtChildren r m) ss)
 
-localTermF : Children -> Presyntax.Expr -> List Child
-localTermF r (At (ELocal b defs) _) =
+localTermChildren : Children -> Presyntax.Expr -> List Child
+localTermChildren r (At (ELocal b defs) _) =
   List.append
     (List.concatMap (\m -> localChild m) defs)
     (List.append (r.e b) (List.concatMap r.decl defs))
-localTermF r (At (EApp h args) _) =
+localTermChildren r (At (EApp h args) _) =
   List.append (r.e h) (List.concatMap r.e args)
-localTermF r (At (ENamed _ e) _) = r.e e
-localTermF r (At (EPi b cod) _) = List.append (piChildren r b) (r.e cod)
-localTermF r (At (ELam b body) _) = List.append (lamChildren r b) (r.e body)
-localTermF r (At (EAnn e t) _) = List.append (r.e e) (r.e t)
-localTermF r (At (ESpec acc _ _ v) _) = List.append (r.e acc) (r.e v)
-localTermF r (At (ESig fs) _) = List.concatMap (\f -> fieldDeclChildren r f) fs
-localTermF r (At (ESum vs) _) = List.concatMap (\v -> variantChildren r v) vs
-localTermF r (At (EStruct fs) _) =
+localTermChildren r (At (ENamed _ e) _) = r.e e
+localTermChildren r (At (EPi b cod) _) = List.append (piChildren r b) (r.e cod)
+localTermChildren r (At (ELam b body) _) =
+  List.append (lamChildren r b) (r.e body)
+localTermChildren r (At (EAnn e t) _) = List.append (r.e e) (r.e t)
+localTermChildren r (At (ESpec acc _ _ v) _) = List.append (r.e acc) (r.e v)
+localTermChildren r (At (ESig fs) _) =
+  List.concatMap (\f -> fieldDeclChildren r f) fs
+localTermChildren r (At (ESum vs) _) =
+  List.concatMap (\v -> variantChildren r v) vs
+localTermChildren r (At (EStruct fs) _) =
   List.concatMap (\f -> fieldSetChildren r f) fs
-localTermF r (At (EUpdate a fs) _) =
+localTermChildren r (At (EUpdate a fs) _) =
   List.append
     (r.e a)
     (List.concatMap
        (\f -> case f of
         At (SetPath _ e) _ -> r.e e)
        fs)
-localTermF r (At (EMatch s alts) _) =
+localTermChildren r (At (EMatch s alts) _) =
   List.append (r.e s) (List.concatMap (\a -> altChildren r a) alts)
-localTermF r (At (ELetIn rhs (At (MkAlt _ _ e) _)) _) =
+localTermChildren r (At (ELetIn rhs (At (MkAlt _ _ e) _)) _) =
   List.append (r.e rhs) (r.e e)
-localTermF r (At (EDo stmts) _) = List.concatMap (\m -> stmtChildren r m) stmts
-localTermF r (At (EAssign _ _ e) _) = r.e e
-localTermF r (At (EWhile c body) _) =
+localTermChildren r (At (EDo stmts) _) =
+  List.concatMap (\m -> stmtChildren r m) stmts
+localTermChildren r (At (EAssign _ _ e) _) = r.e e
+localTermChildren r (At (EWhile c body) _) =
   List.append (r.e c) (List.concatMap (\m -> stmtChildren r m) body)
-localTermF r (At (EFor _ c body) _) =
+localTermChildren r (At (EFor _ c body) _) =
   List.append (r.e c) (List.concatMap (\m -> stmtChildren r m) body)
-localTermF r (At (EIfThen c a) _) = List.append (r.e c) (r.e a)
-localTermF r (At (ETry (MkTry ty body c)) _) =
+localTermChildren r (At (EIfThen c a) _) = List.append (r.e c) (r.e a)
+localTermChildren r (At (ETry (MkTry ty body c)) _) =
   List.append (List.concatMap (\m -> stmtChildren r m) body) (catchChildren r c)
-localTermF r (At (EWith w _ _ body) _) =
+localTermChildren r (At (EWith w _ _ body) _) =
   List.append (r.e w) (List.concatMap (\m -> stmtChildren r m) body)
-localTermF r (At (EWithBound bs w body) _) =
+localTermChildren r (At (EWithBound bs w body) _) =
   List.append
     (List.concatMap
        (\b -> case b of
@@ -1173,15 +1025,17 @@ localTermF r (At (EWithBound bs w body) _) =
         Just c -> r.e c
         Nothing -> Nil)
        (List.concatMap (\m -> stmtChildren r m) body))
-localTermF r (At (EReturn e) _) = r.e e
-localTermF r (At (ENest e) _) = r.e e
-localTermF r (At (ELazy e) _) = r.e e
-localTermF r (At (ETuple es) _) = List.concatMap r.e es
-localTermF r _ = Nil
+localTermChildren r (At (EReturn e) _) = r.e e
+localTermChildren r (At (ENest e) _) = r.e e
+localTermChildren r (At (ELazy e) _) = r.e e
+localTermChildren r (At (ETuple es) _) = List.concatMap r.e es
+localTermChildren r _ = Nil
 
 localWalk : Children
 localWalk =
-  { e = \n -> localTermF localWalk n, decl = \d -> localDeclF localWalk d }
+  { e = \n -> localTermChildren localWalk n
+  , decl = \d -> localDeclChildren localWalk d
+  }
 
 symbolWith : Driver.Checked
            -> Driver.Own
@@ -1218,19 +1072,13 @@ symbolOf c ss o sp =
        (\(s : Site) -> s.span.start >= sp.start && s.span.end <= sp.end)
        ss)
 
-symbolsGo : Driver.Checked
-          -> List Site
-          -> List Driver.Own
-          -> List (Pair String Params.Span)
-          -> List DocSymbol
-symbolsGo c ss (o :: os) (MkPair _ sp :: sps) =
-  symbolOf c ss o sp :: symbolsGo c ss os sps
-symbolsGo c ss _ _ = Nil
-
 symbols : Driver.Checked -> List DocSymbol
 symbols c =
   List.sortOn
     (\(a : DocSymbol) -> a.span.start)
     (List.append
-       (symbolsGo c (sites c) c.own c.top.spans)
+       (List.zipWith
+          (\o sp -> symbolOf c (sites c) o sp)
+          c.own
+          (List.map snd c.top.spans))
        (List.map (\p -> brokenSymbol c p) c.top.broken))

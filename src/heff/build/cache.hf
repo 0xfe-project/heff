@@ -1,18 +1,11 @@
--- Separate compilation, as a cache the compiler manages; this is the
--- pure side: what a cache file says, and whether it may be believed.
--- A module whose making is unchanged since it last elaborated clean is
--- thawed from `.heff/<versionDir>/<module>.hc` instead of elaborated
--- again (`heff.build.commands` does the reading and writing).
---
 -- What a module is made of is tracked at the definitions it uses, not
 -- at whole imports: a definition's hash covers its core syntax and,
 -- transitively, the definitions it mentions; a module records the hash
 -- of each outside definition its own mention, and one hash per direct
 -- import for what its parse takes (the names defined, the fixities) and
 -- what its instance searches may find (the instances declared, each by
--- its type).
--- `version` (and `versionDir` with it) must be bumped when elaboration
--- changes, there being no build stamp to read from inside.
+-- its type).  `version` (and `versionDir` with it) must be bumped when
+-- elaboration changes: there is no build stamp to read from inside.
 
 module heff.build.cache
 
@@ -31,54 +24,42 @@ import std.ordmap as OrdMap
 version : String
 version = "heff-cache-port/124"
 
--- | the directory under `.heff/` this version's cache files are in: a
--- | compiler of another version (the seed, the first stage) keeps its
+-- | a compiler of another version (the seed, the first stage) keeps its
 -- | own beside it, and neither throws the other's away
 versionDir : String
 versionDir = "v124"
 
--- Hashing (private to this cache): two polynomial hashes, each modulo a
--- prime below 2^31, so that every step stays a machine word (no big
--- integer, on either backend)
---------------------------------------------------------------------------------
-
+-- two polynomial hashes, each modulo a prime below 2^31, so that every
+-- step stays a machine word on either backend
 hashStepA : Int -> Int -> Int
 hashStepA h c = (h * 1000003 + c + 1) % 2147483647
 
 hashStepB : Int -> Int -> Int
 hashStepB h c = (h * 999983 + c + 1) % 2147483629
 
-hashGo : String -> Int -> Int -> Int -> String
-hashGo s i a b =
+hashFrom : String -> Int -> Int -> Int -> String
+hashFrom s i a b =
   if i >= strLength s then debug a ^ "-" ^ debug b
-  else hashGo s (i + 1) (hashStepA a (byteAt s i)) (hashStepB b (byteAt s i))
+  else hashFrom s (i + 1) (hashStepA a (byteAt s i)) (hashStepB b (byteAt s i))
 
 -- | >>> strEq (strHash "abc") (strHash "abc") && not (strEq (strHash "abc") (strHash "abd"))
 -- | True
 strHash : String -> String
-strHash s = hashGo s 0 5381 7919
-
--- Hashes of the definitions, and of what a parse takes
---------------------------------------------------------------------------------
+strHash s = hashFrom s 0 5381 7919
 
 hashOf : OrdMap.OrdMap String String -> String -> String
 hashOf m k = fromMaybe "?" (OrdMap.lookup m k)
 
-nubCa : List String -> List String
-nubCa [] = Nil
-nubCa (x :: xs) = x :: nubCa (List.keepIf (\y -> not (strEq y x)) xs)
-
 refsOf : Globals.Entry -> List String
 refsOf e =
   List.sort
-    (nubCa
+    (List.unique
        (List.append
           (Rename.globalsInTy e.tySyntax)
           (Rename.globalsInEl e.syntax)))
 
--- (how a module's claim exposes a definition of it: an importer may
--- name it, write its tags, or neither -- so a change of the claim is a
--- change of the definition to what is made of it)
+-- a change of the claim is a change of the definition to what is made
+-- of it
 exposureSig : Maybe (List Import.Exposed) -> String -> String
 exposureSig (Just es) x =
   if List.any (\(e : Import.Exposed) -> strEq e.name x && e.tags) es
@@ -113,26 +94,18 @@ wholeHash : OrdMap.OrdMap String String
           -> Driver.Checked
           -> OrdMap.OrdMap String String
 wholeHash m c =
-  OrdMap.insert
-    (OrdMap.insert
-       m
-       (c.module ^ "#T")
-       (strHash
-          (joinWith
-             ","
-             (List.map
-                (\(o : Driver.Own) -> o.key ^ ":" ^ hashOf m o.key)
-                (Driver.exposedOwn c)))))
+  let whole =
+    strHash
+      (joinWith
+         ","
+         (List.map
+            (\(o : Driver.Own) -> o.key ^ ":" ^ hashOf m o.key)
+            (Driver.exposedOwn c)))
+  in OrdMap.insert
+    (OrdMap.insert m (c.module ^ "#T") whole)
     (c.module ^ "#")
-    (strHash
-       (joinWith
-          ","
-          (List.map
-             (\(o : Driver.Own) -> o.key ^ ":" ^ hashOf m o.key)
-             (Driver.exposedOwn c))))
+    whole
 
--- | a thawed module's hashes: each definition's as it was frozen -- what
--- | it is made of being unchanged, so is its hash -- not computed again
 thawedHashesInto : OrdMap.OrdMap String String
                  -> Driver.Thawed
                  -> Driver.Checked
@@ -148,10 +121,7 @@ thawedHashesInto hs th c =
        th.hashes)
     c
 
--- | each definition's hash: its core syntax, and the hashes of the
--- | definitions it mentions -- so a hash covers a definition's making,
--- | transitively.  (A primitive declared again is the same one: the
--- | first hash stands.)
+-- | a primitive declared again is the same one: the first hash stands
 defHashesInto : OrdMap.OrdMap String String
               -> Driver.Checked
               -> OrdMap.OrdMap String String
@@ -181,9 +151,6 @@ fixSig f =
     ";"
     (List.map (\(e : Fixity.Edge) -> e.tighter ^ ">" ^ e.looser) f.above)
 
--- | an instance a module declares, as a search in a module importing it
--- | sees it: its key, and its type -- with what the type mentions,
--- | transitively -- for the search to be made again where either changes
 instanceSig : OrdMap.OrdMap String String -> Driver.Checked -> String -> String
 instanceSig hashes c k = case Globals.lookupEntry c.top.globals k of
   Just e ->
@@ -199,7 +166,6 @@ instanceSig hashes c k = case Globals.lookupEntry c.top.globals k of
             (List.sort (Rename.globalsInTy e.tySyntax))))
   Nothing -> k
 
--- (what a claim says of a module, as its importers see it)
 claimSig : Maybe (List Import.Exposed) -> String
 claimSig (Just es) =
   joinWith
@@ -209,12 +175,8 @@ claimSig (Just es) =
        es)
 claimSig Nothing = "*"
 
--- | what a module's parse takes from a direct import -- the names it
--- | defines and exposes, and the fixities it declares -- and what its
--- | instance searches may find there, the instances it exposes; and what
--- | its claim says, which tags an importer may write
-nsHashOf : OrdMap.OrdMap String String -> Driver.Checked -> String
-nsHashOf hashes c =
+namespaceHash : OrdMap.OrdMap String String -> Driver.Checked -> String
+namespaceHash hashes c =
   strHash
     (joinWith "," (List.map (\(o : Driver.Own) -> o.name) c.own)
      ^ "|"
@@ -226,39 +188,38 @@ nsHashOf hashes c =
        ","
        (List.map (\k -> instanceSig hashes c k) (Driver.exposedInstances c)))
 
--- | the modules a file imports directly, in scope by name or by alias
 directOf : Driver.Source -> List String
 directOf s = Driver.importNames (Driver.importsOfSource s).imports
-
--- Freezing: a clean module as the cache file keeps it
---------------------------------------------------------------------------------
 
 tokPair : Pair String String -> List String
 tokPair (MkPair a b) = [Serial.tokStr a, Serial.tokStr b]
 
-tokCount : {a : Type} -> (a -> List String) -> List a -> List String
-tokCount f xs = debug (List.length xs) :: List.concatMap f xs
+tokCounted : {a : Type} -> (a -> List String) -> List a -> List String
+tokCounted f xs = debug (List.length xs) :: List.concatMap f xs
 
 freezeFix : Fixity.Fixities -> List String
 freezeFix f =
   List.append
-    (tokCount
+    (tokCounted
        (\(g : Fixity.Group) ->
           Serial.tokStr g.id
           :: debug (assocInt g.assoc)
           :: Serial.tokBool g.loosest
           :: Serial.tokStr g.at
-          :: tokCount (\o -> [Serial.tokStr o]) g.ops)
+          :: tokCounted (\o -> [Serial.tokStr o]) g.ops)
        f.groups)
-    (tokCount
+    (tokCounted
        (\(e : Fixity.Edge) -> [Serial.tokStr e.tighter, Serial.tokStr e.looser])
        f.above)
 
-nsOf : OrdMap.OrdMap String String -> List Driver.Checked -> String -> String
-nsOf hashes done m = case List.find
+namespaceHashOf : OrdMap.OrdMap String String
+                -> List Driver.Checked
+                -> String
+                -> String
+namespaceHashOf hashes done m = case List.find
     (\(d : Driver.Checked) -> strEq d.module m)
     done of
-  Just d -> nsHashOf hashes d
+  Just d -> namespaceHash hashes d
   Nothing -> "?"
 
 needsOf : Driver.Checked -> List String
@@ -268,7 +229,7 @@ needsOf c =
        (\k ->
           not
             (List.elem k (List.map (\(o : Driver.Own) -> o.key) c.own)))
-       (nubCa
+       (List.unique
           (List.concatMap
              (\(o : Driver.Own) -> case Globals.lookupEntry
                 c.top.globals
@@ -300,31 +261,16 @@ freezeDef hashes c (MkPair o (MkPair _ sp)) = case Globals.lookupEntry
       ]
   Nothing -> Nothing
 
-zipCa : {a b : Type} -> List a -> List b -> List (Pair a b)
-zipCa (x :: xs) (y :: ys) = MkPair x y :: zipCa xs ys
-zipCa _ _ = Nil
-
-consJust : {a : Type} -> a -> Maybe (List a) -> Maybe (List a)
-consJust x (Just ys) = Just (x :: ys)
-consJust x Nothing = Nothing
-
-allJust : {a : Type} -> List (Maybe a) -> Maybe (List a)
-allJust [] = Just Nil
-allJust (Nothing :: _) = Nothing
-allJust (Just x :: xs) = consJust x (allJust xs)
-
--- | a clean module as the cache file keeps it: under which version, as
--- | which module (a file system that does not tell case apart has one
--- | file for `a.B` and `a.b`) and from which source it elaborated, what its parse took from each direct import,
--- | which outside definitions it mentions (at which hashes), and its
--- | own definitions' syntax
+-- | the module is kept by name: a file system that does not tell case
+-- | apart has one file for `a.B` and `a.b`
 freeze : OrdMap.OrdMap String String
        -> List Driver.Checked
        -> Driver.Source
        -> Driver.Checked
        -> Maybe String
-freeze hashes done s c = case allJust
-    (List.map (\p -> freezeDef hashes c p) (zipCa c.own c.top.spans)) of
+freeze hashes done s c = case traverse
+    (\p -> freezeDef hashes c p)
+    (List.zip c.own c.top.spans) of
   Nothing -> Nothing
   Just defs ->
     Just
@@ -336,32 +282,14 @@ freeze hashes done s c = case allJust
              :: Serial.tokStr (strHash c.source)
              :: freezeFix c.fixities)
             (List.append
-               (tokCount
-                  (\m -> tokPair (MkPair m (nsOf hashes done m)))
+               (tokCounted
+                  (\m -> tokPair (MkPair m (namespaceHashOf hashes done m)))
                   (directOf s))
                (List.append
-                  (tokCount
+                  (tokCounted
                      (\k -> tokPair (MkPair k (hashOf hashes k)))
                      (needsOf c))
-                  (tokCount (\d -> d) defs)))))
-
--- Melting: believing a cache file, or not
---------------------------------------------------------------------------------
-
-mkGroup : String
-        -> Fixity.Assoc
-        -> Bool
-        -> String
-        -> List String
-        -> Fixity.Group
-mkGroup gid assoc loosest at ops =
-  { id = gid, assoc = assoc, ops = ops, loosest = loosest, at = at }
-
-mkEdge : String -> String -> Fixity.Edge
-mkEdge tighter looser = { tighter = tighter, looser = looser }
-
-mkFixities : List Fixity.Group -> List Fixity.Edge -> Fixity.Fixities
-mkFixities groups above = { groups = groups, above = above }
+                  (tokCounted (\d -> d) defs)))))
 
 assocOf : Int -> Dec Fixity.Assoc
 assocOf 0 = pure AssocLeft
@@ -377,19 +305,19 @@ meltFixGroup = do
   at <- str
   ops <- many str
   assoc <- assocOf a
-  pure (mkGroup gid assoc loosest at ops)
+  pure { id = gid, assoc = assoc, ops = ops, loosest = loosest, at = at }
 
 meltFixEdge : Dec Fixity.Edge
 meltFixEdge = do
   tighter <- str
   looser <- str
-  pure (mkEdge tighter looser)
+  pure { tighter = tighter, looser = looser }
 
 meltFix : Dec Fixity.Fixities
 meltFix = do
   groups <- many meltFixGroup
   above <- many meltFixEdge
-  pure (mkFixities groups above)
+  pure { groups = groups, above = above }
 
 meltPair : Dec (Pair String String)
 meltPair = do
@@ -397,7 +325,7 @@ meltPair = do
   b <- str
   pure (MkPair a b)
 
-meltDef : Dec (Pair TopLevel.ThawedDef String)
+meltDef : Dec (Pair TopLevel.ThawedDef (Pair String String))
 meltDef = do
   name <- str
   key <- str
@@ -416,35 +344,26 @@ meltDef = do
             { start = start, end = end }
             ty
             body)
-         (key ^ "\n" ^ hash))
-
--- (a definition melted, with its key and hash: `key\nhash`)
-keyHash : String -> Pair String String
-keyHash kh = case split "\n" kh of
-  k :: h :: _ -> MkPair k h
-  _ -> MkPair kh "?"
+         (MkPair key hash))
 
 mkThawed : Fixity.Fixities
-         -> List (Pair TopLevel.ThawedDef String)
+         -> List (Pair TopLevel.ThawedDef (Pair String String))
          -> Driver.Thawed
 mkThawed fixities defs =
   { fixities = fixities
   , defs = List.map fst defs
-  , hashes = List.map (\d -> keyHash (snd d)) defs
+  , hashes = List.map snd defs
   }
 
--- (a direct import, its namespace as it was)
 importHolds : OrdMap.OrdMap String String
             -> List Driver.Checked
             -> Pair String String
             -> Bool
-importHolds hashes done (MkPair m h) = strEq (nsOf hashes done m) h
+importHolds hashes done (MkPair m h) = strEq (namespaceHashOf hashes done m) h
 
--- (a needed definition, at the hash it had)
 needHolds : OrdMap.OrdMap String String -> Pair String String -> Bool
 needHolds hashes (MkPair k h) = strEq (hashOf hashes k) h
 
--- | every direct import's namespace as it was, and no other import
 importsHold : OrdMap.OrdMap String String
             -> List Driver.Checked
             -> Driver.Source
@@ -457,10 +376,7 @@ importsHold hashes done s ns =
 needsHold : OrdMap.OrdMap String String -> List (Pair String String) -> Bool
 needsHold hashes needs = List.all (needHolds hashes) needs
 
--- | a module believed back from its cache file: same version, same
--- | module, same source, every direct import's namespace as it was (the
--- | source is the same, so the import list is too), every needed
--- | definition at the hash it had
+-- | the source being the same, so is the import list
 meltFrom : OrdMap.OrdMap String String
          -> List Driver.Checked
          -> Driver.Source

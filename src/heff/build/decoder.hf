@@ -1,68 +1,42 @@
--- Reading the stream of tokens `heff.build.serial` writes, each token followed
--- by one space: a decoder reads from a position on, and says what it
--- read and where it ended, or `Nothing` where what is there is not what
--- it reads.  Decoders are put in sequence by `do` (`bind` is theirs),
--- each reading from where the one before ended, and the first that does
--- not read gives the whole reading up.
-
 module heff.build.decoder
 
--- | what a decoder read, and where it ended
 type Got a = Pair a Int
 
--- | a decoder: from a stream and a position in it
 type Dec a = String -> Int -> Maybe (Got a)
 
--- | `x` read, the stream not looked at
 pure : {a : Type} -> a -> Dec a
 pure x = \s i -> Just (MkPair x i)
 
--- | the reading given up
 fail : {a : Type} -> Dec a
 fail = \s i -> Nothing
 
--- (what was read, given to what reads after it, from where it ended)
-next : {a b : Type} -> (a -> Dec b) -> String -> Maybe (Got a) -> Maybe (Got b)
-next f s (Just (MkPair x j)) = f x s j
-next f s Nothing = Nothing
-
--- `do` is this: what `m` reads, then what `f` of it reads
 bind : {a b : Type} -> Dec a -> (a -> Dec b) -> Dec b
-bind m f = \s i -> next f s (m s i)
+bind m f = \s i -> case m s i of
+  Just (MkPair x j) -> f x s j
+  Nothing -> Nothing
 
--- | the reading given up where the condition does not hold
 guard : Bool -> Dec Unit
 guard True = pure MkUnit
 guard False = fail
 
--- | what there is, or the reading given up where there is nothing
 found : {a : Type} -> Maybe a -> Dec a
 found (Just x) = pure x
 found Nothing = fail
 
--- | the stream's end
 atEnd : Dec Unit
 atEnd = \s i -> if i >= strLength s then Just (MkPair MkUnit i) else Nothing
 
--- | what `d` reads, the stream ending with it
 whole : {a : Type} -> Dec a -> Dec a
 whole d = do
   x <- d
   atEnd
   pure x
 
-valueOf : {a : Type} -> Maybe (Got a) -> Maybe a
-valueOf (Just (MkPair x _)) = Just x
-valueOf Nothing = Nothing
-
--- | what `d` reads from the start of a stream
 run : {a : Type} -> Dec a -> String -> Maybe a
-run d s = valueOf (d s 0)
+run d s = case d s 0 of
+  Just (MkPair x _) -> Just x
+  Nothing -> Nothing
 
--- Tokens
---------------------------------------------------------------------------------
-
--- (after a token, one space is skipped, or the stream ends)
 pastSep : String -> Int -> Int
 pastSep s i = if i < strLength s && byteAt s i == 32 then i + 1 else i
 
@@ -70,59 +44,48 @@ wordEnd : String -> Int -> Int
 wordEnd s i =
   if i >= strLength s || byteAt s i == 32 then i else wordEnd s (i + 1)
 
--- | a token as it is, up to the next space
 word : Dec String
 word = \s i ->
-    if i >= strLength s then Nothing
-    else Just (MkPair (strSlice s i (wordEnd s i)) (pastSep s (wordEnd s i)))
+    let end = wordEnd s i
+    in if i >= strLength s then Nothing
+    else Just (MkPair (strSlice s i end) (pastSep s end))
 
 colonAt : String -> Int -> Int
 colonAt s i =
   if i >= strLength s || byteAt s i == 58 then i else colonAt s (i + 1)
 
-natOf : Int -> Maybe Int
-natOf n = if n < 0 then Nothing else Just n
-
-negOf : Int -> Maybe Int
-negOf n = if n < 0 then Nothing else Just (0 - n)
-
--- (the decimal digits from `i` up to `j`, read without a string cut out
--- of the stream -- what the encoders write, a length or a number -- or
--- -1 where one is no digit)
-digitsTo : String -> Int -> Int -> Int -> Int
-digitsTo s i j acc =
+digitsOrNegative : String -> Int -> Int -> Int -> Int
+digitsOrNegative s i j acc =
   if i >= j then acc
   else if byteAt s i < 48 || byteAt s i > 57 then 0 - 1
-  else digitsTo s (i + 1) j (acc * 10 + byteAt s i - 48)
+  else digitsOrNegative s (i + 1) j (acc * 10 + byteAt s i - 48)
 
--- (... after a minus, if there is one: what is no number, Nothing)
 decimalAt : String -> Int -> Int -> Maybe Int
 decimalAt s i j =
-  if i >= j then Nothing
-  else if byteAt s i == 45 then negOf (digitsTo s (i + 1) j 0)
-  else natOf (digitsTo s i j 0)
+  let negative = i < j && byteAt s i == 45
+  in let n = digitsOrNegative s (if negative then i + 1 else i) j 0
+  in if i >= j || n < 0 then Nothing
+  else if negative then Just (0 - n)
+  else Just n
 
-strAt : String -> Int -> Int -> Maybe (Got String)
-strAt s j n =
-  if n < 0 || j + n > strLength s then Nothing
-  else Just (MkPair (strSlice s j (j + n)) (pastSep s (j + n)))
-
-strFrom : String -> Int -> Maybe Int -> Maybe (Got String)
-strFrom s j (Just n) = strAt s j n
-strFrom s j Nothing = Nothing
-
--- | a length-prefixed string (`3:abc`): nothing in it is looked at
 str : Dec String
 str = \s i ->
-    if colonAt s i >= strLength s || colonAt s i == i then Nothing
-    else strFrom s (colonAt s i + 1) (decimalAt s i (colonAt s i))
-
-intGot : String -> Int -> Maybe Int -> Maybe (Got Int)
-intGot s j (Just n) = Just (MkPair n (pastSep s j))
-intGot s j Nothing = Nothing
+    let colon = colonAt s i
+    in if colon >= strLength s || colon == i then Nothing
+    else case decimalAt s i colon of
+      Just n ->
+        let start = colon + 1
+        in if n < 0 || start + n > strLength s then Nothing
+        else Just
+            (MkPair (strSlice s start (start + n)) (pastSep s (start + n)))
+      Nothing -> Nothing
 
 int : Dec Int
-int = \s i -> intGot s (wordEnd s i) (decimalAt s i (wordEnd s i))
+int = \s i ->
+    let end = wordEnd s i
+    in case decimalAt s i end of
+    Just n -> Just (MkPair n (pastSep s end))
+    Nothing -> Nothing
 
 boolOf : String -> Dec Bool
 boolOf "t" = pure True
@@ -132,13 +95,11 @@ boolOf _ = fail
 bool : Dec Bool
 bool = bind word boolOf
 
--- | a string, which must be `x`
 expect : String -> Dec Unit
 expect x = do
   y <- str
   guard (strEq y x)
 
--- (`n` of what `d` reads)
 times : {a : Type} -> Dec a -> Int -> Dec (List a)
 times d n =
   if n <= 0 then pure Nil
@@ -147,6 +108,5 @@ times d n =
     xs <- times d (n - 1)
     pure (x :: xs)
 
--- | a count, then that many of what `d` reads
 many : {a : Type} -> Dec a -> Dec (List a)
 many d = bind int (times d)
