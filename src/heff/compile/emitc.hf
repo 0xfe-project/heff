@@ -55,11 +55,9 @@ import heff.elab.primitive
 import heff.compile.refcount as RefCount
 import heff.compile.repr as Repr
 import heff.compile.simplify as Simplify
+import heff.compile.worker as Worker
 import std.ordmap as OrdMap
 import uint8 as UInt8
-
--- Names
---------------------------------------------------------------------------------
 
 hexDigit : Int -> String
 hexDigit d = strSlice "0123456789abcdef" d (d + 1)
@@ -73,8 +71,6 @@ mangleChar c =
   if isAlnum c then strFromByte (UInt8.fromInt c)
   else "_" ^ hexDigit (intDiv (intMod c 256) 16) ^ hexDigit (intMod c 16)
 
--- (from `i`, a run of letters and digits scanned to `j`: each run taken
--- whole, not a letter at a time)
 mangleW : String -> Int -> Int -> String -> String
 mangleW s i j acc =
   if j < strLength s && isAlnum (byteAt s j) then mangleW s i (j + 1) acc
@@ -85,7 +81,6 @@ mangleW s i j acc =
       (j + 1)
       (acc ^ strSlice s i j ^ mangleChar (byteAt s j))
 
--- | a name as C spells it: letters and digits kept, the rest `_xx`
 -- | >>> mangle "co.<+>"
 -- | "co_2e_3c_2b_3e"
 mangle : String -> String
@@ -103,10 +98,6 @@ tagName t = "TAG_" ^ mangle t
 lblName : String -> String
 lblName l = "LBL_" ^ mangle l
 
--- Tags and labels
---------------------------------------------------------------------------------
-
--- | the tags the runtime knows, numbered as it numbers them
 knownTags : List String
 knownTags =
   [ "True"
@@ -121,26 +112,21 @@ knownTags =
   , "InR"
   ]
 
-elemS : String -> List String -> Bool
-elemS x [] = False
-elemS x (y :: ys) = strEq x y || elemS x ys
-
 armTags : List IR.Arm -> List String
 armTags arms =
   List.map IR.armTag (List.keepIf (\a -> not (IR.isDefault a)) arms)
 
--- (each the one's before the other's: only the first copied)
 pairCat : Pair (List String) (List String)
         -> Pair (List String) (List String)
         -> Pair (List String) (List String)
 pairCat (MkPair ts ls) (MkPair ts2 ls2) =
   MkPair (List.append ts ts2) (List.append ls ls2)
 
--- (the tags and labels an expression mentions)
 namesIn : (IR.Expr -> Pair (List String) (List String))
         -> List IR.Expr
         -> Pair (List String) (List String)
-namesIn go es = List.foldr (\e acc -> pairCat (go e) acc) (MkPair Nil Nil) es
+namesIn namesOfOne es =
+  List.foldr (\e acc -> pairCat (namesOfOne e) acc) (MkPair Nil Nil) es
 
 withLbls : List String
          -> Pair (List String) (List String)
@@ -179,16 +165,14 @@ identAt text start i =
   then identAt text start (i + 1)
   else strSlice text start i
 
--- (`TAG_x` or `LBL_x` in a provider's text: the tags or labels it makes
--- or reads)
-namesInGo : String -> String -> Int -> List String -> List String
-namesInGo pre text i acc = case indexOf
+namesFrom : String -> String -> Int -> List String -> List String
+namesFrom pre text i acc = case indexOf
     pre
     (strSlice text i (strLength text))
     0 of
   Nothing -> acc
   Just j ->
-    namesInGo
+    namesFrom
       pre
       text
       (i + j + strLength pre)
@@ -209,30 +193,27 @@ numbered n (x :: xs) m =
 -- others again.  Tags are numbered past those the runtime knows, below
 -- 2^16 (an object keeps its tag in 16 bits); labels below 2^31.
 
--- (a text's hash, below `m`)
 hashBelow : String -> Int -> Int -> Int -> Int
 hashBelow t m i a =
   if i >= strLength t then a
   else hashBelow t m (i + 1) ((a * 31 + byteAt t i + 1) % m)
 
--- (the number `h` or, if taken, the next free after it)
 slotFrom : Int -> Int -> Int -> OrdMap.OrdMap Int Unit -> Int
 slotFrom base m h taken =
   if OrdMap.member taken (base + h)
   then slotFrom base m ((h + 1) % m) taken
   else base + h
 
--- (each name, in order, numbered at its hash past `base`, below `base + m`)
-hashedGo : Int
-         -> Int
-         -> List String
-         -> OrdMap.OrdMap String Int
-         -> OrdMap.OrdMap Int Unit
-         -> OrdMap.OrdMap String Int
-hashedGo base m [] names taken = names
-hashedGo base m (x :: xs) names taken =
-  if OrdMap.member names x then hashedGo base m xs names taken
-  else hashedGo
+hashedFrom : Int
+           -> Int
+           -> List String
+           -> OrdMap.OrdMap String Int
+           -> OrdMap.OrdMap Int Unit
+           -> OrdMap.OrdMap String Int
+hashedFrom base m [] names taken = names
+hashedFrom base m (x :: xs) names taken =
+  if OrdMap.member names x then hashedFrom base m xs names taken
+  else hashedFrom
       base
       m
       xs
@@ -245,19 +226,11 @@ hashedGo base m (x :: xs) names taken =
          (slotFrom base m (hashBelow x m 0 7) taken)
          MkUnit)
 
--- What emitting reads: the numbers of tags and labels, and what is known
--- of the program (heff.compile.facts)
---------------------------------------------------------------------------------
-
 type CE =
   { tags : OrdMap.OrdMap String Int
   , lbls : OrdMap.OrdMap String Int
   , facts : Facts.Facts
   }
-
--- What emitting makes on the way: the lambdas, the strings and the
--- labels of records, each a C definition of its own
---------------------------------------------------------------------------------
 
 -- (`owner`: the C name of the definition being emitted, which names its
 -- lambdas and strings; `nlam`, `nstr` count them within it -- so that a
@@ -276,20 +249,15 @@ type CS =
 
 type C a = CS -> Pair a CS
 
-bindTake : {a b : Type} -> (a -> C b) -> Pair a CS -> Pair b CS
-bindTake f (MkPair x s) = f x s
-
 bind : {a b : Type} -> C a -> (a -> C b) -> C b
-bind m f = \s -> bindTake f (m s)
+bind m f = \s -> case m s of
+  MkPair x s2 -> f x s2
 
 pure : {a : Type} -> a -> C a
 pure x = \s -> MkPair x s
 
 instance instanceMonadC : Monad C
 instanceMonadC = { pure = pure, bind = bind }
-
-traverseC : {a b : Type} -> (a -> C b) -> List a -> C (List b)
-traverseC = traverse (mo := instanceMonadC)
 
 -- (a byte in octal, as a C string's escape has it: three digits, so that
 -- no digit after it is read as its)
@@ -306,15 +274,11 @@ cByte s i 63 = "\\?"
 cByte s i b =
   if 32 <= b && b < 127 then strSlice s i (i + 1) else "\\" ^ octal b
 
--- (from `i`, between the quotes, into `acc`)
-cBytesGo : String -> Int -> String -> String
-cBytesGo s i acc =
+cBytesFrom : String -> Int -> String -> String
+cBytesFrom s i acc =
   if i >= strLength s then acc
-  else cBytesGo s (i + 1) (acc ^ cByte s i (byteAt s i))
+  else cBytesFrom s (i + 1) (acc ^ cByte s i (byteAt s i))
 
--- | a static string, by the runtime's `HEFF_LIT` (`Bytes`, by its
--- | `HEFF_BYTES`, the macro `mac`): its bytes, as a C string literal
--- | writes them
 -- | >>> strDef "HEFF_LIT" "s" "ab"
 -- | "HEFF_LIT(s, 2, \"ab\");"
 -- | >>> strDef "HEFF_LIT" "s" ""
@@ -331,10 +295,9 @@ strDef mac name str =
   ^ ", "
   ^ debug (strLength str)
   ^ ", \""
-  ^ cBytesGo str 0 ""
+  ^ cBytesFrom str 0 ""
   ^ "\");"
 
--- | a static string, or `Bytes`, by the macro `mac`
 strLit : String -> String -> C String
 strLit mac str = \s ->
     MkPair
@@ -353,8 +316,6 @@ strLit mac str = \s ->
       , prims = s.prims
       }
 
--- (a static object of the definition being emitted (heff.compile.statics):
--- named by the variable it is bound to, else by the count strings are)
 litName : String -> C String
 litName x = \s ->
     if strLength x > 0 then MkPair (s.owner ^ "_lit_" ^ cLocal x) s
@@ -370,7 +331,6 @@ litName x = \s ->
         , prims = s.prims
         }
 
--- (... its C, put with the definition's strings, after what it holds)
 litDef : String -> C Unit
 litDef l = \s ->
     MkPair
@@ -392,21 +352,17 @@ litDef l = \s ->
 shapeName : List String -> String
 shapeName ls = joinWith "__" (List.map mangle ls)
 
--- (whether the owner `o` has `k` among its: theirs are those first, the
--- definition being emitted's)
 ownHas : String -> String -> List (Pair String String) -> Bool
 ownHas o k (MkPair o2 k2 :: rest) =
   strEq o o2 && (strEq k k2 || ownHas o k rest)
 ownHas o k [] = False
 
--- (`k`, the owner's, once)
 ownAdd : String
        -> String
        -> List (Pair String String)
        -> List (Pair String String)
 ownAdd o k ps = if ownHas o k ps then ps else MkPair o k :: ps
 
--- | a record's labels, in the order it is written in, as a static array
 shapeLit : List String -> C String
 shapeLit ls = \s ->
     MkPair
@@ -421,7 +377,6 @@ shapeLit ls = \s ->
       , prims = s.prims
       }
 
--- | a primitive, as a value: a closure of it
 primLit : Prim -> C String
 primLit p = \s ->
     MkPair
@@ -464,43 +419,23 @@ addLam proto def = \s ->
       , prims = s.prims
       }
 
--- Expressions
---------------------------------------------------------------------------------
-
--- | the printer's judgments, knotted: an expression, statements; and
--- | the C type of each variable (heff.compile.repr's); the workers that
--- | give back a tuple, each by how many values (heff.compile.cpr), and
--- | how many the code printed gives back (0: a `V` or a number); the
--- | printer of a lambda's body in it
-type CK =
+type Printer =
   { exp : RefCount.Value -> C String
   , stmts : List RefCount.Statement -> C (List String)
   , ctype : String -> String
   , tuples : OrdMap.OrdMap String Int
   , ret : Int
-  , inLam : Unit -> CK
+  , inLam : Unit -> Printer
   }
 
--- Tuples (#80): what a worker of heff.compile.cpr gives back, a struct of
--- words (the runtime's `HeffT2` and the others), each a `V` or a
--- number's bits as a flat field's (#39), as the tuple's tag says
---------------------------------------------------------------------------------
-
--- | the C type of a tuple of `n` values
 tupleType : Int -> String
 tupleType n = "HeffT" ^ debug n
 
--- (how many values a known call of `g` gives back, if a tuple)
 tupleOfCall : OrdMap.OrdMap String Int -> String -> Int
 tupleOfCall tu g = fromMaybe 0 (OrdMap.lookup tu g)
 
--- (how a tuple's place `i` is kept, of how each is)
 tupleKind : List Repr.Repr -> Int -> Repr.Repr
 tupleKind kinds i = fromMaybe RepV (List.head (List.drop i kinds))
-
--- Unboxed numbers (#39): each fixed-width type its C type, `Float64` a
--- `double`, by a suffix in the runtime's names (`heff_box_i64`)
---------------------------------------------------------------------------------
 
 fixedSuffix : Fixed.Fixed -> String
 fixedSuffix w =
@@ -520,21 +455,17 @@ fixedType w =
     ^ debug (Fixed.fixedBits w)
     ^ "_t"
 
--- | how C declares a variable kept so
 cType : Repr.Repr -> String
 cType (RepFix w) = fixedType w
 cType RepF64 = "double"
 cType RepInt = "int64_t"
 cType RepV = "V"
 
--- (an integer of the type, a C constant: its value modulo 2^64, as an
--- unsigned constant, made the type)
 fixedConst : Fixed.Fixed -> Int -> String
 fixedConst w n =
   if n < 0 then "((" ^ fixedType w ^ ")-" ^ debug (0 - n) ^ "ULL)"
   else "((" ^ fixedType w ^ ")" ^ debug n ^ "ULL)"
 
--- (a double, a C constant)
 doubleConst : Float64 -> String
 doubleConst x =
   if strEq (debug x) "NaN" then "NAN"
@@ -542,7 +473,6 @@ doubleConst x =
   else if strEq (debug x) "-Infinity" then "(-INFINITY)"
   else "(" ^ debug x ^ ")"
 
--- (a C operator, of a primitive done as one)
 opSymbol : Fixed.FixedOp -> String
 opSymbol OpAdd = "+"
 opSymbol OpSub = "-"
@@ -597,7 +527,6 @@ intU w OpFromInt vs = callOf ("heff_from_int_" ^ fixedSuffix w) vs
 intU w OpToInt vs = callOf ("heff_box_" ^ fixedSuffix w) vs
 intU w op vs = "((" ^ fixedType w ^ ")" ^ infixC (opSymbol op) vs ^ ")"
 
--- | ... of a `Float32`
 float32U : Fixed.FixedOp -> List String -> String
 float32U OpSqrt vs = callOf "sqrtf" vs
 float32U OpFromFloat vs = "((float)" ^ arg0 vs ^ ")"
@@ -618,11 +547,6 @@ fixedU w op vs =
   else if Fixed.isFloat32 w then float32U op vs
   else intU w op vs
 
--- | how C does a primitive on unboxed operands (heff.compile.repr's
--- | `primShape`): a fixed-width type's; a comparison, an operator, a
--- | function (libm's, the runtime's), a conversion to `double` -- of
--- | `Float64`s, or of words (heff.compile.ranges: `int64_t`s that neither
--- | overflow nor divide by 0, it is known)
 data Unboxed
   = UFixed Fixed.Fixed Fixed.FixedOp
   | URel String
@@ -660,7 +584,6 @@ unboxed WordRem = UOp "%"
 unboxed WordEq = URel "=="
 unboxed WordLt = URel "<"
 unboxed WordLe = URel "<="
--- (rounded down, the runtime's)
 unboxed WordDiv = UFn "heff_word_div"
 unboxed WordMod = UFn "heff_word_mod"
 unboxed WordToFloat = UToDouble
@@ -673,25 +596,20 @@ unboxedC (UOp op) vs = infixC op vs
 unboxedC (UFn f) vs = callOf f vs
 unboxedC UToDouble vs = "((double)" ^ arg0 vs ^ ")"
 
--- | a primitive done on unboxed operands
 primU : Prim -> List String -> String
 primU p vs = unboxedC (unboxed p) vs
 
--- (a comparison's operator)
 relSymbol : Unboxed -> String
 relSymbol (UFixed _ op) = opSymbol op
 relSymbol (URel op) = op
 relSymbol u = ""
 
--- | a comparison of unboxed operands, as C's condition
 relU : Prim -> List String -> String
 relU p vs = infixC (relSymbol (unboxed p)) vs
 
 argsArr : List String -> String
 argsArr vs = if List.null vs then "NULL" else "(V[]){" ^ joinWith ", " vs ^ "}"
 
--- (an integer the runtime keeps in a word, from -2^62 up to 2^62, or one
--- it cannot)
 intLit : Int -> String
 intLit n =
   if n < 4611686018427387904 && n >= (0 - 4611686018427387904)
@@ -705,20 +623,13 @@ floatLit x =
   else if strEq (debug x) "-Infinity" then "heff_flt(-INFINITY)"
   else "heff_flt(" ^ debug x ^ ")"
 
--- (a fixed-width integer: of 64 bits, kept as an `Int` is; of fewer, in a
--- word)
 fixedLit : Fixed.Fixed -> Int -> String
 fixedLit w n =
   if Fixed.fixedBits w == 64 then intLit n else "MK_INT(" ^ debug n ^ "LL)"
 
--- (the runtime's)
 runtimeName : Prim -> String
 runtimeName p = "heff_" ^ primName p
 
--- (a drop, as what is dropped is known to be: a tag given back as one
--- (`heff_drop_tag`), not looked at by `heff_drop`; a cell kept and not
--- built in, freed (`heff_drop_cell`); so are a record (`heff_drop_rec`)
--- and a closure (`heff_drop_clo`) of known size)
 dropAs : String -> RefCount.Known -> String
 dropAs x (KnownTag n) = "heff_drop_tag(" ^ cLocal x ^ ", " ^ debug n ^ ");"
 dropAs x (KnownCell n _ _) =
@@ -730,8 +641,6 @@ dropLine : RefCount.Drop -> String
 dropLine (MkDrop x Nothing) = "heff_drop(" ^ cLocal x ^ ");"
 dropLine (MkDrop x (Just k)) = dropAs x k
 
--- (a call's operand, bound before the call where it is not plain: `a_i`;
--- a value lent, `b_i`, dropped after it)
 type Bound = { arg : String, pre : List String, post : List String }
 
 boundAs : Int -> String -> List String -> Bound
@@ -741,7 +650,7 @@ boundAs i v post =
   , post = post
   }
 
-argC : CK -> Int -> RefCount.Operand -> C Bound
+argC : Printer -> Int -> RefCount.Operand -> C Bound
 argC k i (Given e) = do
   v <- k.exp e
   pure (boundAs i v Nil)
@@ -762,8 +671,6 @@ argC k i (LentValue e) = do
       , post = ["heff_drop(b_" ^ debug i ^ ");"]
       }
 
--- | the C function a known call calls: the function's, or its worker
--- | (`g_K_w`, #39)
 calleeName : String -> Bool -> String
 calleeName g True = cGlobal g ^ "_w"
 calleeName g False = cGlobal g
@@ -772,7 +679,6 @@ isWorkerCall : Maybe Repr.Repr -> Bool
 isWorkerCall (Just _) = True
 isWorkerCall Nothing = False
 
--- (what a known call gives: its worker's repr, else a `V`)
 givenOf : Maybe Repr.Repr -> Repr.Repr
 givenOf (Just r) = r
 givenOf Nothing = RepV
@@ -798,7 +704,7 @@ callBound ty g tr w bs =
   ^ joinWith " " (List.concatMap (\(b : Bound) -> b.post) bs)
   ^ " r_; })"
 
-callLent : CK
+callLent : Printer
          -> String
          -> Bool
          -> Maybe Repr.Repr
@@ -806,7 +712,8 @@ callLent : CK
          -> C String
 callLent k g tr w args = do
   bs <-
-    traverseC
+    traverse
+      (mo := instanceMonadC)
       (\p -> argC k (snd p) (fst p))
       (List.zipWith
          (\a i -> MkPair a i)
@@ -821,8 +728,7 @@ callLent k g tr w args = do
          w
          bs)
 
--- | a call of `g` (its worker, if `w`), through any bounces if `tr`
-callC : CK
+callC : Printer
       -> String
       -> Bool
       -> Maybe Repr.Repr
@@ -831,7 +737,7 @@ callC : CK
 callC k g tr w args =
   if RefCount.lentPlain args
   then bind
-      (traverseC k.exp (List.map RefCount.argExp args))
+      (traverse (mo := instanceMonadC) k.exp (List.map RefCount.argExp args))
       (\vs -> pure (callHead g tr w ^ joinWith ", " vs ^ "))"))
   else callLent k g tr w args
 
@@ -867,9 +773,7 @@ lamProto k n fv =
     ^ ", 0};"
   else "static V " ^ k ^ "(V self, V *args);"
 
--- | a lambda: a C function of its own (`lam_N`), numbered before the
--- | lambdas in its body
-lamC : CK
+lamC : Printer
      -> List String
      -> List String
      -> List RefCount.Value
@@ -882,7 +786,7 @@ lamC k xs fv held body = do
     addLam
       (lamProto name (List.length xs) fv)
       (joinWith "\n" (lamLines name xs fv ls))
-  vs <- traverseC k.exp held
+  vs <- traverse (mo := instanceMonadC) k.exp held
   pure
       (if List.null fv then "((V)&" ^ name ^ "_clo)"
        else "heff_clo_n("
@@ -895,11 +799,6 @@ lamC k xs fv held body = do
          ^ argsArr vs
          ^ ")")
 
--- (a record built in `x`'s cell (`heff_rec_reuse_nf`;
--- `heff_rec_reuse_na`, `suffix` "a", where those stored anew are flat in
--- every record of its shape): the fields not kept computed first, `vs`
--- at their places `changed`, then stored in it; `flats`, the bits of its
--- flat fields kept and of those stored, as rc says them)
 updateText : String
            -> String
            -> String
@@ -934,25 +833,18 @@ updateText suffix x shape keep flats n vs changed =
        changed)
   ^ "rr_; })"
 
--- Lent operands
---------------------------------------------------------------------------------
-
--- (the mask of the operands given, from the one of `bit` on)
 givenMask : List RefCount.Value -> List RefCount.Value -> Int -> Int
 givenMask es [] bit = 0
 givenMask es (e :: rest) bit =
   (if Owned.lentOperand es e then 0 else bit) + givenMask es rest (bit * 2)
 
--- (an operand as the `_lent` form takes it: lent, the variable itself)
 asLent : List RefCount.Value -> RefCount.Value -> RefCount.Value
 asLent es (RDup x) = if Owned.lentOperand es (RDup x) then RLocal x else RDup x
 asLent es e = e
 
--- | a call of a primitive's `_lent` form (`suffix` after its name: `_c`
--- | for a condition's)
-lentPrimC : CK -> Prim -> String -> List RefCount.Value -> C String
+lentPrimC : Printer -> Prim -> String -> List RefCount.Value -> C String
 lentPrimC k p suffix es = do
-  vs <- traverseC k.exp (List.map (asLent es) es)
+  vs <- traverse (mo := instanceMonadC) k.exp (List.map (asLent es) es)
   pure
       (runtimeName p
        ^ suffix
@@ -962,18 +854,16 @@ lentPrimC k p suffix es = do
        ^ debug (givenMask es es 1)
        ^ ")")
 
--- | a condition, as C's (an `int`): a comparison, the runtime's of it
--- | (`heff_intLt_c`); a test of tests, `&&`, `||` or `?:`; a name bound
--- | in it, dropped once it is decided
-testC : CK -> RefCount.Test -> C String
+testC : Printer -> RefCount.Test -> C String
 testC k CondTrue = pure "1"
 testC k CondFalse = pure "0"
 testC k (CondRel p es) =
   if Owned.lends p es then lentPrimC k p "_c" es
   else bind
-      (traverseC k.exp es)
+      (traverse (mo := instanceMonadC) k.exp es)
       (\vs -> pure (runtimeName p ^ "_c(" ^ joinWith ", " vs ^ ")"))
-testC k (CondRelU p es) = bind (traverseC k.exp es) (\vs -> pure (relU p vs))
+testC k (CondRelU p es) =
+  bind (traverse (mo := instanceMonadC) k.exp es) (\vs -> pure (relU p vs))
 testC k (CondBool e) =
   bind (k.exp e) (\v -> pure ("(" ^ v ^ " == NTAG(TAG_True))"))
 testC k (CondNot c) = bind (testC k c) (\v -> pure ("!" ^ v))
@@ -1006,18 +896,9 @@ testC k (CondLet x e c drops) = do
        ^ joinWith "" (List.map (\d -> dropLine d ^ " ") drops)
        ^ "c_; })")
 
--- (an operator of one operand: its name, then the operand's, closed)
-wrapC : CK -> String -> String -> RefCount.Value -> C String
+wrapC : Printer -> String -> String -> RefCount.Value -> C String
 wrapC k pre post e = bind (k.exp e) (\v -> pure (pre ^ v ^ post))
 
--- Values of constants, static (heff.compile.statics): each tag, record and
--- float a static object, immortal, as a string written in the program is
--- (`HEFF_LIT`; `HEFF_TAG_LIT`, `HEFF_REC_LIT`) -- or a struct laid out as
--- the runtime's (`Tag`, `Rec`), its fields each of its own C type, a flat
--- one's its number's -- written before what holds it
-
--- (a static object's C: named `name`, its header's fields `decl` and
--- their values `head`, then its fields, each of its C type)
 staticText : String -> String -> String -> List (Pair String String) -> String
 staticText name decl head fs =
   "static struct { "
@@ -1034,27 +915,23 @@ staticText name decl head fs =
   ^ joinWith ", " (head :: List.map snd fs)
   ^ "};"
 
--- (a field of a static object: its C type and its value -- a flat
--- field's bits its number's, a variable's its static object, an object's
--- laid out by `go`)
 staticField : (RefCount.Value -> C String)
-            -> CK
+            -> Printer
             -> RefCount.Value
             -> C (Pair String String)
-staticField go k (RWord r e) = do
+staticField staticObject k (RWord r e) = do
   v <- k.exp e
   pure (MkPair (cType r) v)
-staticField go k (RLocal x) = \s ->
+staticField staticObject k (RLocal x) = \s ->
     MkPair (MkPair "V" ("((V)&" ^ s.owner ^ "_lit_" ^ cLocal x ^ ")")) s
-staticField go k e = do
-  v <- go e
+staticField staticObject k e = do
+  v <- staticObject e
   pure (MkPair "V" v)
 
--- (a value of constants, its root named by `x` (else by the count): its
--- objects written, it named)
-staticOf : CK -> String -> RefCount.Value -> C String
+staticOf : Printer -> String -> RefCount.Value -> C String
 staticOf k x (RTag t flat es) = do
-  fs <- traverseC (staticField (\e -> staticOf k "" e) k) es
+  fs <-
+    traverse (mo := instanceMonadC) (staticField (\e -> staticOf k "" e) k) es
   name <- litName x
   litDef
       (if flat == 0 && not (List.null fs)
@@ -1077,7 +954,8 @@ staticOf k x (RTag t flat es) = do
            fs)
   pure ("((V)&" ^ name ^ ")")
 staticOf k x (RRec ls flat es) = do
-  fs <- traverseC (staticField (\e -> staticOf k "" e) k) es
+  fs <-
+    traverse (mo := instanceMonadC) (staticField (\e -> staticOf k "" e) k) es
   shape <- shapeLit ls
   name <- litName x
   litDef
@@ -1109,21 +987,21 @@ staticOf k x (RFloat d) = do
   pure ("((V)&" ^ name ^ ")")
 staticOf k x e = k.exp e
 
-expF : CK -> RefCount.Value -> C String
-expF k (RLocal x) = pure (cLocal x)
-expF k (RDup x) = pure ("heff_dup(" ^ cLocal x ^ ")")
-expF k (RClo g) = pure ("((V)&" ^ cGlobal g ^ "_clo)")
-expF k (RGet g) = pure ("heff_dup(" ^ cGlobal g ^ "_get())")
-expF k (RGetRaw g) = pure (cGlobal g ^ "_get()")
-expF k (RInt n) = pure (intLit n)
-expF k (RFloat x) = pure (floatLit x)
-expF k (RStr s) = strLit "HEFF_LIT" s
-expF k (RBytes s) = strLit "HEFF_BYTES" s
-expF k (RFixed w n) = pure (fixedLit w n)
-expF k (RF32 x) = pure ("heff_f32((float)" ^ debug x ^ ")")
-expF k (RNTag t) = pure ("NTAG(" ^ tagName t ^ ")")
-expF k (RTag t flat es) = do
-  vs <- traverseC k.exp es
+expCode : Printer -> RefCount.Value -> C String
+expCode k (RLocal x) = pure (cLocal x)
+expCode k (RDup x) = pure ("heff_dup(" ^ cLocal x ^ ")")
+expCode k (RClo g) = pure ("((V)&" ^ cGlobal g ^ "_clo)")
+expCode k (RGet g) = pure ("heff_dup(" ^ cGlobal g ^ "_get())")
+expCode k (RGetRaw g) = pure (cGlobal g ^ "_get()")
+expCode k (RInt n) = pure (intLit n)
+expCode k (RFloat x) = pure (floatLit x)
+expCode k (RStr s) = strLit "HEFF_LIT" s
+expCode k (RBytes s) = strLit "HEFF_BYTES" s
+expCode k (RFixed w n) = pure (fixedLit w n)
+expCode k (RF32 x) = pure ("heff_f32((float)" ^ debug x ^ ")")
+expCode k (RNTag t) = pure ("NTAG(" ^ tagName t ^ ")")
+expCode k (RTag t flat es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp es
   pure
       (if IR.isTupleTag t
        then "(("
@@ -1138,9 +1016,9 @@ expF k (RTag t flat es) = do
          ^ (if flat == 0 then ", " else ", " ^ debug flat ^ "u, ")
          ^ argsArr vs
          ^ ")")
-expF k (RStatic x e) = staticOf k x e
-expF k (RTagIn ru t flat sm es) = do
-  vs <- traverseC k.exp (ru :: es)
+expCode k (RStatic x e) = staticOf k x e
+expCode k (RTagIn ru t flat sm es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp (ru :: es)
   pure
       ((if not (flat == 0) then "heff_tag_at_nf("
         else if not (sm == 0) then "heff_tag_re_n("
@@ -1155,8 +1033,8 @@ expF k (RTagIn ru t flat sm es) = do
           else ", ")
        ^ argsArr (List.drop 1 vs)
        ^ ")")
-expF k (RRec ls flat es) = do
-  vs <- traverseC k.exp es
+expCode k (RRec ls flat es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp es
   shape <- shapeLit ls
   pure
       ((if flat == 0 then "heff_rec_n(" else "heff_rec_nf(")
@@ -1166,8 +1044,8 @@ expF k (RRec ls flat es) = do
        ^ (if flat == 0 then ", " else ", " ^ debug flat ^ "u, ")
        ^ argsArr vs
        ^ ")")
-expF k (RRecIn x keep kept flat n ls changed su) = do
-  vs <- traverseC k.exp (List.map snd changed)
+expCode k (RRecIn x keep kept flat n ls changed su) = do
+  vs <- traverse (mo := instanceMonadC) k.exp (List.map snd changed)
   shape <- shapeLit ls
   pure
       (updateText
@@ -1179,40 +1057,40 @@ expF k (RRecIn x keep kept flat n ls changed su) = do
          n
          vs
          (List.map fst changed))
-expF k (RField e i) = wrapC k "heff_rfield(" (", " ^ debug i ^ ")") e
-expF k (RDupE e) = wrapC k "heff_dup(" ")" e
-expF k (RFieldV e i) = wrapC k "heff_rget_v(" (", " ^ debug i ^ ")") e
-expF k (RGetN e i n) =
+expCode k (RField e i) = wrapC k "heff_rfield(" (", " ^ debug i ^ ")") e
+expCode k (RDupE e) = wrapC k "heff_dup(" ")" e
+expCode k (RFieldV e i) = wrapC k "heff_rget_v(" (", " ^ debug i ^ ")") e
+expCode k (RGetN e i n) =
   wrapC k "heff_get_n(" (", " ^ debug i ^ ", " ^ debug n ^ ")") e
-expF k (RFieldU r su e i) =
+expCode k (RFieldU r su e i) =
   wrapC
     k
     ((if su then "heff_rflat_" else "heff_rget_") ^ reprSuffix r ^ "(")
     (", " ^ debug i ^ ")")
     e
-expF k (RGetNU r su e i n) =
+expCode k (RGetNU r su e i n) =
   wrapC
     k
     ((if su then "heff_get_nflat_" else "heff_get_n_") ^ reprSuffix r ^ "(")
     (", " ^ debug i ^ ", " ^ debug n ^ ")")
     e
-expF k (RWord r e) = wrapC k ("heff_word_" ^ reprSuffix r ^ "(") ")" e
-expF k (RTakeField x i) =
+expCode k (RWord r e) = wrapC k ("heff_word_" ^ reprSuffix r ^ "(") ")" e
+expCode k (RTakeField x i) =
   pure ("heff_take_field(" ^ cLocal x ^ ", " ^ debug i ^ ")")
-expF k (RGetLabel e l) = wrapC k "heff_get(" (", " ^ lblName l ^ ")") e
-expF k (RPrimFn p) = primLit p
-expF k (RPrim (PerformAt i) es) = do
-  vs <- traverseC k.exp es
+expCode k (RGetLabel e l) = wrapC k "heff_get(" (", " ^ lblName l ^ ")") e
+expCode k (RPrimFn p) = primLit p
+expCode k (RPrim (PerformAt i) es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp es
   pure ("heff_performAt(" ^ debug i ^ ", " ^ joinWith ", " vs ^ ")")
-expF k (RPrim p es) =
+expCode k (RPrim p es) =
   if Owned.lends p es then lentPrimC k p "" es
   else bind
-      (traverseC k.exp es)
+      (traverse (mo := instanceMonadC) k.exp es)
       (\vs -> pure (runtimeName p ^ "(" ^ joinWith ", " vs ^ ")"))
-expF k (RLam xs fv held (MkCode body)) = lamC k xs fv held body
-expF k (RCall g tr w args) = callC k g tr w args
-expF k (RApply f es) = do
-  vs <- traverseC k.exp (f :: es)
+expCode k (RLam xs fv held (MkCode body)) = lamC k xs fv held body
+expCode k (RCall g tr w args) = callC k g tr w args
+expCode k (RApply f es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp (f :: es)
   pure
       ("heff_tr(heff_call("
        ^ fromMaybe "0" (List.head vs)
@@ -1221,16 +1099,17 @@ expF k (RApply f es) = do
        ^ ", "
        ^ argsArr (List.drop 1 vs)
        ^ "))")
-expF k (RBool c) = bind (testC k c) (\v -> pure ("heff_bool(" ^ v ^ ")"))
-expF k RAbandon = pure "heff_abandon()"
-expF k (RBox r e) = wrapC k ("heff_box_" ^ reprSuffix r ^ "(") ")" e
-expF k (RUnbox r e) = wrapC k ("heff_unbox_" ^ reprSuffix r ^ "(") ")" e
-expF k (RPeek r e) = wrapC k ("heff_peek_" ^ reprSuffix r ^ "(") ")" e
-expF k (RPrimU p es) = bind (traverseC k.exp es) (\vs -> pure (primU p vs))
-expF k (RPrimAt p r es) =
+expCode k (RBool c) = bind (testC k c) (\v -> pure ("heff_bool(" ^ v ^ ")"))
+expCode k RAbandon = pure "heff_abandon()"
+expCode k (RBox r e) = wrapC k ("heff_box_" ^ reprSuffix r ^ "(") ")" e
+expCode k (RUnbox r e) = wrapC k ("heff_unbox_" ^ reprSuffix r ^ "(") ")" e
+expCode k (RPeek r e) = wrapC k ("heff_peek_" ^ reprSuffix r ^ "(") ")" e
+expCode k (RPrimU p es) =
+  bind (traverse (mo := instanceMonadC) k.exp es) (\vs -> pure (primU p vs))
+expCode k (RPrimAt p r es) =
   if Owned.lends p es then lentPrimC k p ("_" ^ reprSuffix r) es
   else bind
-      (traverseC k.exp es)
+      (traverse (mo := instanceMonadC) k.exp es)
       (\vs ->
          pure
            (runtimeName p
@@ -1239,24 +1118,18 @@ expF k (RPrimAt p r es) =
             ^ "("
             ^ joinWith ", " vs
             ^ ")"))
-expF k (RFixU w n) = pure (fixedConst w n)
-expF k (RF32U x) = pure ("((float)" ^ doubleConst x ^ ")")
-expF k (RF64U x) = pure (doubleConst x)
-
--- Statements
---------------------------------------------------------------------------------
+expCode k (RFixU w n) = pure (fixedConst w n)
+expCode k (RF32U x) = pure ("((float)" ^ doubleConst x ^ ")")
+expCode k (RF64U x) = pure (doubleConst x)
 
 indented : List String -> List String
 indented ls = List.map (\l -> "  " ^ l) ls
 
--- (where the loop goes again to the arm of a tag, its label)
 armLabel : String -> String
 armLabel t = "top_" ^ tagName t
 
--- (the loop again, to the label: the arguments, then the parameters --
--- each as its parameter is kept, `ts`)
-againTo : String -> List String -> List String -> List String -> List String
-againTo label ts ps vs =
+nextRoundAt : String -> List String -> List String -> List String -> List String
+nextRoundAt label ts ps vs =
   List.append
     (List.zipWith
        (\tv i -> fst tv ^ " t_" ^ debug i ^ " = " ^ snd tv ^ ";")
@@ -1269,8 +1142,8 @@ againTo label ts ps vs =
           (List.range 0 (List.length vs - 1)))
        ["goto " ^ label ^ ";"])
 
-again : List String -> List String -> List String -> List String
-again ts ps vs = againTo "top" ts ps vs
+nextRound : List String -> List String -> List String -> List String
+nextRound ts ps vs = nextRoundAt "top" ts ps vs
 
 -- (a call last of an unknown function, from a lambda taking at least as
 -- many arguments: the function, then its arguments, put where the
@@ -1324,8 +1197,6 @@ roomed vs =
          ^ "});"
        ])
 
--- (a field the arm wants: its own reference, or, the scrutinee given
--- up or lent, the scrutinee's, taken over or lent)
 fieldLine : String -> Bool -> Pair String Int -> String
 fieldLine sv plain (MkPair v i) =
   "  V "
@@ -1335,10 +1206,7 @@ fieldLine sv plain (MkPair v i) =
      else "heff_dup(heff_field(" ^ sv ^ ", " ^ debug i ^ "))")
   ^ ";"
 
--- (a field that may be flat (#64), read as its variable is kept: a
--- number, flat or not, or -- flat in every tag of it (`sure`) -- as it
--- is; a `V` of its own, boxed if it is flat)
-flatLine : CK
+flatLine : Printer
          -> String
          -> List Int
          -> Pair String (Pair Int Repr.Repr)
@@ -1358,15 +1226,11 @@ flatLine k sv sure (MkPair v (MkPair i r)) =
   ^ debug i
   ^ ");"
 
--- (... of a tag that may have flat fields (#64), which look; whose fields
--- given up are all flat, which drop none)
 flatSuffix : RefCount.Flatness -> String
 flatSuffix FlatNone = ""
 flatSuffix FlatSome = "f"
 flatSuffix FlatAll = "a"
 
--- (the scrutinee given up at once (`heff_take_n`): its shell freed and
--- the fields not wanted dropped; or its cell kept (`heff_take_reuse_n`))
 takeLines : String -> RefCount.Take -> List String
 takeLines sv TakeNone = Nil
 takeLines sv (TakeN fl mask n) =
@@ -1394,8 +1258,8 @@ takeLines sv (TakeKeep fl ru mask n) =
     ^ ");"
   ]
 
-armF : CK -> String -> RefCount.CaseArm -> C (List String)
-armF k sv (MkCArm t fields flats sure plain take body leaves) = do
+armLines : Printer -> String -> RefCount.CaseArm -> C (List String)
+armLines k sv (MkCArm t fields flats sure plain take body leaves) = do
   ls <- k.stmts body
   pure
       (List.append
@@ -1412,8 +1276,6 @@ armF k sv (MkCArm t fields flats sure plain take body leaves) = do
                   (if leaves then ["  break;"] else Nil)
                   ["}"]))))
 
--- (... in code that gives back a tuple, of `n` values: one of it, which
--- is never given, `heff_nomatch` not coming back)
 nomatchLine : Int -> Bool -> String -> String
 nomatchLine n True sv =
   if n > 0
@@ -1421,16 +1283,13 @@ nomatchLine n True sv =
   else "default: return heff_nomatch(" ^ sv ^ ");"
 nomatchLine n False sv = "default: heff_nomatch(" ^ sv ^ ");"
 
--- (a value of a tuple's place, kept as `k`, of its word `w`)
 wordAs : Repr.Repr -> String -> String
 wordAs RepF64 w = "heff_f64_of_word(" ^ w ^ ")"
 wordAs (RepFix w) x = "((" ^ fixedType w ^ ")" ^ x ^ ")"
 wordAs RepV w = w
 wordAs RepInt w = "INT_OF(" ^ w ^ ")"
 
--- (a field of a tuple an arm wants, of a place kept as `kind`: as its
--- variable is kept, `r` -- the number, or a `V` of it, boxed)
-tupleRead : CK
+tupleRead : Printer
           -> String
           -> List Repr.Repr
           -> Pair String (Pair Int Repr.Repr)
@@ -1450,8 +1309,6 @@ tupleRead k sv kinds (MkPair v (MkPair i r)) =
      else wordAs (tupleKind kinds i) (sv ^ ".f[" ^ debug i ^ "]"))
   ^ ";"
 
--- (the fields of a tuple the arm does not want, given up: its `V`s
--- dropped)
 tupleTake : String -> List Repr.Repr -> RefCount.Take -> List String
 tupleTake sv kinds (TakeN _ mask n) =
   List.map
@@ -1461,9 +1318,7 @@ tupleTake sv kinds (TakeN _ mask n) =
        (List.range 0 (n - 1)))
 tupleTake sv kinds t = Nil
 
--- (a match on what a worker gave back: its one arm, the tuple's fields
--- read, no tag looked at)
-tupleArm : CK -> String -> RefCount.CaseArm -> C (List String)
+tupleArm : Printer -> String -> RefCount.CaseArm -> C (List String)
 tupleArm k sv (MkCArm t fields flats sure plain take body leaves) = do
   ls <- k.stmts body
   pure
@@ -1486,7 +1341,6 @@ tupleArm k sv (MkCArm t fields flats sure plain take body leaves) = do
                   (List.append (tupleTake sv (Repr.tupleReprs t) take) ls))
                ["}"])))
 
--- (whether an arm is the default)
 isDefaultC : RefCount.CaseArm -> Bool
 isDefaultC (MkCArm t _ _ _ _ _ _ _) = strEq t IR.defaultTag
 
@@ -1494,9 +1348,7 @@ isTupleArm : List RefCount.CaseArm -> Bool
 isTupleArm [MkCArm t _ _ _ _ _ _ _] = IR.isTupleTag t
 isTupleArm arms = False
 
--- (the C type of a variable bound: a tuple's, bound to a call of a
--- worker giving one back, or of a primitive)
-letType : CK -> String -> RefCount.Value -> String
+letType : Printer -> String -> RefCount.Value -> String
 letType k x (RCall g _ _ _) =
   if tupleOfCall k.tuples g > 0 then tupleType (tupleOfCall k.tuples g)
   else k.ctype x
@@ -1504,19 +1356,18 @@ letType k x (RPrim p _) =
   if Repr.primTuple p > 0 then tupleType (Repr.primTuple p) else k.ctype x
 letType k x e = k.ctype x
 
--- (a statement of one line, of an expression)
-lineC : CK -> String -> String -> RefCount.Value -> C (List String)
+lineC : Printer -> String -> String -> RefCount.Value -> C (List String)
 lineC k pre post e = bind (k.exp e) (\v -> pure [pre ^ v ^ post])
 
-stmtF : CK -> RefCount.Statement -> C (List String)
-stmtF k (CDrop d) = pure [dropLine d]
-stmtF k (CLet x e) = lineC k (letType k x e ^ " " ^ cLocal x ^ " = ") ";" e
-stmtF k (CDecl x) = pure [k.ctype x ^ " " ^ cLocal x ^ ";"]
-stmtF k (CSet x e) = lineC k (cLocal x ^ " = ") ";" e
-stmtF k CAbandon = pure ["heff_abandon();"]
-stmtF k (CTakeSelf n) = pure ["heff_clo_take(self, " ^ debug n ^ ");"]
-stmtF k CDropSelf = pure ["heff_drop(self);"]
-stmtF k (CIf c yes no) = do
+stmtLines : Printer -> RefCount.Statement -> C (List String)
+stmtLines k (CDrop d) = pure [dropLine d]
+stmtLines k (CLet x e) = lineC k (letType k x e ^ " " ^ cLocal x ^ " = ") ";" e
+stmtLines k (CDecl x) = pure [k.ctype x ^ " " ^ cLocal x ^ ";"]
+stmtLines k (CSet x e) = lineC k (cLocal x ^ " = ") ";" e
+stmtLines k CAbandon = pure ["heff_abandon();"]
+stmtLines k (CTakeSelf n) = pure ["heff_clo_take(self, " ^ debug n ^ ");"]
+stmtLines k CDropSelf = pure ["heff_drop(self);"]
+stmtLines k (CIf c yes no) = do
   v <- testC k c
   ys <- k.stmts yes
   ns <- k.stmts no
@@ -1525,11 +1376,12 @@ stmtF k (CIf c yes no) = do
        :: List.append
          (indented ys)
          ("} else {" :: List.append (indented ns) ["}"]))
-stmtF k (CSwitch e arms returns) = do
+stmtLines k (CSwitch e arms returns) = do
   sv <- k.exp e
   argv <-
-    traverseC
-      (\a -> if isTupleArm arms then tupleArm k sv a else armF k sv a)
+    traverse
+      (mo := instanceMonadC)
+      (\a -> if isTupleArm arms then tupleArm k sv a else armLines k sv a)
       arms
   pure
       (if isTupleArm arms then List.concatMap (\x -> x) argv
@@ -1539,19 +1391,23 @@ stmtF k (CSwitch e arms returns) = do
               (List.concatMap (\x -> x) argv)
               (if List.any isDefaultC arms then ["}"]
                else [nomatchLine k.ret returns sv, "}"])))
-stmtF k (CReturn RAbandon) =
+stmtLines k (CReturn RAbandon) =
   pure
     [ (if k.ret > 0
        then "return ((" ^ tupleType k.ret ^ "){{heff_abandon()}});"
        else "return heff_abandon();")
     ]
-stmtF k (CReturn e) = lineC k "return " ";" e
-stmtF k (CInPlace f es) =
-  bind (traverseC k.exp (f :: es)) (\vs -> pure (inPlace vs))
-stmtF k (CRoomed f es) =
-  bind (traverseC k.exp (f :: es)) (\vs -> pure (roomed vs))
-stmtF k (CTail f es) = do
-  vs <- traverseC k.exp (f :: es)
+stmtLines k (CReturn e) = lineC k "return " ";" e
+stmtLines k (CInPlace f es) =
+  bind
+    (traverse (mo := instanceMonadC) k.exp (f :: es))
+    (\vs -> pure (inPlace vs))
+stmtLines k (CRoomed f es) =
+  bind
+    (traverse (mo := instanceMonadC) k.exp (f :: es))
+    (\vs -> pure (roomed vs))
+stmtLines k (CTail f es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp (f :: es)
   pure
       [ "return heff_tail("
         ^ fromMaybe "0" (List.head vs)
@@ -1561,53 +1417,45 @@ stmtF k (CTail f es) = do
         ^ argsArr (List.drop 1 vs)
         ^ ");"
       ]
-stmtF k (CLoop ps es) =
-  bind (traverseC k.exp es) (\vs -> pure (again (List.map k.ctype ps) ps vs))
-stmtF k (CLoopTo t ps es) =
+stmtLines k (CLoop ps es) =
   bind
-    (traverseC k.exp es)
-    (\vs -> pure (againTo (armLabel t) (List.map k.ctype ps) ps vs))
-stmtF k (CLabel t) = pure [armLabel t ^ ": ;"]
-stmtF k (CJump g w es) = do
-  vs <- traverseC k.exp es
+    (traverse (mo := instanceMonadC) k.exp es)
+    (\vs -> pure (nextRound (List.map k.ctype ps) ps vs))
+stmtLines k (CLoopTo t ps es) =
+  bind
+    (traverse (mo := instanceMonadC) k.exp es)
+    (\vs -> pure (nextRoundAt (armLabel t) (List.map k.ctype ps) ps vs))
+stmtLines k (CLabel t) = pure [armLabel t ^ ": ;"]
+stmtLines k (CJump g w es) = do
+  vs <- traverse (mo := instanceMonadC) k.exp es
   pure
       ["HEFF_LAST return " ^ calleeName g w ^ "(" ^ joinWith ", " vs ^ ");"]
 
-stmtsF : CK -> List RefCount.Statement -> C (List String)
-stmtsF k ss =
-  bind (traverseC (stmtF k) ss) (\ls -> pure (List.concatMap (\x -> x) ls))
+stmtsLines : Printer -> List RefCount.Statement -> C (List String)
+stmtsLines k ss =
+  bind
+    (traverse (mo := instanceMonadC) (stmtLines k) ss)
+    (\ls -> pure (List.concat ls))
 
--- | the printer, of a definition whose variables are kept as `rs` says,
--- | the workers giving back tuples `tu`, giving back `ret` values
-ckOf : Repr.Reprs -> OrdMap.OrdMap String Int -> Int -> CK
-ckOf rs tu ret =
-  { exp = \e -> expF (ckOf rs tu ret) e
-  , stmts = \ss -> stmtsF (ckOf rs tu ret) ss
+printerOf : Repr.Reprs -> OrdMap.OrdMap String Int -> Int -> Printer
+printerOf rs tu ret =
+  { exp = \e -> expCode (printerOf rs tu ret) e
+  , stmts = \ss -> stmtsLines (printerOf rs tu ret) ss
   , ctype = \x -> cType (Repr.reprOf rs x)
   , tuples = tu
   , ret = ret
-  , inLam = \u -> ckOf rs tu 0
+  , inLam = \u -> printerOf rs tu 0
   }
 
--- (... of a definition's parameters alone)
-paramsK : Repr.Reprs -> CK
-paramsK rs = ckOf rs OrdMap.empty 0
+paramsPrinter : Repr.Reprs -> Printer
+paramsPrinter rs = printerOf rs OrdMap.empty 0
 
--- Definitions
---------------------------------------------------------------------------------
-
--- (each parameter of its C type: a `V`, or unboxed, a worker's)
-paramList : CK -> List String -> String
+paramList : Printer -> List String -> String
 paramList k xs =
   if List.null xs then "void"
   else joinWith ", " (List.map (\x -> k.ctype x ^ " " ^ cLocal x) xs)
 
--- | a definition's prototypes, and its code
 type Emitted1 = { protos : List String, code : List String }
-
-elemI : Int -> List Int -> Bool
-elemI i [] = False
-elemI i (j :: js) = i == j || elemI i js
 
 -- (a closure's entry: the arguments given, those lent dropped after --
 -- read before the call, as a lambda reads its own: they may be in
@@ -1632,7 +1480,7 @@ entryCall key bi n =
     ^ joinWith
       ", "
       (List.map
-         (\i -> if elemI i bi then "a" ^ debug i else "a[" ^ debug i ^ "]")
+         (\i -> if List.elem i bi then "a" ^ debug i else "a[" ^ debug i ^ "]")
          (List.range 0 (n - 1)))
     ^ "); "
     ^ joinWith " " (List.map (\i -> "heff_drop(a" ^ debug i ^ ");") bi)
@@ -1642,7 +1490,6 @@ hasWrapper : Maybe RefCount.Wrapper -> Bool
 hasWrapper (Just _) = True
 hasWrapper Nothing = False
 
--- (a function's C function's head: the function's, or its worker's)
 funHead : String -> List String -> Repr.Reprs -> String -> Bool -> String
 funHead key xs rs ret w =
   "static "
@@ -1650,14 +1497,12 @@ funHead key xs rs ret w =
   ^ " "
   ^ calleeName key w
   ^ "("
-  ^ paramList (paramsK rs) xs
+  ^ paramList (paramsPrinter rs) xs
   ^ ")"
 
--- (a function with a worker: its wrapper, of `V`s, a function of the
--- function's own name -- what its closure's entry calls)
 wrapperProto : String -> Repr.Reprs -> Maybe RefCount.Wrapper -> List String
 wrapperProto key rs (Just (MkWrapper ws _)) =
-  ["static V " ^ cGlobal key ^ "(" ^ paramList (paramsK rs) ws ^ ");"]
+  ["static V " ^ cGlobal key ^ "(" ^ paramList (paramsPrinter rs) ws ^ ");"]
 wrapperProto key rs Nothing = Nil
 
 wrapperCode : OrdMap.OrdMap String Int
@@ -1666,9 +1511,13 @@ wrapperCode : OrdMap.OrdMap String Int
             -> Maybe RefCount.Wrapper
             -> C (List String)
 wrapperCode tu key rs (Just (MkWrapper ws body)) = do
-  ls <- (ckOf rs tu 0).stmts body
+  ls <- (printerOf rs tu 0).stmts body
   pure
-      (("static V " ^ cGlobal key ^ "(" ^ paramList (paramsK rs) ws ^ ") {")
+      (("static V "
+        ^ cGlobal key
+        ^ "("
+        ^ paramList (paramsPrinter rs) ws
+        ^ ") {")
        :: List.append (indented ls) ["}"])
 wrapperCode tu key rs Nothing = pure Nil
 
@@ -1676,8 +1525,8 @@ wrapperCode tu key rs Nothing = pure Nil
 -- known calls call it, so it has no wrapper, entry or closure)
 tupleFunDef : OrdMap.OrdMap String Int -> Int -> RefCount.Fun -> C Emitted1
 tupleFunDef tu n f = do
-  es <- (ckOf f.reprs tu n).stmts f.entry
-  ls <- (ckOf f.reprs tu n).stmts f.body
+  es <- (printerOf f.reprs tu n).stmts f.entry
+  ls <- (printerOf f.reprs tu n).stmts f.body
   pure
       { protos =
           [ funHead
@@ -1704,8 +1553,8 @@ tupleFunDef tu n f = do
 
 funDef : OrdMap.OrdMap String Int -> RefCount.Fun -> C Emitted1
 funDef tu f = do
-  es <- (ckOf f.reprs tu 0).stmts f.entry
-  ls <- (ckOf f.reprs tu 0).stmts f.body
+  es <- (printerOf f.reprs tu 0).stmts f.entry
+  ls <- (printerOf f.reprs tu 0).stmts f.body
   wl <- wrapperCode tu f.key f.reprs f.wrapper
   pure
       { protos =
@@ -1756,7 +1605,7 @@ valDef : OrdMap.OrdMap String Int
        -> Repr.Reprs
        -> C Emitted1
 valDef tu key body rs = do
-  ls <- (ckOf rs tu 0).stmts body
+  ls <- (printerOf rs tu 0).stmts body
   pure
       { protos = ["static V " ^ cGlobal key ^ "_get(void);"]
       , code =
@@ -1792,12 +1641,6 @@ defC tu (DFun f) =
   else funDef tu f
 defC tu (DVal key body rs) = valDef tu key body rs
 
--- The world's algebra
---------------------------------------------------------------------------------
-
--- (each node of the effect's sum, a function handing an operation on:
--- `InL` to the left, `InR` to the right, a leaf to its provider)
--- (a sum: its left's nodes `la`, from `n + 1` to `na`, then its right's)
 plusDone : Int
          -> List String
          -> Int
@@ -1824,7 +1667,7 @@ plusNodes : (Effect.Effect -> Int -> Pair (List String) Int)
           -> Effect.Effect
           -> Pair (List String) Int
           -> Pair (List String) Int
-plusNodes go n b (MkPair la na) = plusDone n la na (go b na)
+plusNodes nodesOf n b (MkPair la na) = plusDone n la na (nodesOf b na)
 
 performNodes : Effect.Effect -> Int -> Pair (List String) Int
 performNodes (Leaf k) n =
@@ -1838,8 +1681,6 @@ performNodes (Leaf k) n =
     (n + 1)
 performNodes (Plus a b) n = plusNodes performNodes n b (performNodes a (n + 1))
 
--- (whether the world has std.fuel's effect: each of its operations is
--- then a tick, the fuel a program built without it counts)
 fueledWorld : Effect.Effect -> Bool
 fueledWorld eff =
   List.any (\k -> strEq (Effect.moduleOfKey k) "std.fuel") (Effect.leaves eff)
@@ -1884,9 +1725,7 @@ performCode eff =
 -- as its C type, the result made into the answer -- with what the C
 -- compiler is to check: each function held to the type described, the
 -- header's own (`__typeof__`), an error of the build where they differ
---------------------------------------------------------------------------------
 
--- (a C type, as C spells it)
 cTypeName : Glue.CType -> String
 cTypeName (CInteger t) = t
 cTypeName CDouble = "double"
@@ -1909,14 +1748,11 @@ isBytesC CBytes = True
 isBytesC COwnedBytes = True
 isBytesC _ = False
 
--- (whether the result is bytes: their count is put in a `size_t *`
--- given after the arguments, `n`)
 bytesResult : Glue.CResult -> Bool
 bytesResult (Gives t) = isBytesC t
 bytesResult (GivesOrErrno t) = isBytesC t
 bytesResult DoneOrErrno = False
 
--- (an argument's C types: bytes two, their pointer and their count)
 argTypeNames : Glue.CType -> List String
 argTypeNames CBytes = ["const unsigned char *", "size_t"]
 argTypeNames t = [cTypeName t]
@@ -1927,7 +1763,6 @@ paramTypeNames b =
     (List.concatMap argTypeNames b.args)
     (if bytesResult b.result then ["size_t *"] else Nil)
 
--- (the function's type as described, `int (const char *, mode_t)`)
 funTypeName : Glue.Binding -> String
 funTypeName b =
   resultTypeName b.result
@@ -1939,7 +1774,6 @@ funTypeName b =
 glueName : String -> String -> String
 glueName leaf what = "heff_ffi_" ^ leaf ^ "_" ^ what
 
--- (a pointer type's function, what lets it go, among those seen, once)
 withFn : List (Pair String String)
        -> String
        -> String
@@ -1951,13 +1785,12 @@ withFn acc t r =
   then acc
   else MkPair t r :: acc
 
--- (the pointer types released, each once, in order: a let-go function each)
-pointersGo : List (Pair String String)
-           -> List Glue.CType
-           -> List (Pair String String)
-pointersGo acc [] = List.reverse acc
-pointersGo acc (CPointer t r :: rest) = pointersGo (withFn acc t r) rest
-pointersGo acc (_ :: rest) = pointersGo acc rest
+pointersFrom : List (Pair String String)
+             -> List Glue.CType
+             -> List (Pair String String)
+pointersFrom acc [] = List.reverse acc
+pointersFrom acc (CPointer t r :: rest) = pointersFrom (withFn acc t r) rest
+pointersFrom acc (_ :: rest) = pointersFrom acc rest
 
 resultCType : Glue.CResult -> List Glue.CType
 resultCType (Gives t) = [t]
@@ -1971,17 +1804,17 @@ typesOf bs =
     bs
 
 pointersOf : List Glue.Binding -> List (Pair String String)
-pointersOf bs = pointersGo Nil (typesOf bs)
+pointersOf bs = pointersFrom Nil (typesOf bs)
 
-letGoIndexGo : Int -> List (Pair String String) -> String -> String -> Int
-letGoIndexGo i [] t r = 0
-letGoIndexGo i (MkPair t2 r2 :: rest) t r =
-  if strEq t t2 && strEq r r2 then i else letGoIndexGo (i + 1) rest t r
-
--- (the let-go function of a pointer type)
 letGoOf : String -> List (Pair String String) -> String -> String -> String
 letGoOf leaf ptrs t r =
-  glueName leaf ("let_go_" ^ debug (letGoIndexGo 0 ptrs t r))
+  glueName
+    leaf
+    ("let_go_"
+     ^ debug
+       (fromMaybe
+          0
+          (List.indexWhere (\p -> strEq t (fst p) && strEq r (snd p)) ptrs)))
 
 failsErrno : Glue.CResult -> Bool
 failsErrno (Gives _) = False
@@ -2005,7 +1838,6 @@ isStringArg CString = True
 isStringArg CText = True
 isStringArg _ = False
 
--- (the argument `i` of a field, as its C type, `a<i>`)
 argLine : Int -> Glue.CType -> String
 argLine i (CInteger t) =
   "    "
@@ -2063,14 +1895,10 @@ argLines : Int -> List Glue.CType -> List String
 argLines i [] = Nil
 argLines i (t :: rest) = argLine i t :: argLines (i + 1) rest
 
--- (the strings among the arguments: checked for a NUL, freed after)
-stringArgsGo : Int -> List Glue.CType -> List Int
-stringArgsGo i [] = Nil
-stringArgsGo i (t :: rest) =
-  if isStringArg t then i :: stringArgsGo (i + 1) rest
-  else stringArgsGo (i + 1) rest
+stringArgs : List Glue.CType -> List Int
+stringArgs ts =
+  List.map fst (List.keepIf (\p -> isStringArg (snd p)) (List.indexed ts))
 
--- (the C arguments of the argument `i`: bytes their pointer and count)
 callArgOf : Int -> Glue.CType -> List String
 callArgOf i CBytes = ["a" ^ debug i, "(size_t)n" ^ debug i]
 callArgOf i t = ["a" ^ debug i]
@@ -2090,12 +1918,10 @@ glueCallOf b =
        (if bytesResult b.result then ["&n"] else Nil))
   ^ ")"
 
--- (the result's declaration, `c`, and before it bytes' count, `n`)
 resultDecl : Glue.CType -> String
 resultDecl t =
   (if isBytesC t then "size_t n = 0; " else "") ^ cTypeName t ^ " c = "
 
--- (whether a result of this type is NULL where there is none)
 nullable : Glue.CType -> Bool
 nullable CString = True
 nullable CText = True
@@ -2105,8 +1931,6 @@ nullable COwnedBytes = True
 nullable (CPointer _ _) = True
 nullable _ = False
 
--- (the result `c` as the answer's value: a pointer a foreign value, let
--- go of by its function)
 convOf : String
        -> List (Pair String String)
        -> Glue.CType
@@ -2123,7 +1947,6 @@ convOf leaf ptrs (CPointer t r) =
   "heff_foreign(c, " ^ letGoOf leaf ptrs t r ^ ")"
 convOf leaf ptrs CVoid = "NTAG(TAG_MkUnit)"
 
--- (the call, and `r` of its result, as the result is described)
 resultLines : String
             -> String
             -> List (Pair String String)
@@ -2179,8 +2002,6 @@ nulLines md leaf b =
        , "      r = 0;"
        ]
 
--- (the answer given: to the last field, a function, or the last field
--- itself)
 answerLines : Glue.Binding -> List String
 answerLines b =
   if b.answered
@@ -2199,7 +2020,6 @@ answerLines b =
        , "    return heff_tail(k, 1, &x);"
        ]
 
--- (an operation's case: the fields as C, the call, the strings freed, the answer)
 caseLines : String
           -> String
           -> List (Pair String String)
@@ -2211,7 +2031,7 @@ caseLines md leaf ptrs b =
     (List.append
        ["    V r;"]
        (List.append
-          (case stringArgsGo 0 b.args of
+          (case stringArgs b.args of
            [] ->
              List.map
                (\l -> strSlice l 2 (strLength l))
@@ -2228,8 +2048,6 @@ caseLines md leaf ptrs b =
                    :: List.map (\i -> "    free(a" ^ debug i ^ ");") is)))
           (List.append (answerLines b) ["  }"])))
 
--- (what the C compiler checks: the function's type as the header has it,
--- against the type described)
 assertLine : String -> Glue.Binding -> String
 assertLine md b =
   "_Static_assert(__builtin_types_compatible_p(__typeof__("
@@ -2244,8 +2062,6 @@ assertLine md b =
   ^ funTypeName b
   ^ "`, which it is not\");"
 
--- (a pointer type's functions, each as a function of `void *`, named
--- `what` and numbered)
 pointerFnLines : String
                -> String
                -> Int
@@ -2262,9 +2078,6 @@ pointerFnLines leaf what i (MkPair t r :: rest) =
    ^ " *)q); }")
   :: pointerFnLines leaf what (i + 1) rest
 
--- (the glue's own helpers, those it uses: the errno record's shape and
--- `Left`/`Right` of it, a malloc'd string or bytes taken, each pointer
--- type's let-go function)
 helperLines : Glue.Glue -> List (Pair String String) -> List String
 helperLines gl ptrs =
   List.append
@@ -2298,7 +2111,6 @@ helperLines gl ptrs =
            else Nil)
           (pointerFnLines gl.leaf "let_go_" 0 ptrs)))
 
--- | a leaf's glue, as a provider's text: its module's description made C
 glueProvider : Glue.Glue -> Emit.Provider
 glueProvider gl =
   { module = gl.module
@@ -2352,10 +2164,6 @@ glueProvider gl =
                               else Nil))))))))
   }
 
--- The program
---------------------------------------------------------------------------------
-
--- (a primitive's closure, by its name, as `primLit` keeps it)
 primCloOf : Prim -> List String
 primCloOf q =
   [ "static V prim_"
@@ -2415,7 +2223,7 @@ defOwn ce d = do
   defC ce.facts.tuples (Lower.cDef ce.facts d (IR.freshen 0 d.body))
 
 defsC : CE -> List IR.Def -> C (List Emitted1)
-defsC ce defs = traverseC (defOwn ce) defs
+defsC ce defs = traverse (mo := instanceMonadC) (defOwn ce) defs
 
 emptyCS : CS
 emptyCS =
@@ -2429,18 +2237,15 @@ emptyCS =
   , prims = Nil
   }
 
--- (each once, the first kept, in order)
 onceInOrder : OrdMap.OrdMap String Unit -> List String -> List String
 onceInOrder seen [] = Nil
 onceInOrder seen (x :: xs) =
   if OrdMap.member seen x then onceInOrder seen xs
   else x :: onceInOrder (OrdMap.insert seen x MkUnit) xs
 
--- (what the owners use, each once, in the order first used)
 usedOnce : List (Pair String String) -> List String
 usedOnce ps = onceInOrder OrdMap.empty (List.map snd (List.reverse ps))
 
--- | the names of what is numbered, each with its number (`heff_show`'s)
 namesTable : String -> OrdMap.OrdMap String Int -> List String
 namesTable name m =
   [ "static const HeffName "
@@ -2455,8 +2260,6 @@ namesTable name m =
     ^ "};"
   ]
 
--- | how the program ends: its entry, run; or (`checkEnd`) each of the
--- | file's definitions, by its name, shown
 type Ending = { prefix : List String, end : CE -> List String }
 
 runEnd : Effect.Effect -> CE -> List String
@@ -2470,7 +2273,6 @@ runEnd eff ce =
     , ""
     ]
 
--- (a definition's value, as a getter: a function's is its closure)
 globalGet : CE -> Pair String String -> List String
 globalGet ce (MkPair name key) =
   if OrdMap.member ce.facts.arity key
@@ -2546,7 +2348,7 @@ programCE runtime provs ending defs ce = case defsC ce defs emptyCS of
             (List.map
                (\p -> "#define " ^ tagName (fst p) ^ " " ^ debug (snd p))
                (List.keepIf
-                  (\p -> not (elemS (fst p) knownTags))
+                  (\p -> not (List.elem (fst p) knownTags))
                   (OrdMap.toList ce.tags)))
             (List.append
                (List.map
@@ -2588,22 +2390,9 @@ programCE runtime provs ending defs ce = case defsC ce defs emptyCS of
                                                 (List.reverse s.lams))
                                              (ending.end ce))))))))))))))
 
--- (each once, in order: through a map, not a list searched)
-sortedOnce : List String -> List String
-sortedOnce xs =
-  List.map
-    fst
-    (OrdMap.toList
-       (List.foldl
-          (\m x -> OrdMap.insert m x (MkUnit : Unit))
-          OrdMap.empty
-          xs))
-
--- (what the emitter knows of the whole program)
--- (the tags or the labels the providers name: `TAG_` or `LBL_`)
 namedBy : String -> List Emit.Provider -> List String
 namedBy pre provs =
-  List.concatMap (\(p : Emit.Provider) -> namesInGo pre p.text 0 Nil) provs
+  List.concatMap (\(p : Emit.Provider) -> namesFrom pre p.text 0 Nil) provs
 
 ceOf : List Emit.Provider
      -> Facts.Facts
@@ -2611,20 +2400,20 @@ ceOf : List Emit.Provider
      -> CE
 ceOf provs facts names =
   { tags =
-      hashedGo
+      hashedFrom
         10
         65526
-        (sortedOnce
+        (Worker.sortedOnce
            (List.keepIf
-              (\t -> not (elemS t knownTags))
+              (\t -> not (List.elem t knownTags))
               (List.append (fst names) (namedBy "TAG_" provs))))
         (numbered 0 knownTags OrdMap.empty)
         OrdMap.empty
   , lbls =
-      hashedGo
+      hashedFrom
         0
         2147483647
-        (sortedOnce
+        (Worker.sortedOnce
            (List.append (snd names) (namedBy "LBL_" provs)))
         OrdMap.empty
         OrdMap.empty
@@ -2645,26 +2434,20 @@ programWith : String
 programWith runtime provs ending facts defs names =
   programCE runtime provs ending defs (ceOf provs facts names)
 
--- Parts: the program in a file for each module (`--split`), which a C
--- compiler builds apart -- and builds again only what changed
---------------------------------------------------------------------------------
-
--- (a definition's module: its key up to its last dot)
-lastDotGo : String -> Int -> Int -> Int
-lastDotGo k i at =
+lastDotFrom : String -> Int -> Int -> Int
+lastDotFrom k i at =
   if i >= strLength k then at
-  else lastDotGo k (i + 1) (if byteAt k i == 46 then i else at)
+  else lastDotFrom k (i + 1) (if byteAt k i == 46 then i else at)
 
 moduleAt : String -> Int -> String
 moduleAt k at = if at < 0 then k else strSlice k 0 at
 
 moduleOfKey : String -> String
-moduleOfKey k = moduleAt k (lastDotGo k 0 (0 - 1))
+moduleOfKey k = moduleAt k (lastDotFrom k 0 (0 - 1))
 
 -- (a line of the program as a part has it: a definition's functions
 -- seen from every part, not only its own -- what a definition keeps to
 -- itself (`_val`, `_st`, `_init`) stays its own)
--- (the C types of what a worker takes and gives unboxed, #39)
 unboxedCTypes : List String
 unboxedCTypes =
   [ "double"
@@ -2679,7 +2462,6 @@ unboxedCTypes =
   , "uint64_t"
   ]
 
--- (a worker's head: its C type, then its name -- a tuple's too, #80)
 isWorkerLine : String -> Bool
 isWorkerLine l =
   List.any (\t -> startsWith ("static " ^ t ^ " g_") l) unboxedCTypes
@@ -2697,7 +2479,6 @@ pubLine l =
   else if isWorkerLine l then strSlice l 7 (strLength l)
   else l
 
--- (a definition's closure: defined in its own part, declared in others)
 isCloDef : String -> Bool
 isCloDef l = startsWith "static Clo g_" l
 
@@ -2724,7 +2505,6 @@ partHead runtime ending =
        , "V heff_bocGiven(V tn, V v);"
        ])
 
--- (the numbers of the tags and labels a part uses)
 numbersOf : CE -> Pair (List String) (List String) -> List String
 numbersOf ce (MkPair ts ls) =
   List.append
@@ -2734,16 +2514,15 @@ numbersOf ce (MkPair ts ls) =
           ^ tagName t
           ^ " "
           ^ debug (fromMaybe 0 (OrdMap.lookup ce.tags t)))
-       (List.keepIf (\t -> not (elemS t knownTags)) (sortedOnce ts)))
+       (List.keepIf (\t -> not (List.elem t knownTags)) (Worker.sortedOnce ts)))
     (List.map
        (\l ->
           "#define "
           ^ lblName l
           ^ " "
           ^ debug (fromMaybe 0 (OrdMap.lookup ce.lbls l)))
-       (sortedOnce ls))
+       (Worker.sortedOnce ls))
 
--- (a function's worker, declared: by its signature)
 workerDecl : String -> Maybe Repr.Sig -> List String
 workerDecl k (Just sg) =
   [ cType sg.result
@@ -2756,8 +2535,6 @@ workerDecl k (Just sg) =
   ]
 workerDecl k Nothing = Nil
 
--- (a worker giving back a tuple of `t` values (#80), declared: its code
--- alone, or its worker's)
 tupleDecl : String -> Int -> Maybe Repr.Sig -> Int -> List String
 tupleDecl k n (Just sg) t =
   [ tupleType t
@@ -2777,8 +2554,6 @@ tupleDecl k n Nothing t =
     ^ ");"
   ]
 
--- (a function of `n` parameters, declared: its code, its worker's,
--- entry and closure)
 funDecl : CE -> String -> Int -> List String
 funDecl ce k n =
   List.append
@@ -2808,7 +2583,6 @@ declOf ce k = case OrdMap.lookup ce.facts.arity k of
     else funDecl ce k n
   Nothing -> ["V " ^ cGlobal k ^ "_get(void);"]
 
--- | a definition's C, as the cache keeps it (`emitVer` its version)
 type EmitKept =
   { ver : String
   , protos : List String
@@ -2820,8 +2594,6 @@ type EmitKept =
   , prims : List String
   }
 
--- (a definition, as its part has it: what was made for it -- its
--- strings, its lambdas -- with its own code)
 ownLines : EmitKept -> List String
 ownLines k =
   List.append
@@ -2837,7 +2609,6 @@ ownLines k =
 pairKey : Pair IR.Def EmitKept -> String
 pairKey (MkPair d _) = d.key
 
--- (the definitions, by module, each module's in order)
 byModule : List (Pair IR.Def EmitKept)
          -> OrdMap.OrdMap String (List (Pair IR.Def EmitKept))
 byModule ps =
@@ -2853,12 +2624,6 @@ byModule ps =
     OrdMap.empty
     (List.reverse ps)
 
-zipDE : List IR.Def -> List EmitKept -> List (Pair IR.Def EmitKept)
-zipDE (d :: ds) (k :: ks) = MkPair d k :: zipDE ds ks
-zipDE _ _ = Nil
-
--- (the definitions it mentions, and their copies given a cell, which
--- heff.compile.refcount may call instead, #117)
 withCopies : CE -> List String -> List String
 withCopies ce gs =
   List.concatMap
@@ -2869,8 +2634,6 @@ withCopies ce gs =
          (fromMaybe Nil (OrdMap.lookup ce.facts.tokens.byFun g)))
     gs
 
--- (what a definition uses: the definitions it calls or mentions, and
--- itself)
 usesOf : CE -> Pair IR.Def EmitKept -> List String
 usesOf ce (MkPair d _) = d.key :: withCopies ce (IR.globalsIn d.body)
 
@@ -2883,12 +2646,6 @@ usesOf ce (MkPair d _) = d.key :: withCopies ce (IR.globalsIn d.body)
 -- kept is as it was written: its file, of the bytes and the time kept,
 -- is not made again, read nor written.
 
--- | what a module's part is made of, as the cache keeps it: its file's
--- | name, its module; its definitions in order, each by its key, its
--- | version and its bytes in the part; the tags and labels it numbers,
--- | the definitions it declares, a hash of their numbers and
--- | declarations; and the bytes and the time of its file as last
--- | written (0 where not yet)
 type PartMemo =
   { name : String
   , home : String
@@ -2903,13 +2660,8 @@ type PartMemo =
   , modified : Int
   }
 
--- | a part to be written: its name, what it is made of (a module's
--- | part's), and whether the cache is sure of it -- that its file, if
--- | of the bytes and the time kept, is as it would be written
 type PartPlan = { name : String, memo : Maybe PartMemo, sure : Bool }
 
--- | ... the memo of a part, its file written: of these bytes, at this
--- | time
 writtenAs : Int -> Int -> PartMemo -> PartMemo
 writtenAs bytes modified m =
   { name = m.name
@@ -2925,8 +2677,6 @@ writtenAs bytes modified m =
   , modified = modified
   }
 
--- (what a part is told of the program, hashed: the numbers of its tags
--- and labels, its declarations)
 globOf : CE -> List String -> List String -> List String -> String
 globOf ce tags lbls decls =
   IRText.hashOf
@@ -2936,7 +2686,6 @@ globOf ce tags lbls decls =
           (numbersOf ce (MkPair tags lbls))
           (List.concatMap (declOf ce) decls)))
 
--- (its definitions as the memo's: the same keys at the same versions)
 sameMembers : List String
             -> List String
             -> List (Pair IR.Def EmitKept)
@@ -2946,13 +2695,10 @@ sameMembers (k :: ks) (v :: vs) (MkPair d e :: ps) =
 sameMembers [] [] [] = True
 sameMembers _ _ _ = False
 
--- (whether the memo kept of a part is of these definitions, told what
--- it was told)
 sureOf : CE -> List (Pair IR.Def EmitKept) -> PartMemo -> Bool
 sureOf ce ps m =
   sameMembers m.keys m.vers ps && strEq m.glob (globOf ce m.tags m.lbls m.decls)
 
--- (a part's memo, of the tags, labels and definitions it is told of)
 memoNamed : CE
           -> String
           -> String
@@ -2976,7 +2722,6 @@ memoNamed ce name home ps sizes tags lbls decls =
   , modified = 0
   }
 
--- (... of the tags and labels its definitions use, each once)
 memoUsing : CE
           -> String
           -> String
@@ -2991,11 +2736,10 @@ memoUsing ce name home ps sizes (MkPair ts ls) =
     home
     ps
     sizes
-    (List.keepIf (\t -> not (elemS t knownTags)) (sortedOnce ts))
-    (sortedOnce ls)
-    (sortedOnce (List.concatMap (usesOf ce) ps))
+    (List.keepIf (\t -> not (List.elem t knownTags)) (Worker.sortedOnce ts))
+    (Worker.sortedOnce ls)
+    (Worker.sortedOnce (List.concatMap (usesOf ce) ps))
 
--- (a part's memo, made anew)
 memoOf : CE
        -> String
        -> String
@@ -3013,8 +2757,6 @@ memoOf ce name home ps sizes =
        tagsLbls
        (List.map (\(p : Pair IR.Def EmitKept) -> (fst p).body) ps))
 
--- (a module's part: heff.h, then what it uses declared -- the shapes and
--- primitives its definitions use, and the definitions -- then its own)
 modulePart : CE -> PartMemo -> List (Pair IR.Def EmitKept) -> String
 modulePart ce m ps =
   joinWith
@@ -3029,14 +2771,14 @@ modulePart ce m ps =
           (List.append
              (List.map
                 shapeDef
-                (sortedOnce
+                (Worker.sortedOnce
                    (List.concatMap
                       (\(p : Pair IR.Def EmitKept) -> (snd p).shapes)
                       ps)))
              (List.append
                 (List.concatMap
                    primCloDef
-                   (sortedOnce
+                   (Worker.sortedOnce
                       (List.concatMap
                          (\(p : Pair IR.Def EmitKept) -> (snd p).prims)
                          ps)))
@@ -3058,17 +2800,16 @@ partBytes = 160000
 partsMost : Int
 partsMost = 64
 
-keyHashGo : String -> Int -> Int -> Int
-keyHashGo k i h =
+keyHashFrom : String -> Int -> Int -> Int
+keyHashFrom k i h =
   if i >= strLength k then h
-  else keyHashGo k (i + 1) ((h * 31 + byteAt k i) % 1000000007)
+  else keyHashFrom k (i + 1) ((h * 31 + byteAt k i) % 1000000007)
 
 -- | >>> keyHash "list.map" == keyHash "list.map"
 -- | True
 keyHash : String -> Int
-keyHash k = keyHashGo k 0 7
+keyHash k = keyHashFrom k 0 7
 
--- | how many parts `bytes` of C take, from `b`, doubling
 -- | >>> List.map (\n -> partCount n 1) [0, 160000, 160001, 1338607]
 -- | [1, 1, 2, 16]
 partCount : Int -> Int -> Int
@@ -3108,22 +2849,15 @@ partsOfCount : String
              -> List (Pair String (List (Pair IR.Def EmitKept)))
 partsOfCount m ps b = if b == 1 then [MkPair m ps] else partsFrom m b ps 0
 
--- (a module's definitions, as its parts: one, named as the module, where
--- it is small; else `MODULE.K`, K the part a definition's key hashes to)
 moduleParts : (Pair IR.Def EmitKept -> Int)
             -> Pair String (List (Pair IR.Def EmitKept))
             -> List (Pair String (List (Pair IR.Def EmitKept)))
 moduleParts size (MkPair m ps) =
   partsOfCount m ps (partCount (List.foldl (\n p -> n + size p) 0 ps) 1)
 
--- | the part with the program's `main`, its worlds' providers and its
--- | algebra: named, as `run$entry.c` is, as no module's part is -- a
--- | module `main` has its own, `main.c`
 entryPart : String
 entryPart = "run$main.c"
 
--- (the bytes each definition has in its part, as the memos keep them:
--- by its key, with its version)
 memoSizes : List PartMemo -> OrdMap.OrdMap String (Pair String Int)
 memoSizes ms =
   List.foldl
@@ -3135,8 +2869,6 @@ memoSizes ms =
     OrdMap.empty
     ms
 
--- (a definition's bytes in its part: as kept at its version, else
--- counted)
 sizeAt : EmitKept -> Maybe (Pair String Int) -> Int
 sizeAt k (Just (MkPair v n)) =
   if strEq v k.ver then n else linesBytes (ownLines k)
@@ -3145,12 +2877,9 @@ sizeAt k Nothing = linesBytes (ownLines k)
 sizeIn : OrdMap.OrdMap String (Pair String Int) -> Pair IR.Def EmitKept -> Int
 sizeIn known (MkPair d k) = sizeAt k (OrdMap.lookup known d.key)
 
--- | a part written as it is, the cache keeping nothing of it
 plainPart : String -> (Unit -> String) -> Pair PartPlan (Unit -> String)
 plainPart name text = MkPair { name = name, memo = Nothing, sure = False } text
 
--- (a module's part, as its memo says, and its text when it is to be
--- written)
 planOf : CE
        -> Bool
        -> PartMemo
@@ -3161,7 +2890,6 @@ planOf ce sure m ps =
     { name = m.name, memo = Just m, sure = sure }
     (\u -> modulePart ce m ps)
 
--- (... its memo made anew)
 planAnew : CE
          -> OrdMap.OrdMap String (Pair String Int)
          -> String
@@ -3171,7 +2899,6 @@ planAnew : CE
 planAnew ce known home n ps =
   planOf ce False (memoOf ce n home ps (List.map (sizeIn known) ps)) ps
 
--- (... as the memo kept of it, if it is sure of it)
 planWith : CE
          -> OrdMap.OrdMap String (Pair String Int)
          -> String
@@ -3184,7 +2911,6 @@ planWith ce known home n ps (Just m) =
   else planAnew ce known home n ps
 planWith ce known home n ps Nothing = planAnew ce known home n ps
 
--- (a module's parts, each bounded in size)
 homeParts : CE
           -> OrdMap.OrdMap String PartMemo
           -> OrdMap.OrdMap String (Pair String Int)
@@ -3202,7 +2928,6 @@ homeParts ce memos known (MkPair m ps) =
          (OrdMap.lookup memos (fst q ^ ".c")))
     (moduleParts (sizeIn known) (MkPair m ps))
 
--- (every module's parts)
 modulesParts : CE
              -> OrdMap.OrdMap String PartMemo
              -> List IR.Def
@@ -3211,11 +2936,8 @@ modulesParts : CE
 modulesParts ce memos defs ks =
   List.concatMap
     (homeParts ce memos (memoSizes (OrdMap.values memos)))
-    (OrdMap.toList (byModule (zipDE defs ks)))
+    (OrdMap.toList (byModule (List.zip defs ks)))
 
--- | the program as parts: heff.h, `entryPart`, then each module's --
--- | each with its text, made when it is to be written; a module's as
--- | its memo (`memos`, by its name) says, where it is sure of it
 partsWith : String
           -> List Emit.Provider
           -> Ending
@@ -3243,9 +2965,6 @@ partsWith runtime provs ending defs ce memos ks =
                   (List.map pubLine (ending.end ce))))))
   :: modulesParts ce memos defs ks
 
--- The backend's cache: a definition's C as it keeps it
---------------------------------------------------------------------------------
-
 -- A definition's C depends on the definition alone -- as it is lowered,
 -- its variables named again from 0 (`defOwn`) -- and on what is known
 -- of itself and of the globals it mentions: whether each is a function
@@ -3256,9 +2975,6 @@ partsWith runtime provs ending defs ce memos ks =
 -- and primitives it uses, each in the order made (`EmitKept`, with the
 -- parts, which are made of it).
 
--- (what is known of a global: its arity, whether it bounces, what it is
--- lent, its worker, the parameters every call gives a word, the sizes of
--- the cells its copies are given, #117)
 globalH : CE -> String -> List IRText.HItem -> List IRText.HItem
 globalH ce g rest =
   HS g
@@ -3284,8 +3000,6 @@ globalH ce g rest =
              (OrdMap.lookup ce.facts.tokens.byFun g))))
   :: rest
 
--- (what is known of a tag: its fields that may be flat, #64, and those
--- that are)
 tagH : CE -> String -> List IRText.HItem -> List IRText.HItem
 tagH ce t rest =
   HS t
@@ -3303,28 +3017,29 @@ tagH ce t rest =
           (fromMaybe Nil (OrdMap.lookup ce.facts.sure t))))
   :: rest
 
--- (the shapes of the records the worklist reads a field of, onto `acc`)
-projShapesW : List String -> List IR.Expr -> List String
-projShapesW acc [] = acc
-projShapesW acc (EProj e _ sh _ :: rest) =
-  projShapesW (Repr.shapeKey sh :: acc) (e :: rest)
-projShapesW acc (ELam _ b :: rest) = projShapesW acc (b :: rest)
-projShapesW acc (EApp f argv :: rest) =
-  projShapesW acc (f :: IR.appendI argv rest)
-projShapesW acc (ELet _ a b :: rest) = projShapesW acc (a :: b :: rest)
-projShapesW acc (ERecord fs _ :: rest) = projShapesW acc (IR.pushFields fs rest)
-projShapesW acc (ETag _ argv _ :: rest) = projShapesW acc (IR.appendI argv rest)
-projShapesW acc (EMatch s arms :: rest) =
-  projShapesW acc (s :: IR.pushArms arms rest)
-projShapesW acc (EPrimCall _ argv :: rest) =
-  projShapesW acc (IR.appendI argv rest)
-projShapesW acc (ECall _ argv :: rest) = projShapesW acc (IR.appendI argv rest)
-projShapesW acc (EBool c :: rest) = projShapesW acc (IR.condOnto c rest)
-projShapesW acc (ESet _ a b :: rest) = projShapesW acc (a :: b :: rest)
-projShapesW acc (EValues es :: rest) = projShapesW acc (IR.appendI es rest)
-projShapesW acc (_ :: rest) = projShapesW acc rest
+projShapesIn : List String -> List IR.Expr -> List String
+projShapesIn acc [] = acc
+projShapesIn acc (EProj e _ sh _ :: rest) =
+  projShapesIn (Repr.shapeKey sh :: acc) (e :: rest)
+projShapesIn acc (ELam _ b :: rest) = projShapesIn acc (b :: rest)
+projShapesIn acc (EApp f argv :: rest) =
+  projShapesIn acc (f :: IR.appendI argv rest)
+projShapesIn acc (ELet _ a b :: rest) = projShapesIn acc (a :: b :: rest)
+projShapesIn acc (ERecord fs _ :: rest) =
+  projShapesIn acc (IR.pushFields fs rest)
+projShapesIn acc (ETag _ argv _ :: rest) =
+  projShapesIn acc (IR.appendI argv rest)
+projShapesIn acc (EMatch s arms :: rest) =
+  projShapesIn acc (s :: IR.pushArms arms rest)
+projShapesIn acc (EPrimCall _ argv :: rest) =
+  projShapesIn acc (IR.appendI argv rest)
+projShapesIn acc (ECall _ argv :: rest) =
+  projShapesIn acc (IR.appendI argv rest)
+projShapesIn acc (EBool c :: rest) = projShapesIn acc (IR.condOnto c rest)
+projShapesIn acc (ESet _ a b :: rest) = projShapesIn acc (a :: b :: rest)
+projShapesIn acc (EValues es :: rest) = projShapesIn acc (IR.appendI es rest)
+projShapesIn acc (_ :: rest) = projShapesIn acc rest
 
--- (what is known of a record's shape: its fields that are flat)
 shapeH : CE -> String -> List IRText.HItem -> List IRText.HItem
 shapeH ce sh rest =
   HS sh
@@ -3338,16 +3053,10 @@ shapeH ce sh rest =
              (OrdMap.lookup ce.facts.sureRecs sh))))
   :: rest
 
--- (its body's hash, as it was lowered with (heff.compile.components),
--- else hashed here)
 bodyHashOr : IR.Expr -> Maybe String -> String
 bodyHashOr b (Just h) = h
 bodyHashOr b Nothing = IRText.hashOf [HE b]
 
--- | what a definition's C is made of, hashed: its key, its body (named
--- | again from 0, hashed once, as it was lowered), and what is known of
--- | itself, of what it mentions, of the tags it matches and of the
--- | records it reads
 emitVer : CE -> String -> IR.Expr -> String
 emitVer ce key b =
   IRText.hashOf
@@ -3357,14 +3066,15 @@ emitVer ce key b =
        (globalH ce)
        (List.foldr
           (tagH ce)
-          (List.foldr (shapeH ce) Nil (sortedOnce (projShapesW Nil [b])))
+          (List.foldr
+             (shapeH ce)
+             Nil
+             (Worker.sortedOnce (projShapesIn Nil [b])))
           (List.keepIf
              (\t -> OrdMap.member ce.facts.flat t)
-             (sortedOnce (fst (tagsLbls b)))))
-       (sortedOnce (key :: IR.globalsIn b)))
+             (Worker.sortedOnce (fst (tagsLbls b)))))
+       (Worker.sortedOnce (key :: IR.globalsIn b)))
 
--- (what a definition made on its own: the C state it was emitted from
--- held nothing else)
 ownStart : String -> CS
 ownStart o =
   { owner = o
@@ -3392,8 +3102,6 @@ keptOf v e s =
   , prims = madeLines s.prims
   }
 
--- | what is emitted: each definition's C, as the cache keeps it, in
--- | order (last first), and those made here
 type EmitAcc = { ks : List EmitKept, fresh : List (Pair String EmitKept) }
 
 keptHit : EmitAcc -> String -> EmitKept -> EmitAcc
@@ -3442,13 +3150,10 @@ emitWith ce kept acc d own =
 emitOne : CE -> OrdMap.OrdMap String EmitKept -> EmitAcc -> IR.Def -> EmitAcc
 emitOne ce kept acc d = emitWith ce kept acc d (IR.freshen 0 d.body)
 
--- | each definition emitted as `defsC` does -- as the cache keeps it,
--- | where it keeps it at its version -- and those emitted here
 defsKept : CE -> OrdMap.OrdMap String EmitKept -> List IR.Def -> EmitAcc
 defsKept ce kept defs =
   List.foldl (emitOne ce kept) { ks = Nil, fresh = Nil } defs
 
--- | the program, its runtime and its providers before it
 programC : String
          -> List Emit.Provider
          -> Ending
@@ -3499,9 +3204,6 @@ saysThreads p =
 runPrefix : List Emit.Provider -> List String
 runPrefix provs = if List.any saysThreads provs then [threadsLine] else Nil
 
--- | one C file that runs the computation `key` of the effect `eff`: the
--- | runtime, each world's provider, and the program (ticked, where
--- | built with fuel: `fuel`)
 compileProgramC : Bool
                 -> String
                 -> List Emit.Provider
@@ -3527,9 +3229,6 @@ compileProgramC fuel runtime provs g key eff =
           OrdMap.empty
           Lower.noKeeps)).lowered
 
--- | the program as parts, made through the backend's cache: what is
--- | wrong with it, and what the cache is to keep anew -- definitions of
--- | the core simplified, copies, definitions' C, components' workers
 type PartsKept =
   { parts : List (Pair PartPlan (Unit -> String))
   , errors : List String
@@ -3602,12 +3301,6 @@ keptParts runtime provs eff kept memos lk =
        lk.lowered.facts
        (namesIn tagsLbls (List.map (\(d : IR.Def) -> d.body) lk.lowered.defs)))
 
--- | the program `compileProgramC` makes, as parts (`partsWith`): heff.h,
--- | run$main.c (`entryPart`), then a part for each module -- made
--- | through the backend's cache (heff.build.backcache): each definition of the core taken as
--- | it keeps it at its version (`vers`, `ks`, heff.compile.lower), each
--- | definition's C as it keeps it at what it is made of (`kept`), each
--- | module's part as it keeps what it is made of (`memos`)
 compileProgramPartsKept : Bool
                         -> String
                         -> List Emit.Provider
@@ -3639,9 +3332,6 @@ compileProgramPartsKept fuel runtime provs g key eff vers ks kept memos =
           vers
           ks))
 
--- | one C file that shows the definitions it is asked for, of those
--- | given (each by its name and key), as the tests show
--- | JavaScript's: what the tests hold the backend to
 compileCheckC : String
               -> Globals.Globals
               -> List (Pair String String)
@@ -3649,19 +3339,12 @@ compileCheckC : String
 compileCheckC runtime g exports =
   checkOut runtime exports (Lower.lowerC g (List.map snd exports))
 
-catMaybesC : {a : Type} -> List (Maybe a) -> List a
-catMaybesC [] = Nil
-catMaybesC (Just x :: rest) = x :: catMaybesC rest
-catMaybesC (Nothing :: rest) = catMaybesC rest
-
--- | the effects a C provider provides: its `heff_provider_X` definitions
 -- | >>> providedNames "static V heff_provider_stdio(V p, V k) {"
 -- | ["stdio"]
 providedNames : String -> List String
 providedNames text =
-  catMaybesC
-    (List.map
-       (\l ->
-          if startsWith "static V heff_provider_" l then Just (identAt l 23 23)
-          else Nothing)
-       (lines text))
+  List.mapMaybe
+    (\l ->
+       if startsWith "static V heff_provider_" l then Just (identAt l 23 23)
+       else Nothing)
+    (lines text)

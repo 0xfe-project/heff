@@ -1,15 +1,10 @@
--- Functions calling one another last, round a cycle, made one loop
--- (#78).  A call of itself last is a loop in either backend, and C jumps
--- from a function to another only where the two take and give the same
--- (`HEFF_LAST`, clang's `musttail`, on the processors it always does it
--- for): two functions of other arities calling each other last, or any
--- two where there is no such jump (gcc, `HEFF_NO_JUMPS`), grow the stack
--- as deep as the cycle goes round; JavaScript has no jump at all.
---
--- So the functions calling one another last round a cycle -- a strongly
--- connected component of the calls last, of two or more -- are made one
--- function (`f$cycle`), given which of them it is to be (a tag of no
--- fields) and the parameters of each, its body chosen by the tag:
+-- A call of itself last is a loop in either backend, but C jumps from one
+-- function to another only where the two take and give the same
+-- (`HEFF_LAST`, clang's `musttail`), and not at all under `HEFF_NO_JUMPS`;
+-- JavaScript never does.  So functions calling one another last round a
+-- cycle (a strongly connected component of the calls last, of two or more)
+-- grow the stack, and are made one function, given which of them it is to
+-- be (a tag of no fields) and the parameters of each:
 --
 --   walk n = ... step (n - 1) k    walk$cycle t n m k = case t of
 --   step m k = ... walk (m - 1)      Walk -> ... walk$cycle Step _ (n - 1) k
@@ -17,31 +12,20 @@
 --                                  walk n = walk$cycle Walk n _ _
 --                                  step m k = walk$cycle Step _ m k
 --
--- a call last of one of them a call of itself, a loop; each of them a
--- wrapper calling it, where it is called from elsewhere or is a value.
--- A parameter of another of them (`_`) is given what is never read
--- (`pads`) where the cycle is entered, and given on as it is round the
--- cycle: so it is never dropped, nor given anew, as the cycle goes
--- round (only let go where it ends).  Each of them is named afresh in
--- it, so that no two have a name in common.
---
--- This runs on what is lowered (heff.compile.lower), each call at its
--- arity, for both backends.
+-- each of them a wrapper calling it.  A parameter of another of them (`_`)
+-- is given a pad where the cycle is entered and given on as it is round
+-- the cycle: never dropped nor given anew as the cycle goes round.  Each
+-- member is named afresh, so that no two have a name in common.
 
 module heff.compile.cycles
 
 import heff.compile.ir as IR
 import std.ordmap as OrdMap
 
--- The calls last
---------------------------------------------------------------------------------
-
--- (the function a way out calls)
 lastCalls : IR.Expr -> List String
 lastCalls (ECall g _) = [g]
 lastCalls e = Nil
 
--- (a function's parameters, if it is one)
 paramsOf : IR.Expr -> Maybe (List String)
 paramsOf (ELam xs _) = Just xs
 paramsOf e = Nothing
@@ -57,7 +41,6 @@ insertParams : OrdMap.OrdMap String (List String)
 insertParams m k (Just xs) = OrdMap.insert m k xs
 insertParams m k Nothing = m
 
--- | the functions among the definitions, by key, with their parameters
 functions : List IR.Def -> OrdMap.OrdMap String (List String)
 functions defs =
   List.foldl
@@ -65,7 +48,6 @@ functions defs =
     OrdMap.empty
     defs
 
--- | each function, by the functions it calls last
 callsLast : OrdMap.OrdMap String (List String)
           -> List IR.Def
           -> OrdMap.OrdMap String (List String)
@@ -83,11 +65,6 @@ callsLast funs defs =
     OrdMap.empty
     defs
 
--- The cycles (Tarjan's strongly connected components)
---------------------------------------------------------------------------------
-
--- (the walk so far: the next number, each function's and the lowest it
--- reaches, those on the stack, the components found)
 type Walk =
   { next : Int
   , index : OrdMap.OrdMap String Int
@@ -100,32 +77,19 @@ type Walk =
 numberOf : OrdMap.OrdMap String Int -> String -> Int
 numberOf m k = fromMaybe 0 (OrdMap.lookup m k)
 
-minI : Int -> Int -> Int
-minI a b = if a < b then a else b
-
--- (`v` entered: numbered, on the stack)
 enter : String -> Walk -> Walk
 enter v w =
-  { next = w.next + 1
+  { w
+  | next = w.next + 1
   , index = OrdMap.insert w.index v w.next
   , low = OrdMap.insert w.low v w.next
   , stack = v :: w.stack
   , onStack = OrdMap.insert w.onStack v MkUnit
-  , found = w.found
   }
 
--- (`v` reaching as low as `n`)
 lowered : String -> Int -> Walk -> Walk
-lowered v n w =
-  { next = w.next
-  , index = w.index
-  , low = OrdMap.insert w.low v (minI n (numberOf w.low v))
-  , stack = w.stack
-  , onStack = w.onStack
-  , found = w.found
-  }
+lowered v n w = { w | low = OrdMap.insert w.low v (min n (numberOf w.low v)) }
 
--- (the stack down to `v`, and what is under it)
 popTo : String
       -> List String
       -> List String
@@ -136,25 +100,20 @@ popTo v acc (x :: xs) =
 
 popped : Walk -> Pair (List String) (List String) -> Walk
 popped w (MkPair comp rest) =
-  { next = w.next
-  , index = w.index
-  , low = w.low
-  , stack = rest
+  { w
+  | stack = rest
   , onStack = List.foldl (\m x -> OrdMap.delete m x) w.onStack comp
   , found = comp :: w.found
   }
 
--- (`v` left: the root of a component, which is popped)
 leave : String -> Walk -> Walk
 leave v w =
   if numberOf w.low v == numberOf w.index v then popped w (popTo v Nil w.stack)
   else w
 
--- (`v`, having walked `g`, reaching as low as it does)
 walked : String -> String -> Walk -> Walk
 walked v g w = lowered v (numberOf w.low g) w
 
--- (`v` and what it calls last, walked)
 strong : OrdMap.OrdMap String (List String) -> Walk -> String -> Walk
 strong calls w v =
   leave
@@ -182,7 +141,6 @@ startWalk =
 foundOf : Walk -> List (List String)
 foundOf w = w.found
 
--- | the cycles of calls last: the components of two functions or more
 cycles : OrdMap.OrdMap String (List String) -> List IR.Def -> List (List String)
 cycles calls defs =
   List.keepIf
@@ -197,41 +155,24 @@ cycles calls defs =
           startWalk
           defs))
 
--- One function of a cycle
---------------------------------------------------------------------------------
-
--- | a function of a cycle: its key, its parameters as it is defined, and
--- | as the cycle's function has them, with its body there -- named
--- | afresh, so that no two of them have a name in common
 type Member =
   { key : String, outer : List String, params : List String, body : IR.Expr }
 
--- | a cycle made one function: its key, the parameter its tag is, its
--- | functions in the program's order
 type Cycle = { key : String, tag : String, members : List Member }
 
--- | the tag the cycle's function is given to be the function `g`
 tagOf : String -> String
 tagOf g = "Enter$" ^ g
 
--- (what a parameter of a function not called is given where the cycle
--- is entered: a static object, which is not counted -- the C backend
--- may drop it as what the parameter holds is, a record of its shape,
--- which a word could not be -- or, where a number is wanted unboxed,
--- naught)
+-- a static object, not counted: the C backend may drop it as it drops what
+-- the parameter holds, a record of its shape, which a word could not be
 pads : List String -> List IR.Expr
 pads xs = List.map (\_ -> EStr "") xs
 
--- (whether a member's parameters are held where a call is: in the body
--- of another member, `at`)
 heldAt : Maybe String -> Member -> Bool
 heldAt at m = maybe False (\k -> not (strEq k m.key)) at
 
--- (the arguments of the cycle's function, for a call of `g`, in the body
--- of the member `at` -- or of a wrapper, from without.  A parameter of
--- a member not called: in the body of another member, it holds a pad,
--- given on; of `at` itself, whose own are let go here, or from without,
--- a pad)
+-- a parameter of a member not called holds a pad in the body of another
+-- member, given on; in `at`'s own body, or from a wrapper, it is given one
 argsFor : Cycle -> Maybe String -> String -> List IR.Expr -> List IR.Expr
 argsFor c at g args =
   ETag (tagOf g) Nil Nil
@@ -242,22 +183,18 @@ argsFor c at g args =
        else pads m.params)
     c.members
 
--- (whether `g` is a member, called with as many arguments as it takes)
 calledMember : Cycle -> String -> List IR.Expr -> Bool
 calledMember c g args =
   List.any
     (\(m : Member) -> strEq m.key g && List.length m.params == List.length args)
     c.members
 
--- (a call last of the cycle's functions in the member `at`'s body, made
--- a call of the cycle's function: of itself)
 retail : Cycle -> String -> IR.Expr -> IR.Expr
 retail c at (ECall g args) =
   if calledMember c g args then ECall c.key (argsFor c (Just at) g args)
   else ECall g args
 retail c at e = e
 
--- (the cycle's function: its tag looked at, each member's body there)
 cycleDef : Cycle -> IR.Def
 cycleDef c =
   IR.mkDef
@@ -272,8 +209,6 @@ cycleDef c =
                 MkArm (tagOf m.key) Nil (IR.waysMap (retail c m.key) m.body))
              c.members)))
 
--- (a member, called from elsewhere or a value: its parameters given to the
--- cycle's function)
 wrapper : Cycle -> IR.Def -> Member -> IR.Def
 wrapper c d m =
   IR.mkDef
@@ -285,23 +220,13 @@ wrapper c d m =
           c.key
           (argsFor c Nothing m.key (List.map (\x -> EVar x) m.outer))))
 
--- The program
---------------------------------------------------------------------------------
-
--- | the program's cycles, by each member's key; where fresh names go on
--- | from
 type Cycles = { byMember : OrdMap.OrdMap String Cycle, supply : IR.Supply }
 
--- (a member, its function named afresh)
 freshMember : String -> List String -> Pair IR.Expr IR.Supply -> Member
 freshMember k xs (MkPair (ELam ys b) n) =
   { key = k, outer = xs, params = ys, body = b }
 freshMember k xs (MkPair e n) = { key = k, outer = xs, params = Nil, body = e }
 
-supplyAfter : Pair IR.Expr IR.Supply -> IR.Supply
-supplyAfter (MkPair _ n) = n
-
--- (the members so far, in reverse, and where fresh names go on from)
 type Members = { members : List Member, supply : IR.Supply }
 
 memberOf : OrdMap.OrdMap String IR.Expr -> Members -> String -> Members
@@ -309,10 +234,9 @@ memberOf bodies acc k =
   let b = fromMaybe EAbandon (OrdMap.lookup bodies k)
   in let named = IR.freshen acc.supply b
   in { members = freshMember k (fromMaybe Nil (paramsOf b)) named :: acc.members
-     , supply = supplyAfter named
+     , supply = snd named
      }
 
--- (each definition's place in the program)
 placesOf : List IR.Def -> OrdMap.OrdMap String Int
 placesOf defs =
   snd
@@ -324,7 +248,6 @@ placesOf defs =
        (MkPair 0 OrdMap.empty)
        defs)
 
--- (a cycle's members in the program's order)
 inOrder : OrdMap.OrdMap String Int -> List String -> List String
 inOrder places ks =
   OrdMap.values
@@ -361,8 +284,6 @@ cycleOf bodies places cs ks =
     }
     ms.supply
 
--- (a member of `c`: its wrapper, after the cycle's function if it is the
--- first)
 memberOut : Cycle -> List IR.Def -> IR.Def -> Member -> List IR.Def
 memberOut c acc d first =
   wrapper
@@ -377,8 +298,6 @@ firstOut : Cycle -> List IR.Def -> IR.Def -> Maybe Member -> List IR.Def
 firstOut c acc d (Just first) = memberOut c acc d first
 firstOut c acc d Nothing = d :: acc
 
--- (a definition, as it is, or a member's wrapper; in front of the others
--- so far, in reverse)
 defOut : List IR.Def -> IR.Def -> Maybe Cycle -> List IR.Def
 defOut acc d (Just c) = firstOut c acc d (List.head c.members)
 defOut acc d Nothing = d :: acc
@@ -390,7 +309,6 @@ bodiesOf defs =
     OrdMap.empty
     defs
 
--- (the program, its cycles made one function each)
 madeOne : List IR.Def -> Cycles -> Pair (List IR.Def) IR.Supply
 madeOne defs cs =
   MkPair
@@ -401,8 +319,6 @@ madeOne defs cs =
           defs))
     cs.supply
 
--- | the program, each cycle of calls last made one function; where fresh
--- | names go on from
 cyclesProgram : IR.Supply -> List IR.Def -> Pair (List IR.Def) IR.Supply
 cyclesProgram n defs =
   let funs = functions defs

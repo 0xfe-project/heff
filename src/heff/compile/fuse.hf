@@ -1,38 +1,26 @@
--- Fusion (#62): a function that takes a list apart, given what another
--- builds, made one function that does both, so that the list between
--- them is never built.
---
--- A consumer takes one of its parameters apart (a match on it, its
--- whole body), and each arm with a rest -- its last field, a `Cons`'s
--- tail -- calls itself on that rest once on every path and does nothing
--- else with it (`map`, `keepIf`, `foldl`, `length`).  A producer ends,
--- somewhere, in a tag whose last field is a call of itself (`range`,
--- `map`, `keepIf`).  Both are told by their definitions, not by their
--- names.  A call of a consumer on what a call of a producer gives,
+-- Fusion (#62): a function taking a list apart, given what another builds,
+-- made one function doing both, so the list between them is never built.
+-- A consumer takes one of its parameters apart (a match on it, its whole
+-- body), each arm with a rest calling itself on that rest once on every
+-- path and doing nothing else with it (`map`, `keepIf`, `foldl`).  A
+-- producer ends, somewhere, in a tag whose last field is a call of itself
+-- (`range`, `map`).  Both are told by their definitions, not their names.
 --
 --   foldl k z (map f xs)  ==>  foldl$f… k z f xs
 --
--- is a call of a copy that is the producer with each place it ends at
--- put through the consumer: a tag, the consumer's arm for it, its
--- fields bound; the producer calling itself, the copy calling itself;
--- anything else, the consumer called on it.  The copy is a consumer and
--- a producer as its parts were, so `keepIf p (map f (range a b))` is one
--- loop over the integers, building only what `keepIf` keeps.
+-- The copy is the producer with each place it ends at put through the
+-- consumer: a tag, the consumer's arm for it; the producer calling itself,
+-- the copy calling itself; anything else, the consumer called on it.  It
+-- is a consumer and a producer as its parts were, so `keepIf p (map f
+-- (range a b))` is one loop.
 --
--- Hippogriff is call-by-value: unfused, the producer runs to its end
--- before the consumer starts; fused, they take turns.  So the consumer's
--- work at each cell -- what its arm does but call itself, the
--- parameters it hands on unchanged given what the call gives them (the
--- `f` of `map f`) -- must be such that cannot fail (`workPure`), and it
--- goes on to the end of the list (no arm stops early): only the
--- producer's work can fail then, and it fails where it did.  The
--- consumer's other arguments, computed before the producer's work now,
--- must not fail either; and a list bound by a `let` and used once is
--- fused where it is used only if what is computed between cannot fail.
---
--- This runs on what is simplified (heff.compile.simplify), for both
--- backends (heff.compile.lower); the copies are made loops by
--- heff.compile.trmc as the rest.
+-- Hippogriff is call-by-value: unfused, the producer runs to its end before
+-- the consumer starts; fused, they take turns.  So the consumer's work at
+-- each cell must not fail (`workPure`) and goes on to the end of the list,
+-- so only the producer's work can fail, and where it did.  The consumer's
+-- other arguments, now computed before the producer's work, must not fail
+-- either; and a list bound by a `let` and used once is fused where it is
+-- used only if what is computed between cannot fail.
 
 module heff.compile.fuse
 
@@ -41,26 +29,16 @@ import heff.compile.simplify as Simplify
 import heff.compile.spec as Spec
 import std.ordmap as OrdMap
 
--- Lists
---------------------------------------------------------------------------------
-
-nthF : {a : Type} -> Int -> List a -> Maybe a
-nthF i [] = Nothing
-nthF i (x :: xs) = if i == 0 then Just x else nthF (i - 1) xs
-
--- | the list without its `i`th
 -- | >>> removeAt 1 [1, 2, 3]
 -- | [1, 3]
 removeAt : {a : Type} -> Int -> List a -> List a
 removeAt i [] = Nil
 removeAt i (x :: xs) = if i == 0 then xs else x :: removeAt (i - 1) xs
 
--- | the list, its `i`th `y`
 setAt : {a : Type} -> Int -> a -> List a -> List a
 setAt i y [] = Nil
 setAt i y (x :: xs) = if i == 0 then y :: xs else x :: setAt (i - 1) y xs
 
--- | the list, `y` put in before its `i`th
 -- | >>> insertAt 1 9 [1, 2, 3]
 -- | [1, 9, 2, 3]
 insertAt : {a : Type} -> Int -> a -> List a -> List a
@@ -68,31 +46,20 @@ insertAt i y [] = [y]
 insertAt i y (x :: xs) =
   if i == 0 then y :: x :: xs else x :: insertAt (i - 1) y xs
 
-initF : {a : Type} -> List a -> List a
-initF [] = Nil
-initF [x] = Nil
-initF (x :: xs) = x :: initF xs
-
-posF : String -> List String -> Int -> Maybe Int
-posF x [] i = Nothing
-posF x (y :: ys) i = if strEq x y then Just i else posF x ys (i + 1)
-
-isJustF : {a : Type} -> Maybe a -> Bool
-isJustF (Just _) = True
-isJustF Nothing = False
+isJust : {a : Type} -> Maybe a -> Bool
+isJust (Just _) = True
+isJust Nothing = False
 
 isVar : String -> IR.Expr -> Bool
 isVar x (EVar y) = strEq x y
 isVar x _ = False
 
--- (whether the `i`th is the variable `x`)
 varAt : Int -> String -> List IR.Expr -> Bool
-varAt i x es = maybe False (isVar x) (nthF i es)
+varAt i x es = maybe False (isVar x) (List.index es i)
 
 occurs : String -> IR.Expr -> Bool
 occurs x e = (IR.occurrences x e).count > 0
 
--- (once, and not under a lambda)
 onceIn : String -> IR.Expr -> Bool
 onceIn x e =
   (IR.occurrences x e).count == 1 && not (IR.occurrences x e).underLam
@@ -100,7 +67,6 @@ onceIn x e =
 mentions : String -> IR.Expr -> Bool
 mentions g e = List.elem g (IR.globalsIn e)
 
--- | the arguments of a call of `g`, given its `n`
 callOf : String -> Int -> IR.Expr -> Maybe (List IR.Expr)
 callOf g n (EApp (EGlobal h) args) =
   if strEq g h && List.length args == n then Just args else Nothing
@@ -108,26 +74,17 @@ callOf g n (ECall h args) =
   if strEq g h && List.length args == n then Just args else Nothing
 callOf g n _ = Nothing
 
--- (a call of a global: its key and arguments)
 globalCall : IR.Expr -> Maybe (Pair String (List IR.Expr))
 globalCall (EApp (EGlobal g) args) = Just (MkPair g args)
 globalCall (ECall g args) = Just (MkPair g args)
 globalCall _ = Nothing
 
--- What cannot fail
---------------------------------------------------------------------------------
-
--- (a match that matches whatever it is given: an `if`'s, both arms of a
--- `Bool`)
-boolArms : List IR.Arm -> Bool
-boolArms arms =
+coversBool : List IR.Arm -> Bool
+coversBool arms =
   List.length arms == 2
   && List.any (\a -> strEq (IR.armTag a) "True") arms
   && List.any (\a -> strEq (IR.armTag a) "False") arms
 
--- | evaluating it gives a value, at once: it can neither abandon nor go
--- | on for ever -- `Simplify.pureIn`'s judgment, and through a lambda
--- | applied, a `let` and an `if`
 -- | >>> workPure { safe = OrdMap.empty, total = OrdMap.empty } (EApp (ELam ["x"] (EPrimCall IntAdd [EVar "x", EInt 1])) [EVar "y"])
 -- | True
 -- | >>> workPure { safe = OrdMap.empty, total = OrdMap.empty } (EApp (EVar "f") [EVar "y"])
@@ -163,22 +120,15 @@ workPure sg (EApp (EApp f bs) args) = workPure sg (EApp f (List.append bs args))
 workPure sg (ELet _ a b) = workPure sg a && workPure sg b
 workPure sg (EMatch s arms) =
   workPure sg s
-  && boolArms arms
+  && coversBool arms
   && List.all (\a -> workPure sg (IR.armBody a)) arms
 workPure sg (EBool c) = List.all (workPure sg) (IR.condParts c)
 workPure sg (ESet _ a b) = workPure sg a && workPure sg b
 workPure sg (EValues es) = List.all (workPure sg) es
 workPure sg _ = False
 
--- Consumers
---------------------------------------------------------------------------------
-
--- | a function as it calls itself: its key, how many parameters it
--- | takes, the one it takes apart, and the variable an arm binds the
--- | rest to
 type Me = { key : String, arity : Int, at : Int, rest : String }
 
--- (a call of itself on the rest)
 isSelf : Me -> String -> List IR.Expr -> Bool
 isSelf me g args =
   strEq g me.key && List.length args == me.arity && varAt me.at me.rest args
@@ -196,29 +146,22 @@ sameGo (Just a) (Just b :: rest) =
   if a == b then sameGo (Just a) rest else Nothing
 sameGo _ _ = Nothing
 
--- (each the same)
 sameM : List (Maybe Int) -> Maybe Int
 sameM [] = Just 0
 sameM (m :: rest) = sameGo m rest
 
--- (a call of itself: on the rest, nothing of itself in its other
--- arguments)
 selfCalls : Me -> String -> List IR.Expr -> Maybe Int
 selfCalls me g args =
   if isSelf me g args && not (List.any (mentions me.key) args) then Just 1
   else Nothing
 
--- | how many times it calls itself on every path through it, if as many
--- | on each: none under a lambda, none on anything but the rest, and the
--- | function not a value
--- (... of a condition: its arms' as a match's)
 condCalls : (IR.Expr -> Maybe Int) -> IR.Cond -> Maybe Int
-condCalls go (CRel _ a b) = addM (go a) (go b)
-condCalls go (CTest e) = go e
-condCalls go (CNot c) = condCalls go c
-condCalls go (CIf a b c) =
-  addM (condCalls go a) (sameM [condCalls go b, condCalls go c])
-condCalls go c = Just 0
+condCalls calls (CRel _ a b) = addM (calls a) (calls b)
+condCalls calls (CTest e) = calls e
+condCalls calls (CNot c) = condCalls calls c
+condCalls calls (CIf a b c) =
+  addM (condCalls calls a) (sameM [condCalls calls b, condCalls calls c])
+condCalls calls c = Just 0
 
 pathCalls : Me -> IR.Expr -> Maybe Int
 pathCalls me (EApp (EGlobal g) args) =
@@ -237,8 +180,6 @@ pathCalls me (EMatch s arms) =
 pathCalls me (EBool c) = condCalls (pathCalls me) c
 pathCalls me e = sumM (List.map (pathCalls me) (IR.partsOnto e Nil))
 
--- | each call of itself on the rest as what it is given but the rest
--- | (a tag, `$self`): what is left is the work done at a cell
 selfOut : Me -> IR.Expr -> IR.Expr
 selfOut me (EApp (EGlobal g) args) =
   if isSelf me g args
@@ -250,7 +191,6 @@ selfOut me (ECall g args) =
   else ECall g (List.map (selfOut me) args)
 selfOut me e = IR.mapParts (\_ p -> selfOut me p) e
 
--- | the arguments of each call of `g` (of `n`) in it
 selfArgs : String -> Int -> IR.Expr -> List (List IR.Expr)
 selfArgs g n (EApp (EGlobal h) args) =
   if strEq g h && List.length args == n then [args]
@@ -260,9 +200,6 @@ selfArgs g n (ECall h args) =
   else List.concatMap (selfArgs g n) args
 selfArgs g n e = List.concatMap (selfArgs g n) (IR.partsOnto e Nil)
 
--- | a consumer: its parameters, the one it takes apart, the match's
--- | arms, the tags of those that go on (calling themselves on the rest),
--- | and which parameters it hands on to itself unchanged
 type Consumer =
   { params : List String
   , at : Int
@@ -271,13 +208,9 @@ type Consumer =
   , fixed : List Bool
   }
 
--- (as it calls itself in an arm whose rest is `r`)
 meOf : String -> Consumer -> String -> Me
 meOf key c r = { key = key, arity = List.length c.params, at = c.at, rest = r }
 
--- (an arm: one that goes on (`Just True`), one that ends there,
--- calling itself nowhere (`Just False`), or neither; `l`, the
--- parameter taken apart, in neither)
 armKindR : Me -> IR.Expr -> Maybe Bool
 armKindR me b = case pathCalls me b of
   Just 1 -> if occurs me.rest (selfOut me b) then Nothing else Just True
@@ -292,7 +225,6 @@ armKind key n at l (MkArm t vs b) =
       (\r -> armKindR { key = key, arity = n, at = at, rest = r } b)
       (List.last vs)
 
--- (whether the `k`th parameter, `x`, is handed on unchanged)
 fixedGo : List (List IR.Expr) -> Int -> List String -> List Bool
 fixedGo calls k [] = Nil
 fixedGo calls k (x :: xs) =
@@ -310,7 +242,7 @@ consumerWith : String
              -> List (Maybe Bool)
              -> Maybe Consumer
 consumerWith key ps at arms ks =
-  if List.all isJustF ks && List.any (\k -> maybe False (\b -> b) k) ks
+  if List.all isJust ks && List.any (\k -> maybe False (\b -> b) k) ks
   then Just
       { params = ps
       , at = at
@@ -341,35 +273,27 @@ consumerAt key ps l arms (Just at) =
     (List.map (armKind key (List.length ps) at l) arms)
 consumerAt key ps l arms Nothing = Nothing
 
--- | what makes a definition a consumer, if it is one: the parameter it
--- | takes apart, ...
 -- | >>> maybe (0 - 1) (\(c : Consumer) -> c.at) (consumerOf "len" (ELam ["n", "l"] (EMatch (EVar "l") [MkArm "Nil" [] (EVar "n"), MkArm "Cons" ["x", "xs"] (EApp (EGlobal "len") [EPrimCall IntAdd [EVar "n", EInt 1], EVar "xs"])])))
 -- | 1
--- | >>> isJustF (consumerOf "any" (ELam ["l"] (EMatch (EVar "l") [MkArm "Nil" [] (ETag "False" [] []), MkArm "Cons" ["x", "xs"] (EMatch (EVar "x") [MkArm "True" [] (ETag "True" [] []), MkArm "False" [] (EApp (EGlobal "any") [EVar "xs"])])])))
+-- | >>> isJust (consumerOf "any" (ELam ["l"] (EMatch (EVar "l") [MkArm "Nil" [] (ETag "False" [] []), MkArm "Cons" ["x", "xs"] (EMatch (EVar "x") [MkArm "True" [] (ETag "True" [] []), MkArm "False" [] (EApp (EGlobal "any") [EVar "xs"])])])))
 -- | False
 consumerOf : String -> IR.Expr -> Maybe Consumer
 consumerOf key (ELam ps (EMatch (EVar l) arms)) =
-  consumerAt key ps l arms (posF l ps 0)
+  consumerAt key ps l arms (List.indexWhere (\p -> strEq l p) ps)
 consumerOf key _ = Nothing
 
--- Producers
---------------------------------------------------------------------------------
-
--- | a producer: its parameters, its body, and the tags it ends in
 type Producer = { params : List String, body : IR.Expr, tags : List String }
 
 tagOf : IR.Expr -> List String
 tagOf (ETag t _ _) = [t]
 tagOf _ = Nil
 
--- (a tag whose last field is a call of itself)
 consRec : String -> Int -> IR.Expr -> Bool
 consRec key n (ETag _ args _) = case List.last args of
-  Just l -> isJustF (callOf key n l)
+  Just l -> isJust (callOf key n l)
   Nothing -> False
 consRec key n _ = False
 
--- | what makes a definition a producer, if it is one
 producerOf : String -> IR.Expr -> Maybe Producer
 producerOf key (ELam qs b) =
   if List.any (consRec key (List.length qs)) (IR.waysList b)
@@ -378,13 +302,6 @@ producerOf key (ELam qs b) =
   else Nothing
 producerOf key _ = Nothing
 
--- The pass's state
---------------------------------------------------------------------------------
-
--- | where fresh names come from; the consumers and producers (those it
--- | made among them); the copies made, by consumer and producer (`""`,
--- | none); the definitions made, the last first; how many more it may
--- | make
 type St =
   { supply : Int
   , consumers : OrdMap.OrdMap String Consumer
@@ -396,11 +313,9 @@ type St =
 
 type F a = St -> Pair a St
 
-bindTake : {a b : Type} -> (a -> F b) -> Pair a St -> Pair b St
-bindTake f (MkPair x s) = f x s
-
 bind : {a b : Type} -> F a -> (a -> F b) -> F b
-bind m f = \s -> bindTake f (m s)
+bind m f = \s -> case m s of
+  MkPair x s2 -> f x s2
 
 pure : {a : Type} -> a -> F a
 pure x = \s -> MkPair x s
@@ -411,31 +326,14 @@ get = \s -> MkPair s s
 instance instanceMonadF : Monad F
 instanceMonadF = { pure = pure, bind = bind }
 
-traverseF : {a b : Type} -> (a -> F b) -> List a -> F (List b)
-traverseF = traverse (mo := instanceMonadF)
+freshCopy : IR.Expr -> F IR.Expr
+freshCopy e = \s -> case IR.freshen s.supply e of
+  MkPair e2 n -> MkPair e2 { s | supply = n }
 
-withSupply : Int -> St -> St
-withSupply n s =
-  { supply = n
-  , consumers = s.consumers
-  , producers = s.producers
-  , made = s.made
-  , fresh = s.fresh
-  , left = s.left
-  }
-
-freshTake : St -> Pair IR.Expr Int -> Pair IR.Expr St
-freshTake s (MkPair e n) = MkPair e (withSupply n s)
-
--- (a copy: every binder in it named afresh)
-freshF : IR.Expr -> F IR.Expr
-freshF e = \s -> freshTake s (IR.freshen s.supply e)
-
--- (a copy made, as `k` (of `c` and `p`), or none, `""`)
 withMade : String -> String -> Maybe IR.Def -> St -> St
 withMade cp k (Just d) s =
-  { supply = s.supply
-  , consumers =
+  { s
+  | consumers =
       maybe
         s.consumers
         (\c -> OrdMap.insert s.consumers d.key c)
@@ -449,30 +347,15 @@ withMade cp k (Just d) s =
   , fresh = d :: s.fresh
   , left = s.left - 1
   }
-withMade cp k Nothing s =
-  { supply = s.supply
-  , consumers = s.consumers
-  , producers = s.producers
-  , made = OrdMap.insert s.made cp k
-  , fresh = s.fresh
-  , left = s.left
-  }
+withMade cp k Nothing s = { s | made = OrdMap.insert s.made cp k }
 
 noteMade : String -> Maybe IR.Def -> F Unit
 noteMade cp d = \s ->
     MkPair MkUnit (withMade cp (maybe "" (\(e : IR.Def) -> e.key) d) d s)
 
--- | each part of it, `f` done to
-kidsF : (IR.Expr -> F IR.Expr) -> IR.Expr -> F IR.Expr
-kidsF f e = IR.traversePartsM (mo := instanceMonadF) (\_ p -> f p) e
+eachPart : (IR.Expr -> F IR.Expr) -> IR.Expr -> F IR.Expr
+eachPart f e = IR.traversePartsM (mo := instanceMonadF) (\_ p -> f p) e
 
--- Copies
---------------------------------------------------------------------------------
-
--- | a copy being made: of the consumer `c` (its `arity` parameters, the
--- | `at`th taken apart, its arms, those that go on) and the producer `p`
--- | (of `parity`), its key `cp`, and the consumer's parameters as the
--- | copy has them (all but the `at`th)
 type Fuse =
   { c : String
   , arity : Int
@@ -485,19 +368,16 @@ type Fuse =
   , cvars : List IR.Expr
   }
 
--- (the consumer, called on what the producer ends in)
 unfused : Fuse -> IR.Expr -> IR.Expr
 unfused fu e = EApp (EGlobal fu.c) (insertAt fu.at e fu.cvars)
 
--- (where the consumer calls itself on the rest: the copy calling itself
--- where the producer did (`h`, the field), else the consumer on it)
 recallAt : Fuse -> IR.Expr -> List IR.Expr -> F IR.Expr
 recallAt fu h args = case callOf fu.p fu.parity h of
   Just bs -> do
-    bs' <- traverseF freshF bs
+    bs' <- traverse (mo := instanceMonadF) freshCopy bs
     pure (EApp (EGlobal fu.cp) (List.append (removeAt fu.at args) bs'))
   Nothing -> do
-    h' <- freshF h
+    h' <- freshCopy h
     pure (EApp (EGlobal fu.c) (setAt fu.at h' args))
 
 recall : Fuse -> String -> IR.Expr -> IR.Expr -> F IR.Expr
@@ -505,17 +385,16 @@ recall fu r h (EApp (EGlobal g) args) =
   if strEq g fu.c && List.length args == fu.arity && varAt fu.at r args
   then recallAt fu h args
   else do
-    args' <- traverseF (recall fu r h) args
+    args' <- traverse (mo := instanceMonadF) (recall fu r h) args
     pure (EApp (EGlobal g) args')
 recall fu r h (ECall g args) =
   if strEq g fu.c && List.length args == fu.arity && varAt fu.at r args
   then recallAt fu h args
   else do
-    args' <- traverseF (recall fu r h) args
+    args' <- traverse (mo := instanceMonadF) (recall fu r h) args
     pure (ECall g args')
-recall fu r h e = kidsF (recall fu r h) e
+recall fu r h e = eachPart (recall fu r h) e
 
--- (what may be put in for a variable: computing it does nothing)
 literal : IR.Expr -> Bool
 literal (EVar _) = True
 literal (EInt _) = True
@@ -525,15 +404,12 @@ literal (EFixed _ _) = True
 literal (EFloat32 _) = True
 literal _ = False
 
--- (the arm's variables given the fields, in order: a variable or a
--- literal put in, anything else bound)
 bindsOf : List String -> List IR.Expr -> IR.Expr -> IR.Expr
 bindsOf (v :: vs) (h :: hs) b =
   if literal h then IR.subst (OrdMap.singleton v h) (bindsOf vs hs b)
   else ELet v h (bindsOf vs hs b)
 bindsOf _ _ b = b
 
--- (the consumer's arm `vs -> b`, a copy, for the tag `t hs`)
 armGiven : Fuse
          -> String
          -> List IR.Expr
@@ -550,7 +426,11 @@ armGiven fu t hs ts (ELam vs b) =
         (fromMaybe "" (List.last vs))
         (fromMaybe (EInt 0) (List.last hs))
         b
-    pure (bindsOf (initF vs) (initF hs) b')
+    pure
+        (bindsOf
+           (fromMaybe Nil (List.init vs))
+           (fromMaybe Nil (List.init hs))
+           b')
   else pure (bindsOf vs hs b)
 armGiven fu t hs ts e = pure (unfused fu (ETag t hs ts))
 
@@ -561,32 +441,27 @@ armCopy : Fuse
         -> IR.Arm
         -> F IR.Expr
 armCopy fu t hs ts (MkArm _ vs b) = do
-  l <- freshF (ELam vs b)
+  l <- freshCopy (ELam vs b)
   armGiven fu t hs ts l
 
 findArm : String -> List IR.Arm -> Maybe IR.Arm
 findArm t arms = List.find (\a -> strEq (IR.armTag a) t) arms
 
--- (a tag the producer ends in, put through the consumer's arm for it)
 tagEnd : Fuse -> String -> List IR.Expr -> List IR.FieldTy -> F IR.Expr
 tagEnd fu t hs ts = case findArm t fu.arms of
   Just a -> armCopy fu t hs ts a
   Nothing -> pure (unfused fu (ETag t hs ts))
 
--- (a place the producer ends at, put through the consumer)
 endAt : Fuse -> IR.Expr -> F IR.Expr
 endAt fu (ETag t hs ts) = tagEnd fu t hs ts
 endAt fu e = case callOf fu.p fu.parity e of
   Just bs -> pure (EApp (EGlobal fu.cp) (List.append fu.cvars bs))
   Nothing -> pure (unfused fu e)
 
--- | the copy's key: by its consumer and producer, so the same in every
--- | program
+-- by its consumer and producer, so the same in every program
 fusedKey : String -> String -> String
 fusedKey c p = Spec.rootOf c ^ "$f" ^ Spec.hashText (c ^ " " ^ p)
 
--- (the consumer's parameters and arms, `cl`, and the producer's, `pl`,
--- each a copy)
 fusedOf : String
         -> Consumer
         -> String
@@ -618,28 +493,21 @@ fusedOf c cs p ps (ELam xs (EMatch _ arms)) (ELam ys pb) = do
             (ELam (List.append (removeAt cs.at xs) ys) b)))
 fusedOf c cs p ps cl pl = pure Nothing
 
--- (no bigger than its parts, but for a little)
 smallDef : Int -> Maybe IR.Def -> Maybe IR.Def
 smallDef lim (Just d) = if IR.sizeAbove lim d.body then Nothing else Just d
 smallDef lim Nothing = Nothing
 
--- | the copy of the consumer `c` and the producer `p`
 makeFused : String -> Consumer -> String -> Producer -> F (Maybe IR.Def)
 makeFused c cs p ps = do
   cl <-
-    freshF
+    freshCopy
       (ELam
          cs.params
-         (EMatch (EVar (fromMaybe "" (nthF cs.at cs.params))) cs.arms))
-  pl <- freshF (ELam ps.params ps.body)
+         (EMatch (EVar (fromMaybe "" (List.index cs.params cs.at))) cs.arms))
+  pl <- freshCopy (ELam ps.params ps.body)
   d <- fusedOf c cs p ps cl pl
   pure (smallDef (IR.size cl + IR.size pl + 64) d)
 
--- Where to fuse
---------------------------------------------------------------------------------
-
--- (the consumer's parameters it hands on unchanged, each what the call
--- gives it)
 fixedSubst : Consumer -> List IR.Expr -> OrdMap.OrdMap String IR.Expr
 fixedSubst cs args =
   OrdMap.fromList
@@ -649,8 +517,6 @@ fixedSubst cs args =
           (\t -> snd (fst t))
           (removeAt cs.at (List.zip (List.zip cs.params cs.fixed) args))))
 
--- (the work an arm that goes on does at a cell, given the call's
--- arguments, cannot fail)
 armWorks : Simplify.SG
          -> String
          -> Consumer
@@ -663,10 +529,6 @@ armWorks sg c cs m (MkArm t vs b) =
     sg
     (IR.subst m (selfOut (meOf c cs (fromMaybe "" (List.last vs))) b))
 
--- | whether the call of the consumer `c`, given `as`, may be fused with
--- | the producer: what it is given but the list, and its work at each
--- | cell, cannot fail, and it has an arm for each tag the producer ends
--- | in
 mayFuse : Simplify.SG
         -> String
         -> Consumer
@@ -679,14 +541,13 @@ mayFuse sg c cs ps args bs =
   && List.length bs == List.length ps.params
   && List.all (workPure sg) (removeAt cs.at args)
   && List.all (armWorks sg c cs (fixedSubst cs args)) cs.arms
-  && List.all (\t -> isJustF (findArm t cs.arms)) ps.tags
+  && List.all (\t -> isJust (findArm t cs.arms)) ps.tags
 
 fusedCall : Consumer -> List IR.Expr -> List IR.Expr -> String -> Maybe IR.Expr
 fusedCall cs args bs k =
   if strEq k "" then Nothing
   else Just (EApp (EGlobal k) (List.append (removeAt cs.at args) bs))
 
--- (made now, unless no more may be)
 fuseNew : String
         -> Consumer
         -> String
@@ -728,8 +589,6 @@ fuseKnown sg c args p bs (Just cs) (Just ps) =
   else pure Nothing
 fuseKnown sg c args p bs _ _ = pure Nothing
 
--- | the call of `c`, given `as`, on what the call of `p`, given `bs`,
--- | gives, as a call of their copy, if it may be
 fuseAt : Simplify.SG
        -> String
        -> List IR.Expr
@@ -747,7 +606,6 @@ fuseAt sg c args p bs = do
       (OrdMap.lookup s.consumers c)
       (OrdMap.lookup s.producers p)
 
--- (a call of the consumer `c` on a call, if it is one)
 fuseOn : Simplify.SG
        -> String
        -> List IR.Expr
@@ -758,33 +616,31 @@ fuseOn sg c args (Just e) = case globalCall e of
   Nothing -> pure Nothing
 fuseOn sg c args Nothing = pure Nothing
 
--- (a call of `c`: of a consumer on a call of a producer)
 callHere : Simplify.SG -> String -> List IR.Expr -> F (Maybe IR.Expr)
 callHere sg c args = do
   s <- get
   case OrdMap.lookup s.consumers c of
-    Just cs -> fuseOn sg c args (nthF cs.at args)
+    Just cs -> fuseOn sg c args (List.index args cs.at)
     Nothing -> pure Nothing
 
--- A list bound by a `let` and used once: fused where it is used, if what
--- is computed before that, from the `let` on, cannot fail
-
--- | the list's variable, and the call of the producer it is bound to
 type Plug = { x : String, p : String, bs : List IR.Expr }
 
-type PK = { go : Plug -> IR.Expr -> F (Maybe IR.Expr) }
+type Plugger = { plug : Plug -> IR.Expr -> F (Maybe IR.Expr) }
 
 consMaybe : IR.Expr -> Maybe (List IR.Expr) -> Maybe (List IR.Expr)
 consMaybe a (Just args) = Just (a :: args)
 consMaybe a Nothing = Nothing
 
--- (in the first of them that uses it, all before it pure)
-plugArgs : Simplify.SG -> PK -> Plug -> List IR.Expr -> F (Maybe (List IR.Expr))
+plugArgs : Simplify.SG
+         -> Plugger
+         -> Plug
+         -> List IR.Expr
+         -> F (Maybe (List IR.Expr))
 plugArgs sg k pl [] = pure Nothing
 plugArgs sg k pl (a :: rest) =
   if occurs pl.x a
   then do
-    r <- k.go pl a
+    r <- k.plug pl a
     pure (maybe Nothing (\a' -> Just (a' :: rest)) r)
   else if workPure sg a
   then do
@@ -793,7 +649,7 @@ plugArgs sg k pl (a :: rest) =
   else pure Nothing
 
 plainCall : Simplify.SG
-          -> PK
+          -> Plugger
           -> Plug
           -> String
           -> List IR.Expr
@@ -803,7 +659,7 @@ plainCall sg k pl g args = do
   pure (maybe Nothing (\args' -> Just (EApp (EGlobal g) args')) r)
 
 consumerCall : Simplify.SG
-             -> PK
+             -> Plugger
              -> Plug
              -> String
              -> List IR.Expr
@@ -815,7 +671,7 @@ consumerCall sg k pl g args (Just cs) =
 consumerCall sg k pl g args Nothing = plainCall sg k pl g args
 
 plugCall : Simplify.SG
-         -> PK
+         -> Plugger
          -> Plug
          -> String
          -> List IR.Expr
@@ -824,37 +680,36 @@ plugCall sg k pl g args = do
   s <- get
   consumerCall sg k pl g args (OrdMap.lookup s.consumers g)
 
-plugGo : Simplify.SG -> PK -> Plug -> IR.Expr -> F (Maybe IR.Expr)
-plugGo sg k pl (ELet y a b) =
+pluggedIn : Simplify.SG -> Plugger -> Plug -> IR.Expr -> F (Maybe IR.Expr)
+pluggedIn sg k pl (ELet y a b) =
   if occurs pl.x a
   then do
-    r <- k.go pl a
+    r <- k.plug pl a
     pure (maybe Nothing (\a' -> Just (ELet y a' b)) r)
   else if workPure sg a
   then do
-    r <- k.go pl b
+    r <- k.plug pl b
     pure (maybe Nothing (\b' -> Just (ELet y a b')) r)
   else pure Nothing
-plugGo sg k pl (EApp (EGlobal g) args) = plugCall sg k pl g args
-plugGo sg k pl (ECall g args) = plugCall sg k pl g args
-plugGo sg k pl (ETag t args ts) = do
+pluggedIn sg k pl (EApp (EGlobal g) args) = plugCall sg k pl g args
+pluggedIn sg k pl (ECall g args) = plugCall sg k pl g args
+pluggedIn sg k pl (ETag t args ts) = do
   r <- plugArgs sg k pl args
   pure (maybe Nothing (\args' -> Just (ETag t args' ts)) r)
-plugGo sg k pl (EPrimCall q args) = do
+pluggedIn sg k pl (EPrimCall q args) = do
   r <- plugArgs sg k pl args
   pure (maybe Nothing (\args' -> Just (EPrimCall q args')) r)
-plugGo sg k pl (EMatch s arms) =
+pluggedIn sg k pl (EMatch s arms) =
   if occurs pl.x s
   then do
-    r <- k.go pl s
+    r <- k.plug pl s
     pure (maybe Nothing (\s' -> Just (EMatch s' arms)) r)
   else pure Nothing
-plugGo sg k pl _ = pure Nothing
+pluggedIn sg k pl _ = pure Nothing
 
-plugK : Simplify.SG -> PK
-plugK sg = { go = \pl e -> plugGo sg (plugK sg) pl e }
+plugger : Simplify.SG -> Plugger
+plugger sg = { plug = \pl e -> pluggedIn sg (plugger sg) pl e }
 
--- (`let x = p bs in b`, `p` a producer)
 letHere : Simplify.SG
         -> String
         -> IR.Expr
@@ -863,40 +718,26 @@ letHere : Simplify.SG
 letHere sg x b (Just (MkPair p bs)) = do
   s <- get
   if OrdMap.member s.producers p && onceIn x b
-  then (plugK sg).go { x = x, p = p, bs = bs } b
+  then (plugger sg).plug { x = x, p = p, bs = bs } b
   else pure Nothing
 letHere sg x b Nothing = pure Nothing
 
--- | what is fused where it is, if anything
 here : Simplify.SG -> IR.Expr -> F (Maybe IR.Expr)
 here sg (ELet x a b) = letHere sg x b (globalCall a)
 here sg (EApp (EGlobal c) args) = callHere sg c args
 here sg (ECall c args) = callHere sg c args
 here sg _ = pure Nothing
 
--- (everything in it fused, its parts first)
-siteAgain : Simplify.SG
-          -> (IR.Expr -> F IR.Expr)
-          -> IR.Expr
-          -> Maybe IR.Expr
-          -> F IR.Expr
-siteAgain sg go e (Just e2) = go e2
-siteAgain sg go e Nothing = pure e
-
 sites : Simplify.SG -> IR.Expr -> F IR.Expr
 sites sg e = do
-  e1 <- kidsF (sites sg) e
+  e1 <- eachPart (sites sg) e
   r <- here sg e1
-  siteAgain sg (sites sg) e1 r
+  case r of
+    Just e2 -> sites sg e2
+    Nothing -> pure e1
 
--- The pass
---------------------------------------------------------------------------------
-
--- | the definitions, the copies made last, and where fresh names go on
--- | from
 type Fused = { defs : List IR.Def, supply : Int }
 
--- | how many copies a program may have made
 most : Int
 most = 2000
 
@@ -935,12 +776,14 @@ fusedTake : List IR.Def -> Pair (List IR.Def) St -> Fused
 fusedTake defs (MkPair ds s) =
   { defs = List.append ds (List.reverse s.fresh), supply = s.supply }
 
--- | the definitions, each call of a consumer on what a producer gives
--- | made a call of their copy, names drawn from `supply` on
 -- | >>> List.map (\(d : IR.Def) -> d.body) (fuseProgram 100 [IR.mkDef "up" "up" (ELam ["a", "b"] (EMatch (EPrimCall IntLt [EVar "b", EVar "a"]) [MkArm "True" [] (ETag "Nil" [] []), MkArm "False" [] (ETag "Cons" [EVar "a", EApp (EGlobal "up") [EPrimCall IntAdd [EVar "a", EInt 1], EVar "b"]] [FtAny, FtOther])])), IR.mkDef "len" "len" (ELam ["n", "l"] (EMatch (EVar "l") [MkArm "Nil" [] (EVar "n"), MkArm "Cons" ["x", "xs"] (EApp (EGlobal "len") [EPrimCall IntAdd [EVar "n", EInt 1], EVar "xs"])])), IR.mkDef "main" "main" (ELet "l" (EApp (EGlobal "up") [EInt 1, EInt 5]) (EApp (EGlobal "len") [EInt 0, EVar "l"]))]).defs
 -- | [ELam ["a", "b"] (EMatch (EPrimCall IntLt [EVar "b", EVar "a"]) [MkArm "True" [] (ETag "Nil" [] []), MkArm "False" [] (ETag "Cons" [EVar "a", EApp (EGlobal "up") [EPrimCall IntAdd [EVar "a", EInt 1], EVar "b"]] [FtAny, FtOther])]), ELam ["n", "l"] (EMatch (EVar "l") [MkArm "Nil" [] (EVar "n"), MkArm "Cons" ["x", "xs"] (EApp (EGlobal "len") [EPrimCall IntAdd [EVar "n", EInt 1], EVar "xs"])]), EApp (EGlobal "len$f1050738005x1892983796") [EInt 0, EInt 1, EInt 5], ELam ["n$100", "a$104", "b$105"] (EMatch (EPrimCall IntLt [EVar "b$105", EVar "a$104"]) [MkArm "True" [] (EVar "n$100"), MkArm "False" [] (EApp (EGlobal "len$f1050738005x1892983796") [EPrimCall IntAdd [EVar "n$100", EInt 1], EPrimCall IntAdd [EVar "a$104", EInt 1], EVar "b$105"])])]
 fuseProgram : Int -> List IR.Def -> Fused
 fuseProgram supply defs =
   fusedTake
     defs
-    (traverseF (fuseDef (Simplify.safeGlobals defs)) defs (startOf supply defs))
+    (traverse
+       (mo := instanceMonadF)
+       (fuseDef (Simplify.safeGlobals defs))
+       defs
+       (startOf supply defs))

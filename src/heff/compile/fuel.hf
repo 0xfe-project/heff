@@ -1,28 +1,17 @@
--- Fuel, the compiler's part (#133): a tick -- the fuel counted down, and
--- the computation stopped where it runs out -- at the entry of each
--- function that may be entered again before it ends, so that any loop,
--- even one doing no operation, runs out where a limit is set on it.
---
--- In heff a loop is a call: of itself (made a jump, heff.compile.trmc
--- and heff.compile.cycles, whose next round enters the body again), of
--- a function that calls it back, or of a closure.  So a function's body
--- -- a definition's or a lambda's, not counting the lambdas in it -- is
--- given a tick where it calls a definition of its own group (the
--- strongly connected component of the definitions mentioning one
--- another it is in: a call that may lead back to it), or calls what is
--- not known (a closure, which may be anything, a type of data holding
--- a function of itself among them).  Every round of a loop makes one
--- such call, from a body entered each round: a body that calls only
--- what cannot call it back, and no closure, has none, so a leaf -- and
--- a function calling only leaves -- pays nothing.
+-- A tick, the fuel counted down and the computation stopped where it runs
+-- out (#133), at the entry of each function that may be entered again
+-- before it ends, so that any loop, even one doing no operation, runs out.
+-- A loop is a call: of itself, of a function calling it back, or of a
+-- closure.  So a body (not counting the lambdas in it) is ticked where it
+-- calls a definition of its own group (the strongly connected component of
+-- mentions it is in) or what is not known: a leaf, and a function calling
+-- only leaves, pays nothing.
 --
 --   count acc n = if n <= 0 then acc     count acc n = let t = fuelTick
 --                 else count (acc+1) (n-1)   in if n <= 0 then ...
 --
--- The tick is a primitive that may fail, `fuelTick`, bound first in the
--- body: no pass drops it nor moves it.  This runs on what both backends
--- are given (heff.compile.lower's `shared`), last, so that the calls are
--- those the backends make.
+-- `fuelTick` may fail, so no pass drops nor moves it.  This runs last on
+-- what both backends are given, so the calls are those the backends make.
 
 module heff.compile.fuel
 
@@ -32,10 +21,6 @@ import heff.elab.primitive
 import heff.compile.supply
 import std.ordmap as OrdMap
 
--- The groups
---------------------------------------------------------------------------------
-
--- (each definition by the globals it mentions)
 mentions : List IR.Def -> OrdMap.OrdMap String (List String)
 mentions defs =
   List.foldl
@@ -43,7 +28,6 @@ mentions defs =
     OrdMap.empty
     defs
 
--- (each definition of a group by the group's number)
 numbered : OrdMap.OrdMap String Int
          -> Int
          -> List (List String)
@@ -67,22 +51,13 @@ groupsBy refs defs =
           Cycles.startWalk
           defs))
 
--- | each definition by the number of its group: those mentioning one
--- | another, round a cycle, of one number
 groupsOf : List IR.Def -> OrdMap.OrdMap String Int
 groupsOf defs = groupsBy (mentions defs) defs
 
--- The calls that may close a loop
---------------------------------------------------------------------------------
-
--- (the global an application calls, if it calls one by name)
 calleeOf : IR.Expr -> Maybe String
 calleeOf (EGlobal g) = Just g
 calleeOf _ = Nothing
 
--- | whether a body, not the lambdas in it, calls a definition of its
--- | group (`inGroup`) or what is not known (an application of anything
--- | but a global): a worklist of its parts
 closes : (String -> Bool) -> List IR.Expr -> Bool
 closes inGroup [] = False
 closes inGroup (ELam _ _ :: rest) = closes inGroup rest
@@ -92,10 +67,6 @@ closes inGroup (EApp f args :: rest) =
   maybe True inGroup (calleeOf f) || closes inGroup (IR.appendI args rest)
 closes inGroup (e :: rest) = closes inGroup (IR.partsOnto e rest)
 
--- The ticks
---------------------------------------------------------------------------------
-
--- (a body, its tick first where it may close a loop)
 ticked : (String -> Bool) -> IR.Expr -> S IR.Expr
 ticked inGroup b =
   if closes inGroup [b]
@@ -104,8 +75,6 @@ ticked inGroup b =
     pure (ELet t (EPrimCall FuelTick Nil) b)
   else pure b
 
--- | an expression, each lambda in it given its tick where it may close
--- | a loop
 tickedIn : (String -> Bool) -> IR.Expr -> S IR.Expr
 tickedIn inGroup (ELam xs b) = do
   b2 <- tickedIn inGroup b
@@ -113,56 +82,34 @@ tickedIn inGroup (ELam xs b) = do
   pure (ELam xs b3)
 tickedIn inGroup e = IR.traverseParts (\_ p -> tickedIn inGroup p) e
 
--- (whether a global is of the group `n`)
-sameGroup : Maybe Int -> Int -> Bool
-sameGroup (Just m) n = m == n
-sameGroup Nothing n = False
-
 ofGroup : OrdMap.OrdMap String Int -> Maybe Int -> String -> Bool
-ofGroup groups (Just n) g = sameGroup (OrdMap.lookup groups g) n
+ofGroup groups (Just n) g = OrdMap.lookup groups g == Just n
 ofGroup groups Nothing g = False
 
--- Batches of a loop's rounds
---------------------------------------------------------------------------------
-
--- A loop calling itself last, calling nothing in its rounds (no call
--- but of itself, last; no closure; no primitive that calls a function),
--- is ticked once a batch of its rounds, charged the batch: its body is
--- copied `k` times, each copy's calls of itself the next copy, its
--- parameters bound anew, the last's the loop's next round, and the tick,
--- of `k`, before the first.  Each copy keeps its own ways out.  So a
--- batch has no branch to the runtime in it, and the C compiler may
--- unroll it, and the count stops a loop within a batch of its limit,
--- before it.  `k` is what makes a batch of about `batchWork` of the IR's
--- nodes, of the body's size, from 1 to `batchMost`; a body that calls
--- anything is one round a tick, its calls costing more than the tick.
+-- A loop calling itself last and calling nothing in its rounds is ticked
+-- once a batch of its rounds: its body copied `k` times, each copy's calls
+-- of itself the next copy, the last's the loop's next round, the tick of
+-- `k` before the first.  A batch has no branch to the runtime, so the C
+-- compiler may unroll it, and the count stops a loop within a batch of its
+-- limit.  A body that calls anything is one round a tick, its calls costing
+-- more than the tick.
 --
 --   f x = if c then e else f x2      f x = let t = fuelTicks 2
 --                                          in if c then e
 --                                             else let y = x2
 --                                                  in if c' then e' else f y2
-
--- | the most rounds of a loop charged at once
 batchMost : Int
 batchMost = 64
 
--- | the IR's nodes a batch of rounds is made of, about
 batchWork : Int
 batchWork = 64
 
--- (`n` within `lo` and `hi`)
 clamped : Int -> Int -> Int -> Int
 clamped lo hi n = if n < lo then lo else if n > hi then hi else n
 
--- | the rounds of a batch of a loop of body `b`
 batchOf : IR.Expr -> Int
 batchOf b = clamped 1 batchMost (batchWork / IR.size b)
 
--- (a calling nothing)
-noCall : String -> Bool
-noCall g = False
-
--- (a primitive that calls a function, or ticks)
 callsOut : Prim -> Bool
 callsOut Perform = True
 callsOut (PerformAt _) = True
@@ -172,8 +119,6 @@ callsOut FuelTicks = True
 callsOut CustodianDue = True
 callsOut _ = False
 
--- | whether code, not the lambdas in it, calls nothing: no global, no
--- | closure, no primitive that calls a function
 callsNothing : List IR.Expr -> Bool
 callsNothing [] = True
 callsNothing (ELam _ _ :: rest) = callsNothing rest
@@ -183,14 +128,10 @@ callsNothing (EPrimCall p args :: rest) =
   not (callsOut p) && callsNothing (IR.appendI args rest)
 callsNothing (e :: rest) = callsNothing (IR.partsOnto e rest)
 
--- (whether a way out is a call of `k`)
 selfCall : String -> IR.Expr -> Bool
 selfCall k (ECall g _) = strEq g k
 selfCall k _ = False
 
--- | whether each round of the loop `k`'s body calls nothing: what is
--- | computed on the way to each way out, and the arguments of its calls
--- | of itself (its other ways out are not of a round)
 roundCalls : String -> IR.Expr -> Bool
 roundCalls k (ELet _ a b) = not (callsNothing [a]) || roundCalls k b
 roundCalls k (ESet _ a b) = not (callsNothing [a]) || roundCalls k b
@@ -200,17 +141,14 @@ roundCalls k (EMatch s arms) =
 roundCalls k (ECall g args) = strEq g k && not (callsNothing args)
 roundCalls k e = False
 
--- | how many rounds of the loop `k`, of body `b`, a tick is charged: a
--- | batch, where its rounds call nothing; else one (not a loop: none)
 roundsOf : String -> IR.Expr -> Int
 roundsOf k b =
   if not (List.any (selfCall k) (IR.waysList b)) then 0
   else if roundCalls k b then 1
   else batchOf b
 
--- (what a call gives a parameter, put for it where it is a name or a
--- number -- so that an array the loop goes round is the same name in each
--- copy, read in place -- else a name bound to it, first)
+-- put for the parameter in the copy, so that an array the loop goes round
+-- is the same name in each copy, read in place
 atom : IR.Expr -> Bool
 atom (EVar _) = True
 atom (EInt _) = True
@@ -218,8 +156,6 @@ atom (EFloat _) = True
 atom (EFixed _ _) = True
 atom _ = False
 
--- (the parameters `xs` given `args` around the copy `c`: each put for,
--- where it is an atom, else bound anew, in order, as `ys` say)
 given : List String
       -> List String
       -> List IR.Expr
@@ -231,12 +167,9 @@ given (x :: xs) (y :: ys) (a :: args) m c =
   else ELet y a (given xs ys args (OrdMap.insert m x (EVar y)) c)
 given _ _ _ m c = IR.subst m c
 
--- (a copy of `b`, its names drawn afresh)
 copied : IR.Expr -> S IR.Expr
 copied b = \n -> IR.freshen n b
 
--- (a way out of a copy: a call of the loop `k` the next copy -- made by
--- `next` -- else as it is)
 nextOf : String
        -> List String
        -> IR.Expr
@@ -252,8 +185,6 @@ nextOf k xs b next (ECall g args) =
   else pure (ECall g args)
 nextOf k xs b next e = pure e
 
--- | a copy `e` of the loop `k`'s body `b`, of parameters `xs`, `j` copies
--- | after it, each the next round of the one before
 unrolled : String -> List String -> IR.Expr -> Int -> IR.Expr -> S IR.Expr
 unrolled k xs b j e =
   if j <= 0 then pure e
@@ -262,54 +193,39 @@ unrolled k xs b j e =
       (nextOf k xs b (\c -> unrolled k xs b (j - 1) c))
       e
 
--- | the loop `k`'s body `b`, of parameters `xs`, in batches of `n` rounds,
--- | its tick, of `n`, first
 batched : String -> List String -> Int -> IR.Expr -> S IR.Expr
 batched k xs n b = do
   e <- unrolled k xs b (n - 1) b
   t <- freshS "fuel"
   pure (ELet t (EPrimCall FuelTicks [EInt n]) e)
 
--- Counted loops
---------------------------------------------------------------------------------
-
--- A loop whose body tests an index against a bound, `if i < n then ... f
--- (i + d) ... else e` (`<` or `<=`, either arm going round, the index
--- stepped by a constant), where the bound is what the loop keeps (a
--- number, a parameter given itself again, the length of one), and whose
--- round goes nowhere but round, is counted: at a batch's head whether all
--- `k` rounds go round is tested once -- the test at the index and at the
--- index of the batch's last round, the step `k - 1` times on -- and if
--- so the batch is the `k` rounds' copies with no test between them, a
--- read of the bound's array at the index in range there (`arrayIndexIn`,
--- the index at least 0 tested too); if not, one round as it is, all but
--- one of the batch's charge given back.  Its batch is of about
--- `countedWork` nodes, the copies being straight on.
+-- A loop testing an index against a bound the loop keeps (`if i < n then
+-- ... f (i + d) ... else e`, the index stepped by a constant), whose round
+-- goes nowhere but round, is counted: a batch's head tests once that all
+-- `k` rounds go round (the test at the index and at the last round's), and
+-- if so runs the `k` rounds' copies with no test between them, a read of
+-- the bound's array at the index in range there (the index at least 0
+-- tested too); if not, one round as it is, the rest of the charge given
+-- back.
 --
 --   f a i s = if i < length a      f a i s = let t = fuelTicks 2
 --             then f a (i + 1)                in if i < length a && i + 1 < length a && 0 <= i
 --                    (s + a[i])                   then f a (i + 2) (s + a[i] + a[i + 1])  (unchecked)
 --             else s                           else let t2 = fuelTicks (-1) in (the body)
-
--- (the comparison of a test whose order holds between its two ends)
 monotone : Prim -> Bool
 monotone IntLt = True
 monotone IntLe = True
 monotone _ = False
 
--- (what a call of the loop `k` gives each of its parameters, by name)
 givenTo : List String -> IR.Expr -> OrdMap.OrdMap String IR.Expr
 givenTo xs (ECall _ args) = OrdMap.fromList (List.zip xs args)
 givenTo xs _ = OrdMap.empty
 
--- (whether the parameter `x` is given itself again)
 keptBy : OrdMap.OrdMap String IR.Expr -> String -> Bool
 keptBy again x = case OrdMap.lookup again x of
   Just (EVar y) -> strEq x y
   _ -> False
 
--- | whether an expression is the same every round: a number, a parameter
--- | given itself again, or a length of one
 invariant : OrdMap.OrdMap String IR.Expr -> IR.Expr -> Bool
 invariant again (EInt _) = True
 invariant again (EVar x) = keptBy again x
@@ -318,7 +234,6 @@ invariant again (EPrimCall StrLength [a]) = invariant again a
 invariant again (EPrimCall BytesLength [a]) = invariant again a
 invariant again _ = False
 
--- (the constant step of `x`, of what the next round gives it)
 stepOf : String -> Maybe IR.Expr -> Maybe Int
 stepOf x (Just (EPrimCall IntAdd [EVar y, EInt d])) =
   if strEq x y then Just d else Nothing
@@ -328,9 +243,6 @@ stepOf x (Just (EPrimCall IntSub [EVar y, EInt d])) =
   if strEq x y then Just (0 - d) else Nothing
 stepOf x _ = Nothing
 
--- | a counted loop's: its index, the step, the test going round holds
--- | of (a condition), the arm going round, and the array the index is
--- | below the length of (its reads there in range), if it is
 type Counted =
   { index : String
   , step : Int
@@ -339,50 +251,37 @@ type Counted =
   , array : Maybe String
   }
 
--- (the index of a comparison, a parameter stepped by a constant, the
--- other side the same every round)
-indexOf2 : List String
-         -> OrdMap.OrdMap String IR.Expr
-         -> IR.Expr
-         -> IR.Expr
-         -> Maybe (Pair String Int)
-indexOf2 xs again (EVar x) other =
+steppedIndex : List String
+             -> OrdMap.OrdMap String IR.Expr
+             -> IR.Expr
+             -> IR.Expr
+             -> Maybe (Pair String Int)
+steppedIndex xs again (EVar x) other =
   if List.elem x xs && invariant again other
   then maybe
       Nothing
       (\d -> Just (MkPair x d))
       (stepOf x (OrdMap.lookup again x))
   else Nothing
-indexOf2 xs again _ other = Nothing
+steppedIndex xs again _ other = Nothing
 
--- (the array whose length a test going round has the index below: where
--- it is `i < length a`, going round where it holds, `i` stepping up)
 arrayBelow : Bool -> Prim -> String -> Int -> IR.Expr -> IR.Expr -> Maybe String
 arrayBelow True IntLt i d (EVar j) (EPrimCall ArrayLength [EVar a]) =
   if strEq i j && d > 0 then Just a else Nothing
 arrayBelow _ _ _ _ _ _ = Nothing
 
--- (whether the ways out are one, a call of `k`)
-onlyRoundW : String -> List IR.Expr -> Bool
-onlyRoundW k [ECall g _] = strEq g k
-onlyRoundW k _ = False
-
--- (whether an arm's one way out is a call of the loop `k`)
 onlyRound : String -> IR.Expr -> Bool
-onlyRound k b = onlyRoundW k (IR.waysList b)
+onlyRound k b = case IR.waysList b of
+  [ECall g _] -> strEq g k
+  _ -> False
 
--- (an arm's one way out)
 lastWay : IR.Expr -> IR.Expr
 lastWay b = fromMaybe b (List.head (IR.waysList b))
 
--- (the condition going round: the test, or its negation)
 goesOf : Bool -> IR.Cond -> IR.Cond
 goesOf True c = c
 goesOf False c = CNot c
 
--- (the test `p l r`, going round where it `holds` (or not) by `arm`,
--- what the next round gives each parameter `again`: counted, where one
--- side is the index)
 countedAt : List String
           -> Prim
           -> IR.Expr
@@ -391,7 +290,7 @@ countedAt : List String
           -> IR.Expr
           -> OrdMap.OrdMap String IR.Expr
           -> Maybe Counted
-countedAt xs p l r holds arm again = case indexOf2 xs again l r of
+countedAt xs p l r holds arm again = case steppedIndex xs again l r of
   Just (MkPair i d) ->
     Just
       { index = i
@@ -400,7 +299,7 @@ countedAt xs p l r holds arm again = case indexOf2 xs again l r of
       , round = arm
       , array = arrayBelow holds p i d l r
       }
-  Nothing -> case indexOf2 xs again r l of
+  Nothing -> case steppedIndex xs again r l of
     Just (MkPair i d) ->
       Just
         { index = i
@@ -411,8 +310,6 @@ countedAt xs p l r holds arm again = case indexOf2 xs again l r of
         }
     Nothing -> Nothing
 
--- (a test's arms: the one going round -- its one way out a call of the
--- loop -- and whether it is where the test holds)
 roundArm : String -> List IR.Arm -> Maybe (Pair Bool IR.Expr)
 roundArm k [MkArm t1 _ b1, MkArm t2 _ b2] =
   if strEq t1 "True" && onlyRound k b1 then Just (MkPair True b1)
@@ -431,14 +328,12 @@ countedBy : List String
 countedBy xs p l r (MkPair holds arm) =
   countedAt xs p l r holds arm (givenTo xs (lastWay arm))
 
--- | the loop `k`'s body, of parameters `xs`, as a counted loop, if it is
 counted : String -> List String -> IR.Expr -> Maybe Counted
 counted k xs (EMatch (EBool (CRel p l r)) arms) =
   if monotone p then maybe Nothing (countedBy xs p l r) (roundArm k arms)
   else Nothing
 counted k xs _ = Nothing
 
--- (each read of the array `a` at the index `i` made one in range)
 inRange : String -> String -> IR.Expr -> IR.Expr
 inRange a i (EPrimCall ArrayIndex [EVar b, EVar j]) =
   if strEq a b && strEq i j
@@ -446,15 +341,12 @@ inRange a i (EPrimCall ArrayIndex [EVar b, EVar j]) =
   else EPrimCall ArrayIndex [EVar b, EVar j]
 inRange a i e = IR.mapParts (\_ p -> inRange a i p) e
 
--- (the round, its reads of the array in range, where there is one)
 roundIn : Counted -> IR.Expr
 roundIn c = maybe c.round (\a -> inRange a c.index c.round) c.array
 
--- (whether the index is at least 0, where an array is read at it)
 lowOf : Counted -> IR.Cond
 lowOf c = maybe CTrue (\a -> CRel IntLe (EInt 0) (EVar c.index)) c.array
 
--- (all of a batch of `n` rounds going round: at its first and its last)
 allGo : Int -> Counted -> IR.Cond
 allGo n c =
   CIf
@@ -476,9 +368,6 @@ allGo n c =
        CFalse)
     CFalse
 
--- | the counted loop `k`'s body `b`, of parameters `xs`, in batches of `n`
--- | rounds: where all of a batch go round, its rounds' copies with no test
--- | between them, else each tested
 countedBatched : String
                -> List String
                -> Int
@@ -499,13 +388,9 @@ countedBatched k xs n c b = do
             (EBool (allGo n c))
             [MkArm "True" Nil fast, MkArm "False" Nil slow]))
 
--- | the IR's nodes a counted loop's batch is made of, about: more than
--- | another's, its rounds' copies having no test between them
 countedWork : Int
 countedWork = 256
 
--- (a loop in batches: counted, where it is, its batch of
--- `countedWork`)
 batchedBy : String
           -> List String
           -> Int
@@ -521,8 +406,6 @@ batchedBy k xs n b (Just c) =
     b
 batchedBy k xs n b Nothing = batched k xs n b
 
--- (a function's body: a loop's in batches, where they are of more than
--- a round, else ticked as any)
 lamTicked : (String -> Bool)
           -> String
           -> List String
@@ -545,9 +428,6 @@ defTicked groups d = do
   b <- bodyTicked (ofGroup groups (OrdMap.lookup groups d.key)) d.key d.body
   pure (IR.mkDef d.key d.name b)
 
--- | the program, each function that may close a loop ticked at its
--- | entry, a loop calling nothing in batches of its rounds; where fresh
--- | names go on from
 -- | >>> fst (fuelProgram 0 [IR.mkDef "f" "f" (ELam ["n"] (ECall "g" [EVar "n"])), IR.mkDef "g" "g" (ELam ["n"] (ECall "f" [EVar "n"]))])
 -- | [{ key = "f", name = "f", body = ELam ["n"] (ELet "fuel$0" (EPrimCall FuelTick Nil) (ECall "g" [EVar "n"])) }, { key = "g", name = "g", body = ELam ["n"] (ELet "fuel$1" (EPrimCall FuelTick Nil) (ECall "f" [EVar "n"])) }]
 -- | >>> fst (fuelProgram 0 [IR.mkDef "h" "h" (ELam ["k"] (ELam ["x"] (EApp (EVar "k") [EVar "x"])))])

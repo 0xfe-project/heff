@@ -1,15 +1,9 @@
--- Captures lent (#150), for the C backend: a lambda's body gives its
--- closure up where it starts (`CTakeSelf`, heff.compile.refcount), what
--- it holds taken -- its last reference, the cell freed; else each of
--- what it holds counted up, the closure down.  A closure called more
--- than once -- a resumption, called for each choice -- is not its last
--- reference there, and a way through the body that only looks at what
--- it holds, lends it or takes a reference of it, and drops it, counts
--- each up at the start and down again at the drop.  So the take is put
--- off, down each way through the body, to where what it holds is first
--- given up; and a way that gives up nothing of it but its drops takes
--- nothing: the closure, holding it all the while, is given up once,
--- where the last of those drops was (`CDropSelf`).
+-- A lambda's body gives its closure up where it starts (`CTakeSelf`).  A
+-- closure called more than once (a resumption) is not its last reference
+-- there, so a way that only looks at what it holds and drops it would count
+-- each up at the start and down at the drop.  The take is put off down each
+-- way to where something held is first given up; a way giving up nothing
+-- but drops gives the closure up once, at the last drop (`CDropSelf`).
 
 module heff.compile.captures
 
@@ -18,80 +12,59 @@ import heff.compile.owned as Owned
 import heff.compile.refcount as RefCount
 import std.ordmap as OrdMap
 
-elemS : String -> List String -> Bool
-elemS x [] = False
-elemS x (y :: ys) = strEq x y || elemS x ys
+type Held = { captured : List String, lent : OrdMap.OrdMap String (List Int) }
 
--- What gives none of them up
---------------------------------------------------------------------------------
-
--- | what a lambda's closure holds, its names in the body, and the
--- | parameters lent to each function (heff.compile.facts's `lent`)
-type Held = { cs : List String, bor : OrdMap.OrdMap String (List Int) }
-
--- (a drop of none of them)
 dropNone : Held -> RefCount.Drop -> Bool
-dropNone h (MkDrop x _) = not (elemS x h.cs)
+dropNone h (MkDrop x _) = not (List.elem x h.captured)
 
--- (an operand of a call, as `k` has its values, at a parameter lent or
--- not: a variable there, lent; a variable lent and dropped after the
--- call none of them)
 keepsArg : (RefCount.Value -> Bool) -> Held -> Bool -> RefCount.Operand -> Bool
-keepsArg k h True (Given (RLocal x)) = True
-keepsArg k h lent (LentVar x drops) = List.all (dropNone h) drops
-keepsArg k h lent a = List.all k (Owned.argKids a)
+keepsArg keepsValue h True (Given (RLocal x)) = True
+keepsArg keepsValue h lent (LentVar x drops) = List.all (dropNone h) drops
+keepsArg keepsValue h lent a = List.all keepsValue (Owned.argKids a)
 
--- (the operands of a call of `g`)
 keepsArgs : (RefCount.Value -> Bool)
           -> Held
           -> List Int
           -> Int
           -> List RefCount.Operand
           -> Bool
-keepsArgs k h bi i [] = True
-keepsArgs k h bi i (a :: rest) =
-  keepsArg k h (List.elem i bi) a && keepsArgs k h bi (i + 1) rest
+keepsArgs keepsValue h lentParams i [] = True
+keepsArgs keepsValue h lentParams i (a :: rest) =
+  keepsArg keepsValue h (List.elem i lentParams) a
+  && keepsArgs keepsValue h lentParams (i + 1) rest
 
--- (a condition, as `k` has its values: a name bound in it dropped
--- where it is decided none of them)
 keepsCond : (RefCount.Value -> Bool) -> Held -> RefCount.Test -> Bool
-keepsCond k h (CondNot c) = keepsCond k h c
-keepsCond k h (CondIf a b c) =
-  keepsCond k h a && keepsCond k h b && keepsCond k h c
-keepsCond k h (CondLet _ e c drops) =
-  k e && keepsCond k h c && List.all (dropNone h) drops
-keepsCond k h c = List.all k (Owned.condKids c)
+keepsCond keepsValue h (CondNot c) = keepsCond keepsValue h c
+keepsCond keepsValue h (CondIf a b c) =
+  keepsCond keepsValue h a
+  && keepsCond keepsValue h b
+  && keepsCond keepsValue h c
+keepsCond keepsValue h (CondLet _ e c drops) =
+  keepsValue e && keepsCond keepsValue h c && List.all (dropNone h) drops
+keepsCond keepsValue h c = List.all keepsValue (Owned.condKids c)
 
--- | whether a value gives up none of what the closure holds -- a
--- | reference taken of one, one lent or a field of it looked at, but
--- | none given, taken apart, built in, or dropped after a call it is
--- | lent to (not in a lambda's body, which holds its own)
 keeps : Held -> RefCount.Value -> Bool
-keeps h (RLocal x) = not (elemS x h.cs)
-keeps h (RTakeField x _) = not (elemS x h.cs)
+keeps h (RLocal x) = not (List.elem x h.captured)
+keeps h (RTakeField x _) = not (List.elem x h.captured)
 keeps h (RField (RLocal x) _) = True
 keeps h (RFieldU _ _ (RLocal x) _) = True
 keeps h (RRecIn x _ _ _ _ _ fs _) =
-  not (elemS x h.cs) && List.all (\f -> keeps h (snd f)) fs
-keeps h (RCall g _ _ args) = keepsArgs (keeps h) h (Borrow.borOf h.bor g) 0 args
+  not (List.elem x h.captured) && List.all (\f -> keeps h (snd f)) fs
+keeps h (RCall g _ _ args) =
+  keepsArgs (keeps h) h (Borrow.borOf h.lent g) 0 args
 keeps h (RBool c) = keepsCond (keeps h) h c
 keeps h e = List.all (keeps h) (Owned.kids e)
 
--- (whether a value names one of them at all, a reference taken of it
--- too)
 names : Held -> RefCount.Value -> Bool
-names h (RDup x) = elemS x h.cs
-names h (RLocal x) = elemS x h.cs
+names h (RDup x) = List.elem x h.captured
+names h (RLocal x) = List.elem x h.captured
 names h e = not (keeps h e) || List.any (names h) (Owned.kids e)
 
--- | whether a statement gives up none of them, nor goes back to where
--- | it was before (a label, the loop again), past which nothing is put
--- | off
 keepsSt : Held -> RefCount.Statement -> Bool
 keepsSt h (CDrop d) = dropNone h d
 keepsSt h (CLet _ e) = keeps h e
 keepsSt h (CDecl _) = True
-keepsSt h (CSet x e) = not (elemS x h.cs) && keeps h e
+keepsSt h (CSet x e) = not (List.elem x h.captured) && keeps h e
 keepsSt h (CIf c a b) =
   keepsCond (keeps h) h c
   && List.all (keepsSt h) a
@@ -108,21 +81,15 @@ keepsSt h (CTail f es) = List.all (keeps h) (f :: es)
 keepsSt h CAbandon = True
 keepsSt h s = False
 
--- The take put off
---------------------------------------------------------------------------------
-
--- (a drop of one of them, where it is a statement of its own)
 dropsOne : Held -> RefCount.Statement -> Bool
 dropsOne h (CDrop d) = not (dropNone h d)
 dropsOne h s = False
 
--- (a way that gives up nothing of them but its drops, one at least)
 onlyDrops : Held -> List RefCount.Statement -> Bool
 onlyDrops h ss =
   List.all (\s -> dropsOne h s || keepsSt h s) ss
   && List.any (dropsOne h) ss
 
--- (... those drops gone, the closure dropped where the last was)
 droppedAtLast : Held -> List RefCount.Statement -> List RefCount.Statement
 droppedAtLast h [] = Nil
 droppedAtLast h (s :: rest) =
@@ -131,63 +98,51 @@ droppedAtLast h (s :: rest) =
         else CDropSelf :: rest)
   else s :: droppedAtLast h rest
 
--- (an arm's way, `go` putting its take off)
 putOffArm : (List RefCount.Statement -> List RefCount.Statement)
           -> RefCount.CaseArm
           -> RefCount.CaseArm
-putOffArm go (MkCArm t fs fl su pl tk body lv) =
-  MkCArm t fs fl su pl tk (go body) lv
+putOffArm putOffRest (MkCArm t fs fl su pl tk body lv) =
+  MkCArm t fs fl su pl tk (putOffRest body) lv
 
--- (a way that gives up more than drops of them: taken where it first
--- does, or down each arm of a test or a match it ends with, as `go`
--- puts it off there)
 putOffOn : (List RefCount.Statement -> List RefCount.Statement)
          -> Held
          -> Int
          -> List RefCount.Statement
          -> List RefCount.Statement
-putOffOn go h n [CIf c a b] =
-  if keepsCond (keeps h) h c then [CIf c (go a) (go b)]
+putOffOn putOffRest h n [CIf c a b] =
+  if keepsCond (keeps h) h c then [CIf c (putOffRest a) (putOffRest b)]
   else [CTakeSelf n, CIf c a b]
-putOffOn go h n [CSwitch e arms r] =
+putOffOn putOffRest h n [CSwitch e arms r] =
   if names h e then [CTakeSelf n, CSwitch e arms r]
-  else [CSwitch e (List.map (putOffArm go) arms) r]
-putOffOn go h n (s :: rest) =
-  if not (List.null rest) && keepsSt h s then s :: go rest
+  else [CSwitch e (List.map (putOffArm putOffRest) arms) r]
+putOffOn putOffRest h n (s :: rest) =
+  if not (List.null rest) && keepsSt h s then s :: putOffRest rest
   else CTakeSelf n :: s :: rest
-putOffOn go h n [] = [CTakeSelf n]
+putOffOn putOffRest h n [] = [CTakeSelf n]
 
--- | a way through a lambda's body, its closure, holding `n`, given up as
--- | late as it may be: dropped, where the way gives up nothing it holds
--- | but its drops; else taken where it first gives one up -- down each
--- | arm of a test or a match it ends with
 putOff : Held -> Int -> List RefCount.Statement -> List RefCount.Statement
 putOff h n ss =
   if onlyDrops h ss then droppedAtLast h ss
   else putOffOn (putOff h n) h n ss
 
--- (a lambda's body, its take put off)
 lamBody : OrdMap.OrdMap String (List Int)
         -> List String
         -> List RefCount.Statement
         -> List RefCount.Statement
-lamBody bor fv (CTakeSelf n :: rest) = putOff { cs = fv, bor = bor } n rest
+lamBody bor fv (CTakeSelf n :: rest) =
+  putOff { captured = fv, lent = bor } n rest
 lamBody bor fv ss = ss
 
--- Everywhere
---------------------------------------------------------------------------------
-
--- | a value, each lambda's take in it put off (`go`: a lambda's body,
--- | so -- the lambdas in it first)
 capExp : OrdMap.OrdMap String (List Int)
        -> (List RefCount.Statement -> List RefCount.Statement)
        -> RefCount.Value
        -> RefCount.Value
-capExp bor go (RTag t b es) = RTag t b (List.map (capExp bor go) es)
-capExp bor go (RTagIn e t b sm es) =
-  RTagIn (capExp bor go e) t b sm (List.map (capExp bor go) es)
-capExp bor go (RRec ls b es) = RRec ls b (List.map (capExp bor go) es)
-capExp bor go (RRecIn x n k f s ls fs sure) =
+capExp bor capStmts (RTag t b es) = RTag t b (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RTagIn e t b sm es) =
+  RTagIn (capExp bor capStmts e) t b sm (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RRec ls b es) =
+  RRec ls b (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RRecIn x n k f s ls fs sure) =
   RRecIn
     x
     n
@@ -195,78 +150,74 @@ capExp bor go (RRecIn x n k f s ls fs sure) =
     f
     s
     ls
-    (List.map (\p -> MkPair (fst p) (capExp bor go (snd p))) fs)
+    (List.map (\p -> MkPair (fst p) (capExp bor capStmts (snd p))) fs)
     sure
-capExp bor go (RField e i) = RField (capExp bor go e) i
-capExp bor go (RDupE e) = RDupE (capExp bor go e)
-capExp bor go (RFieldV e i) = RFieldV (capExp bor go e) i
-capExp bor go (RGetN e i n) = RGetN (capExp bor go e) i n
-capExp bor go (RFieldU r s e i) = RFieldU r s (capExp bor go e) i
-capExp bor go (RGetNU r s e i n) = RGetNU r s (capExp bor go e) i n
-capExp bor go (RWord r e) = RWord r (capExp bor go e)
-capExp bor go (RGetLabel e l) = RGetLabel (capExp bor go e) l
-capExp bor go (RPrim p es) = RPrim p (List.map (capExp bor go) es)
-capExp bor go (RPrimAt p r es) = RPrimAt p r (List.map (capExp bor go) es)
-capExp bor go (RLam xs fv held (MkCode body)) =
-  RLam xs fv (List.map (capExp bor go) held) (MkCode (lamBody bor fv (go body)))
-capExp bor go (RCall g tr w args) =
-  RCall g tr w (List.map (Owned.mapArg (capExp bor go)) args)
-capExp bor go (RApply f es) =
-  RApply (capExp bor go f) (List.map (capExp bor go) es)
-capExp bor go (RBool c) = RBool (Owned.mapCond (capExp bor go) c)
-capExp bor go (RBox r e) = RBox r (capExp bor go e)
-capExp bor go (RUnbox r e) = RUnbox r (capExp bor go e)
-capExp bor go (RPeek r e) = RPeek r (capExp bor go e)
-capExp bor go (RPrimU p es) = RPrimU p (List.map (capExp bor go) es)
-capExp bor go e = e
+capExp bor capStmts (RField e i) = RField (capExp bor capStmts e) i
+capExp bor capStmts (RDupE e) = RDupE (capExp bor capStmts e)
+capExp bor capStmts (RFieldV e i) = RFieldV (capExp bor capStmts e) i
+capExp bor capStmts (RGetN e i n) = RGetN (capExp bor capStmts e) i n
+capExp bor capStmts (RFieldU r s e i) = RFieldU r s (capExp bor capStmts e) i
+capExp bor capStmts (RGetNU r s e i n) = RGetNU r s (capExp bor capStmts e) i n
+capExp bor capStmts (RWord r e) = RWord r (capExp bor capStmts e)
+capExp bor capStmts (RGetLabel e l) = RGetLabel (capExp bor capStmts e) l
+capExp bor capStmts (RPrim p es) = RPrim p (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RPrimAt p r es) =
+  RPrimAt p r (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RLam xs fv held (MkCode body)) =
+  RLam
+    xs
+    fv
+    (List.map (capExp bor capStmts) held)
+    (MkCode (lamBody bor fv (capStmts body)))
+capExp bor capStmts (RCall g tr w args) =
+  RCall g tr w (List.map (Owned.mapArg (capExp bor capStmts)) args)
+capExp bor capStmts (RApply f es) =
+  RApply (capExp bor capStmts f) (List.map (capExp bor capStmts) es)
+capExp bor capStmts (RBool c) = RBool (Owned.mapCond (capExp bor capStmts) c)
+capExp bor capStmts (RBox r e) = RBox r (capExp bor capStmts e)
+capExp bor capStmts (RUnbox r e) = RUnbox r (capExp bor capStmts e)
+capExp bor capStmts (RPeek r e) = RPeek r (capExp bor capStmts e)
+capExp bor capStmts (RPrimU p es) = RPrimU p (List.map (capExp bor capStmts) es)
+capExp bor capStmts e = e
 
 capArm : (List RefCount.Statement -> List RefCount.Statement)
        -> RefCount.CaseArm
        -> RefCount.CaseArm
-capArm go (MkCArm t fs fl su pl tk body lv) =
-  MkCArm t fs fl su pl tk (go body) lv
+capArm capStmts (MkCArm t fs fl su pl tk body lv) =
+  MkCArm t fs fl su pl tk (capStmts body) lv
 
 capSt : OrdMap.OrdMap String (List Int)
       -> (List RefCount.Statement -> List RefCount.Statement)
       -> RefCount.Statement
       -> RefCount.Statement
-capSt bor go (CLet x e) = CLet x (capExp bor go e)
-capSt bor go (CSet x e) = CSet x (capExp bor go e)
-capSt bor go (CIf c a b) = CIf (Owned.mapCond (capExp bor go) c) (go a) (go b)
-capSt bor go (CSwitch e arms r) =
-  CSwitch (capExp bor go e) (List.map (capArm go) arms) r
-capSt bor go (CReturn e) = CReturn (capExp bor go e)
-capSt bor go (CInPlace f es) =
-  CInPlace (capExp bor go f) (List.map (capExp bor go) es)
-capSt bor go (CRoomed f es) =
-  CRoomed (capExp bor go f) (List.map (capExp bor go) es)
-capSt bor go (CTail f es) =
-  CTail (capExp bor go f) (List.map (capExp bor go) es)
-capSt bor go (CLoop ps es) = CLoop ps (List.map (capExp bor go) es)
-capSt bor go (CLoopTo t ps es) = CLoopTo t ps (List.map (capExp bor go) es)
-capSt bor go (CJump g w es) = CJump g w (List.map (capExp bor go) es)
-capSt bor go s = s
+capSt bor capStmts (CLet x e) = CLet x (capExp bor capStmts e)
+capSt bor capStmts (CSet x e) = CSet x (capExp bor capStmts e)
+capSt bor capStmts (CIf c a b) =
+  CIf (Owned.mapCond (capExp bor capStmts) c) (capStmts a) (capStmts b)
+capSt bor capStmts (CSwitch e arms r) =
+  CSwitch (capExp bor capStmts e) (List.map (capArm capStmts) arms) r
+capSt bor capStmts (CReturn e) = CReturn (capExp bor capStmts e)
+capSt bor capStmts (CInPlace f es) =
+  CInPlace (capExp bor capStmts f) (List.map (capExp bor capStmts) es)
+capSt bor capStmts (CRoomed f es) =
+  CRoomed (capExp bor capStmts f) (List.map (capExp bor capStmts) es)
+capSt bor capStmts (CTail f es) =
+  CTail (capExp bor capStmts f) (List.map (capExp bor capStmts) es)
+capSt bor capStmts (CLoop ps es) = CLoop ps (List.map (capExp bor capStmts) es)
+capSt bor capStmts (CLoopTo t ps es) =
+  CLoopTo t ps (List.map (capExp bor capStmts) es)
+capSt bor capStmts (CJump g w es) =
+  CJump g w (List.map (capExp bor capStmts) es)
+capSt bor capStmts s = s
 
--- | statements, each lambda's take in them put off
 capStmts : OrdMap.OrdMap String (List Int)
          -> List RefCount.Statement
          -> List RefCount.Statement
 capStmts bor ss = List.map (capSt bor (capStmts bor)) ss
 
 capFun : OrdMap.OrdMap String (List Int) -> RefCount.Fun -> RefCount.Fun
-capFun bor f =
-  { key = f.key
-  , params = f.params
-  , lent = f.lent
-  , entry = capStmts bor f.entry
-  , body = capStmts bor f.body
-  , reprs = f.reprs
-  , ret = f.ret
-  , wrapper = f.wrapper
-  }
+capFun bor f = { f | entry = capStmts bor f.entry, body = capStmts bor f.body }
 
--- | a definition of the C backend's, each lambda's take in it put off,
--- | the parameters lent to each function as `bor` says
 capturesDef : OrdMap.OrdMap String (List Int) -> RefCount.Def -> RefCount.Def
 capturesDef bor (DFun f) = DFun (capFun bor f)
 capturesDef bor (DVal key ss reprs) = DVal key (capStmts bor ss) reprs

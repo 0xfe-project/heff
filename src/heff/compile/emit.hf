@@ -1,6 +1,5 @@
--- The IR (`heff.compile.lower`) to JavaScript, an ES module.  Emitting is
--- all this does -- what is erased, inlined, dropped or called at once
--- was decided before.
+-- The IR to JavaScript, an ES module.  Emitting is all this does: what is
+-- erased, inlined, dropped or called at once was decided before.
 --
 --   tag      T a b    ~>  { $: "T", a: [a, b] }
 --   record   { l = e } ~> { l: e }
@@ -9,9 +8,6 @@
 --            where it is passed on, `name$c`, its curried form)
 --   a definition that is not a function  ~>  a constant, or (if
 --            computing it may fail) computed once, when first used
---
--- Arguments are evaluated before the call (call-by-value); the
--- interpreter is lazy.
 
 module heff.compile.emit
 
@@ -26,6 +22,7 @@ import heff.compile.lower as Lower
 import heff.elab.primitive
 import heff.compile.prims as Prims
 import heff.compile.simplify as Simplify
+import heff.compile.worker as Worker
 import std.ordmap as OrdMap
 
 type Output = { source : String, errors : List String }
@@ -35,42 +32,9 @@ type Export = { name : String, key : String }
 mkExport : String -> String -> Export
 mkExport name key = { name = name, key = key }
 
-catMaybesL : {a : Type} -> List (Maybe a) -> List a
-catMaybesL [] = Nil
-catMaybesL (Just x :: xs) = x :: catMaybesL xs
-catMaybesL (Nothing :: xs) = catMaybesL xs
-
-elemStr : String -> List String -> Bool
-elemStr x xs = List.elem x xs
-
-nubGo : List String -> List String -> List String
-nubGo seen [] = Nil
-nubGo seen (x :: xs) =
-  if elemStr x seen then nubGo seen xs else x :: nubGo (x :: seen) xs
-
-nubStr : List String -> List String
-nubStr xs = nubGo Nil xs
-
-unsnocCons : {a : Type} -> a -> Pair (List a) a -> Pair (List a) a
-unsnocCons y (MkPair ini lst) = MkPair (y :: ini) lst
-
-unsnocGo : {a : Type} -> List a -> a -> Pair (List a) a
-unsnocGo [] y = MkPair Nil y
-unsnocGo (z :: rest) y = unsnocCons y (unsnocGo rest z)
-
--- | the list but its last element, and that element
-unsnocE : {a : Type} -> List a -> Maybe (Pair (List a) a)
-unsnocE [] = Nothing
-unsnocE (x :: rest) = Just (unsnocGo rest x)
-
--- Names
---------------------------------------------------------------------------------
-
 hexDigitOf : Int -> String
 hexDigitOf d = strSlice "0123456789abcdef" d (d + 1)
 
--- (a byte not ASCII's as a JavaScript string writes it, `\xc3`: the
--- code unit of it the byte string has)
 escAt : String -> Int -> String
 escAt s i =
   if byteAt s i == 34 then "\\\""
@@ -82,14 +46,13 @@ escAt s i =
   then "\\x" ^ hexDigitOf (byteAt s i / 16) ^ hexDigitOf (byteAt s i % 16)
   else strSlice s i (i + 1)
 
-quoteGo : String -> Int -> String -> String
-quoteGo s i acc =
-  if i >= strLength s then acc else quoteGo s (i + 1) (acc ^ escAt s i)
+quoted : String -> Int -> String -> String
+quoted s i acc =
+  if i >= strLength s then acc else quoted s (i + 1) (acc ^ escAt s i)
 
 quoteString : String -> String
-quoteString s = "\"" ^ quoteGo s 0 "" ^ "\""
+quoteString s = "\"" ^ quoted s 0 "" ^ "\""
 
--- (an operator's characters as words, for the languages compiled to)
 wordOf : Int -> Maybe String
 wordOf c =
   if c == 43 then Just "plus"
@@ -114,22 +77,20 @@ wordOf c =
   else if c == 92 then Just "backslash"
   else Nothing
 
-operatorGo : String -> Int -> List String -> Maybe (List String)
-operatorGo x i acc =
+operatorWords : String -> Int -> List String -> Maybe (List String)
+operatorWords x i acc =
   if i >= strLength x then Just (List.reverse acc)
   else case wordOf (byteAt x i) of
-    Just w -> operatorGo x (i + 1) (w :: acc)
+    Just w -> operatorWords x (i + 1) (w :: acc)
     Nothing -> Nothing
 
 operatorDone : Maybe (List String) -> Maybe String
 operatorDone (Just ws) = Just ("op_" ^ joinWith "_" ws)
 operatorDone Nothing = Nothing
 
--- | an operator's name as a word: `+` is `op_plus`, `<=` `op_lt_eq`;
--- | nothing for a name that is not an operator
 operatorName : String -> Maybe String
 operatorName x =
-  if strEq x "" then Nothing else operatorDone (operatorGo x 0 Nil)
+  if strEq x "" then Nothing else operatorDone (operatorWords x 0 Nil)
 
 lastDotFrom : String -> Int -> Maybe Int
 lastDotFrom s i =
@@ -143,8 +104,6 @@ spellAt k (Just i) = case operatorName (strSlice k (i + 1) (strLength k)) of
   Nothing -> fromMaybe k (operatorName k)
 spellAt k Nothing = fromMaybe k (operatorName k)
 
--- | a name, or a key (`module.name`), with its name spelt out if it is
--- | an operator: `prelude.+` is `prelude.op_plus`
 spellOperator : String -> String
 spellOperator k = spellAt k (lastDotFrom k (strLength k - 1))
 
@@ -249,7 +208,7 @@ safeChars x i acc =
 
 safeRes : String -> String
 safeRes s =
-  if elemStr s reserved || (48 <= byteAt s 0 && byteAt s 0 <= 57) then "_" ^ s
+  if List.elem s reserved || (48 <= byteAt s 0 && byteAt s 0 <= 57) then "_" ^ s
   else s
 
 safeFrom : String -> String
@@ -266,71 +225,29 @@ isIdent x = not (strEq x "") && strEq (safe x) x
 propName : String -> String
 propName x = if isIdent x then x else quoteString x
 
--- | the short name of a key (`co.bind` is `bind`)
 shortName : String -> String
 shortName k = fromMaybe k (List.last (split "." k))
 
--- Globals
---------------------------------------------------------------------------------
-
--- | how a definition is reached: its name, how many parameters it takes
--- | at once, whether it is computed when first used, and whether a call
--- | of it may give back a bounce (see Tail calls)
 type GInfo = { js : String, arity : Int, lazy : Bool, bounce : Bool }
 
--- | a global as a value
 ref : OrdMap.OrdMap String GInfo -> String -> String
 ref gs k = case OrdMap.lookup gs k of
   Just i ->
     if i.arity >= 2 then i.js ^ "$c" else if i.lazy then i.js ^ "()" else i.js
   Nothing -> "undefined"
 
--- | the globals a definition uses as values (not called at once)
 valueRefs : Imperative.Def -> List String
 valueRefs d =
-  catMaybesL
-    (List.map
-       (\p -> case p of
-        PartVal (SGlobal g) -> Just g
-        _ -> Nothing)
-       (Imperative.partsOf d))
+  List.mapMaybe
+    (\p -> case p of
+     PartVal (SGlobal g) -> Just g
+     _ -> Nothing)
+    (Imperative.partsOf d)
 
--- Tail calls
---------------------------------------------------------------------------------
-
--- JavaScript has no tail calls, and a computation (`Co`) is all of them:
--- each step calls the rest last, so a loop of operations a handler of
--- the language handles is a stack as deep as the loop is long.  So a
--- call of an unknown function last (an application) counts itself, in
--- `$dep`, and every so often, instead of calling, gives back a bounce
--- (`$Bnc`: the function and its argument): the stack is let go of, to
--- where the call's value was asked for, which -- a call not last,
--- `$tr(f(x))` -- makes the call then, and again while it is given a
--- bounce.  A known definition called last is not counted: definitions
--- are sequential, so a chain of them always ends -- unless in a call of
--- an unknown function, which counts.  A definition that may give back
--- a bounce (`bounce`) is one that calls an unknown function last, or
--- such a definition.  (Where JavaScript calls a function of the
--- program -- the runtime, a provider, a module's user -- `$tr` and
--- `$ext` stand between.)
-
--- (which definitions may: heff.compile.facts's `bounce`)
-
--- Scope
---------------------------------------------------------------------------------
-
--- | a function that is a loop: its parameters (`x$`)
 type Self = { key : String, params : List String }
 
--- | precedences: 0 an arrow or a conditional, 1 a binary operation, 2 a
--- | unary one, 3 anything that can be called or projected
 type Code = { code : String, prec : Int }
 
--- | the names in scope: the JavaScript name of each variable, and every
--- | name taken; and, in a function that is a loop, the function (where
--- | a call of it is last, it goes round again)
--- | (`inl`: the names whose one use computes them, by their code: see
--- | `inlined`)
 type Env =
   { gs : OrdMap.OrdMap String GInfo
   , names : OrdMap.OrdMap String String
@@ -340,38 +257,25 @@ type Env =
   }
 
 noSelf : Env -> Env
-noSelf env =
-  { gs = env.gs
-  , names = env.names
-  , used = env.used
-  , self = Nothing
-  , inl = env.inl
-  }
+noSelf env = { env | self = Nothing }
 
 withSelf : Maybe Self -> Env -> Env
-withSelf s env =
-  { gs = env.gs, names = env.names, used = env.used, self = s, inl = env.inl }
+withSelf s env = { env | self = s }
 
 bound : String -> String -> Env -> Env
 bound x v env =
-  { gs = env.gs
-  , names = OrdMap.insert env.names x v
+  { env
+  | names = OrdMap.insert env.names x v
   , used = OrdMap.insert env.used v MkUnit
-  , self = env.self
-  , inl = env.inl
   }
 
 type BoundN = { js : String, env : Env }
 
 bindFrom : Env -> String -> String -> Int -> BoundN
 bindFrom env x base i =
-  if OrdMap.member
-       env.used
-       (if i == 0 then base else base ^ debug i)
-  then bindFrom env x base (i + 1)
-  else { js = if i == 0 then base else base ^ debug i
-       , env = bound x (if i == 0 then base else base ^ debug i) env
-       }
+  let js : String = if i == 0 then base else base ^ debug i
+  in if OrdMap.member env.used js then bindFrom env x base (i + 1)
+  else { js = js, env = bound x js env }
 
 bindName : Env -> String -> BoundN
 bindName env x = bindFrom env x (safe (IR.baseOf x)) 0
@@ -394,17 +298,14 @@ indent n = joinWith "" (List.replicate n "  ")
 atLeast : Int -> Code -> String
 atLeast p c = if c.prec < p then "(" ^ c.code ^ ")" else c.code
 
-p3 : String -> Code
-p3 code = { code = code, prec = 3 }
+callable : String -> Code
+callable code = { code = code, prec = 3 }
 
 codeOfC : Code -> String
 codeOfC c = c.code
 
--- | a primitive given all its arguments: an operator where JavaScript
--- | has one, else its function
--- (an additive operator binds at 1, a multiplicative one at 2: both
--- left-associative, so the right operand is one tighter -- `(a - b) * c`
--- and `a / (b * c)` keep their parentheses)
+-- both left-associative, so the right operand is one tighter: `(a - b) * c`
+-- and `a / (b * c)` keep their parentheses
 primBin : String -> Code -> Code -> Code
 primBin op a b =
   if strEq op "*" || strEq op "/"
@@ -417,9 +318,9 @@ primTest op a b =
 
 primDefault : Prim -> List Code -> Code
 primDefault p args =
-  p3 ("$" ^ primName p ^ "(" ^ joinWith ", " (List.map codeOfC args) ^ ")")
+  callable
+    ("$" ^ primName p ^ "(" ^ joinWith ", " (List.map codeOfC args) ^ ")")
 
--- | the primitives JavaScript has an operator for, given both arguments
 primOp : Prim -> Maybe (Code -> Code -> Code)
 primOp IntAdd = Just (primBin "+")
 primOp IntSub = Just (primBin "-")
@@ -439,10 +340,10 @@ primOp FloatLt = Just (primTest "<")
 primOp FloatLe = Just (primTest "<=")
 primOp _ = Nothing
 
--- | the ones written another way, given their argument
 primUnary : Prim -> Maybe (Code -> Code)
-primUnary IntShow = Just (\a -> p3 (atLeast 3 a ^ ".toString()"))
-primUnary StrLength = Just (\a -> p3 ("BigInt(" ^ atLeast 3 a ^ ".length)"))
+primUnary IntShow = Just (\a -> callable (atLeast 3 a ^ ".toString()"))
+primUnary StrLength =
+  Just (\a -> callable ("BigInt(" ^ atLeast 3 a ^ ".length)"))
 primUnary _ = Nothing
 
 primCall : Prim -> List Code -> Code
@@ -454,27 +355,17 @@ primCall p args@[a] = case primUnary p of
   Nothing -> primDefault p args
 primCall p args = primDefault p args
 
--- | heff.compile.trmc's: a hole, and a cell's field set where its index
--- | is known, written as JavaScript writes them
 cellPrim : Prim -> List Imperative.Val -> Bool
 cellPrim Hole [] = True
 cellPrim SetField [_, SInt _, _] = True
 cellPrim _ _ = False
 
--- | whether `primCall` calls the primitive's function, `$p(...)`
 callsHelper : Prim -> List Imperative.Val -> Bool
 callsHelper p args@[_, SInt _, _] = not (cellPrim p args)
 callsHelper p [_, _] = maybe True (\_ -> False) (primOp p)
 callsHelper p [_] = maybe True (\_ -> False) (primUnary p)
 callsHelper p args = not (cellPrim p args)
 
--- Conditions
---------------------------------------------------------------------------------
-
--- A condition (heff.compile.imperative's `Pred`) as JavaScript writes it: `&&`,
--- `||`, `?:` and `!` of comparisons, a `Bool` looked at by its tag, and a
--- binding inside it an assignment, `(x = a, p)`, `x` declared before the
--- statement the condition is in.
 data JPred
   = JTrue
   | JFalse
@@ -483,8 +374,6 @@ data JPred
   | JIf JPred JPred JPred
   | JSeq String String JPred
 
--- | a condition's code and how tightly it binds: 0 a conditional, 1 `||`,
--- | 2 `&&`, 3 a comparison, 4 `!` or an atom
 type CondCode = { code : String, prec : Int }
 
 condAtLeast : Int -> CondCode -> String
@@ -527,8 +416,7 @@ condCode (JIf c t e) =
   , prec = 0
   }
 
--- | the names a condition binds, to be declared before it (a name two
--- | arms each bind is one variable: the scopes do not overlap)
+-- a name two arms each bind is one variable: the scopes do not overlap
 seqsOf : JPred -> List String
 seqsOf (JSeq x _ q) = x :: seqsOf q
 seqsOf (JNot q) = seqsOf q
@@ -537,16 +425,15 @@ seqsOf p = Nil
 
 letDeclarations : Int -> List String -> List String
 letDeclarations ind [] = Nil
-letDeclarations ind xs = [indent ind ^ "let " ^ joinWith ", " (nubStr xs) ^ ";"]
+letDeclarations ind xs =
+  [indent ind ^ "let " ^ joinWith ", " (List.unique xs) ^ ";"]
 
--- (a fixed-width type's comparison, its values numbers or BigInts)
 fixedRel : Fixed.FixedOp -> Maybe String
 fixedRel OpEq = Just "==="
 fixedRel OpLt = Just "<"
 fixedRel OpLe = Just "<="
 fixedRel _ = Nothing
 
--- | the comparisons JavaScript has an operator for
 primRel : Prim -> Maybe String
 primRel IntEq = Just "==="
 primRel StrEq = Just "==="
@@ -562,35 +449,20 @@ primRel RuneLe = Just "<="
 primRel (OfFixed _ op) = fixedRel op
 primRel p = Nothing
 
--- | a `Bool` from a condition
 boolCode : JPred -> Code
-boolCode JTrue = p3 "$T"
-boolCode JFalse = p3 "$F"
+boolCode JTrue = callable "$T"
+boolCode JFalse = callable "$F"
 boolCode c = { code = condAtLeast 1 (condCode c) ^ " ? $T : $F", prec = 0 }
 
--- (a name made a variable that something after it may not take)
 using : Env -> String -> Env
-using env x =
-  { gs = env.gs
-  , names = env.names
-  , used = OrdMap.insert env.used x MkUnit
-  , self = env.self
-  , inl = env.inl
-  }
+using env x = { env | used = OrdMap.insert env.used x MkUnit }
 
 usingAll : Env -> List String -> Env
 usingAll env xs = List.foldl using env xs
 
--- Values
---------------------------------------------------------------------------------
-
--- | statements' lines, and the names after them
 type Printed = { lines : List String, env : Env }
 
--- | the printer's judgments, knotted: a value, a step not last, a
--- | condition, a body (an expression or a block), what is last,
--- | statements
-type JK =
+type Printer =
   { val : Env -> Int -> Imperative.Val -> Code
   , op : Env -> Int -> Imperative.Comp -> Code
   , cond : Env -> Int -> Imperative.Cond -> JPred
@@ -609,19 +481,17 @@ projSuffix l = if isIdent l then "." ^ l else "[" ^ quoteString l ^ "]"
 
 intCode : String -> Code
 intCode s =
-  if startsWith "-" s then { code = s ^ "n", prec = 2 } else p3 (s ^ "n")
+  if startsWith "-" s then { code = s ^ "n", prec = 2 } else callable (s ^ "n")
 
--- (`2.0` is `2`, a number, not a BigInt)
 floatCode : String -> Code
-floatCode s = if startsWith "-" s then { code = s, prec = 2 } else p3 s
+floatCode s = if startsWith "-" s then { code = s, prec = 2 } else callable s
 
--- | a fixed-width integer: of 64 bits, a BigInt, as an `Int` is; of fewer,
--- | a number
+-- of 64 bits a BigInt, as an `Int` is; of fewer, a number
 fixedCode : Fixed.Fixed -> Int -> Code
 fixedCode w n =
   if Fixed.fixedBits w == 64 then intCode (debug n) else floatCode (debug n)
 
-lamCode : JK -> Int -> Imperative.Tl -> BoundNs -> Code
+lamCode : Printer -> Int -> Imperative.Tl -> BoundNs -> Code
 lamCode r ind t rb =
   { code =
       joinWith "" (List.map (\p -> "(" ^ p ^ ") => ") rb.js)
@@ -629,11 +499,10 @@ lamCode r ind t rb =
   , prec = 0
   }
 
-fieldCode : JK -> Env -> Int -> Pair String Imperative.Val -> String
+fieldCode : Printer -> Env -> Int -> Pair String Imperative.Val -> String
 fieldCode r env ind (MkPair l v) = propName l ^ ": " ^ (r.val env ind v).code
 
--- (a `cellPrim`'s: a hole, a field set)
-cellVal : JK -> Env -> Int -> List Imperative.Val -> Code
+cellVal : Printer -> Env -> Int -> List Imperative.Val -> Code
 cellVal r env ind [d, SInt k, v] =
   { code =
       atLeast 3 (r.val env ind d)
@@ -643,108 +512,96 @@ cellVal r env ind [d, SInt k, v] =
       ^ codeOfC (r.val env ind v)
   , prec = 0
   }
-cellVal r env ind args = p3 "undefined"
+cellVal r env ind args = callable "undefined"
 
--- (a primitive given all its arguments; heff.compile.trmc's written as
--- JavaScript writes them)
-primVal : JK -> Env -> Int -> Prim -> List Imperative.Val -> Code
+primVal : Printer -> Env -> Int -> Prim -> List Imperative.Val -> Code
 primVal r env ind p args =
   if cellPrim p args then cellVal r env ind args
   else primCall p (List.map (r.val env ind) args)
 
-valGo : JK -> Env -> Int -> Imperative.Val -> Code
-valGo r env ind (SVar x) = case OrdMap.lookup env.inl x of
+valCode : Printer -> Env -> Int -> Imperative.Val -> Code
+valCode r env ind (SVar x) = case OrdMap.lookup env.inl x of
   Just c -> c
-  Nothing -> p3 (fromMaybe (safe x) (OrdMap.lookup env.names x))
-valGo r env ind (SGlobal g) = p3 (ref env.gs g)
-valGo r env ind (SInt i) = intCode (debug i)
-valGo r env ind (SFloat x) = floatCode (debug x)
-valGo r env ind (SFixed w n) = fixedCode w n
--- (a `Float32` is a number, rounded to one)
-valGo r env ind (SFloat32 x) = p3 ("Math.fround(" ^ debug x ^ ")")
-valGo r env ind (SStr s) = p3 (quoteString s)
--- (`Bytes`, a `Uint8Array` of them)
-valGo r env ind (SBytes s) =
-  p3
+  Nothing -> callable (fromMaybe (safe x) (OrdMap.lookup env.names x))
+valCode r env ind (SGlobal g) = callable (ref env.gs g)
+valCode r env ind (SInt i) = intCode (debug i)
+valCode r env ind (SFloat x) = floatCode (debug x)
+valCode r env ind (SFixed w n) = fixedCode w n
+valCode r env ind (SFloat32 x) = callable ("Math.fround(" ^ debug x ^ ")")
+valCode r env ind (SStr s) = callable (quoteString s)
+valCode r env ind (SBytes s) =
+  callable
     ("Uint8Array.of("
      ^ joinWith
        ", "
        (List.map (\i -> debug (byteAt s i)) (List.range 0 (strLength s - 1)))
      ^ ")")
-valGo r env ind (SPrimFn p) = p3 ("$" ^ primName p ^ "$c")
-valGo r env ind (SLam xs (MkBlock t)) =
+valCode r env ind (SPrimFn p) = callable ("$" ^ primName p ^ "$c")
+valCode r env ind (SLam xs (MkBlock t)) =
   lamCode r ind t (bindAll (noSelf env) xs)
-valGo r env ind (STag t [] _) =
-  if strEq t "True" then p3 "$T"
-  else if strEq t "False" then p3 "$F"
-  else p3 ("{ $: " ^ quoteString t ^ ", a: [] }")
-valGo r env ind (STag t args _) =
-  p3
+valCode r env ind (STag t [] _) =
+  if strEq t "True" then callable "$T"
+  else if strEq t "False" then callable "$F"
+  else callable ("{ $: " ^ quoteString t ^ ", a: [] }")
+valCode r env ind (STag t args _) =
+  callable
     ("{ $: "
      ^ quoteString t
      ^ ", a: ["
      ^ joinWith ", " (List.map (\a -> (r.val env ind a).code) args)
      ^ "] }")
-valGo r env ind (SRec fs _) =
-  p3 ("{ " ^ joinWith ", " (List.map (\f -> fieldCode r env ind f) fs) ^ " }")
-valGo r env ind (SProj v l _ _) =
-  p3 (atLeast 3 (r.val env ind v) ^ projSuffix l)
-valGo r env ind (SPrim p args) = primVal r env ind p args
+valCode r env ind (SRec fs _) =
+  callable
+    ("{ " ^ joinWith ", " (List.map (\f -> fieldCode r env ind f) fs) ^ " }")
+valCode r env ind (SProj v l _ _) =
+  callable (atLeast 3 (r.val env ind v) ^ projSuffix l)
+valCode r env ind (SPrim p args) = primVal r env ind p args
 
--- Steps
---------------------------------------------------------------------------------
-
--- (a thunk forced: its value kept on it, so that forcing it again does
--- not compute it again -- the language is pure, `f MkUnit` is the same
--- value every time, and what abandons is not kept)
+-- a thunk forced keeps its value on it: the language is pure, `f MkUnit`
+-- is the same value every time, and what abandons is not kept
 isUnitArgs : List Imperative.Val -> Bool
 isUnitArgs [STag t [] _] = strEq t "MkUnit"
 isUnitArgs _ = False
 
-bouncesG : Env -> String -> Bool
-bouncesG env g = case OrdMap.lookup env.gs g of
+bounces : Env -> String -> Bool
+bounces env g = case OrdMap.lookup env.gs g of
   Just i -> i.bounce
   Nothing -> False
 
--- | a call's value, through its bounces
 trCode : String -> String
 trCode c = "$tr(" ^ c ^ ")"
 
 trWhen : Bool -> String -> String
 trWhen b c = if b then trCode c else c
 
--- | a known definition called, as it is (what it gives back may be a
--- | bounce)
-callCode : JK -> Env -> Int -> String -> List Imperative.Val -> String
+callCode : Printer -> Env -> Int -> String -> List Imperative.Val -> String
 callCode r env ind g args =
   callName env g
   ^ "("
   ^ joinWith ", " (List.map (\a -> (r.val env ind a).code) args)
   ^ ")"
 
--- | a function applied to arguments one at a time, each call's value
--- | asked for through its bounces
-applied : JK -> Env -> Int -> Code -> List Imperative.Val -> Code
+applied : Printer -> Env -> Int -> Code -> List Imperative.Val -> Code
 applied r env ind c args =
   List.foldl
-    (\c2 a -> p3 (trCode (atLeast 3 c2 ^ "(" ^ (r.val env ind a).code ^ ")")))
+    (\c2 a ->
+       callable (trCode (atLeast 3 c2 ^ "(" ^ (r.val env ind a).code ^ ")")))
     c
     args
 
--- | a step not last: its value, through any bounces
-opGo : JK -> Env -> Int -> Imperative.Comp -> Code
-opGo r env ind (OSimple v) = r.val env ind v
-opGo r env ind (OCall g args) =
-  if isUnitArgs args then p3 ("$force(" ^ callName env g ^ ")")
-  else p3 (trWhen (bouncesG env g) (callCode r env ind g args))
-opGo r env ind (OApply f args) =
-  if isUnitArgs args then p3 ("$force(" ^ (r.val env ind f).code ^ ")")
+opCode : Printer -> Env -> Int -> Imperative.Comp -> Code
+opCode r env ind (OSimple v) = r.val env ind v
+opCode r env ind (OCall g args) =
+  if isUnitArgs args then callable ("$force(" ^ callName env g ^ ")")
+  else callable (trWhen (bounces env g) (callCode r env ind g args))
+opCode r env ind (OApply f args) =
+  if isUnitArgs args then callable ("$force(" ^ (r.val env ind f).code ^ ")")
   else applied r env ind (r.val env ind f) args
-opGo r env ind (OPrim p args) = primCall p (List.map (r.val env ind) args)
-opGo r env ind OAbandon = p3 "$abandon()"
-opGo r env ind (OBool c) = boolCode (r.cond env ind c)
+opCode r env ind (OPrim p args) = primCall p (List.map (r.val env ind) args)
+opCode r env ind OAbandon = callable "$abandon()"
+opCode r env ind (OBool c) = boolCode (r.cond env ind c)
 
-seqAs : JK
+seqAs : Printer
       -> Env
       -> Int
       -> Imperative.Comp
@@ -753,48 +610,42 @@ seqAs : JK
       -> JPred
 seqAs r env ind o c nb = JSeq nb.js (r.op env ind o).code (r.cond nb.env ind c)
 
--- | the condition, the names it binds chosen
-condGo : JK -> Env -> Int -> Imperative.Cond -> JPred
-condGo r env ind PTrue = JTrue
-condGo r env ind PFalse = JFalse
-condGo r env ind (PRel p a b) =
+condPred : Printer -> Env -> Int -> Imperative.Cond -> JPred
+condPred r env ind PTrue = JTrue
+condPred r env ind PFalse = JFalse
+condPred r env ind (PRel p a b) =
   JRel
     (atLeast 2 (r.val env ind a)
      ^ " "
      ^ fromMaybe "===" (primRel p)
      ^ " "
      ^ atLeast 2 (r.val env ind b))
-condGo r env ind (PBool v) =
+condPred r env ind (PBool v) =
   JRel (atLeast 3 (r.val env ind v) ^ ".$ === \"True\"")
-condGo r env ind (PNot c) = JNot (r.cond env ind c)
-condGo r env ind (PIf a b c) =
+condPred r env ind (PNot c) = JNot (r.cond env ind c)
+condPred r env ind (PIf a b c) =
   JIf (r.cond env ind a) (r.cond env ind b) (r.cond env ind c)
-condGo r env ind (PLet x o c) = seqAs r env ind o c (bindName env x)
+condPred r env ind (PLet x o c) = seqAs r env ind o c (bindName env x)
 
--- (a step and the names its condition binds, declared before it)
 type Stepped = { code : Code, decls : List String }
 
 boolStep : JPred -> Stepped
 boolStep jc = { code = boolCode jc, decls = seqsOf jc }
 
-stepOf : JK -> Env -> Int -> Imperative.Comp -> Stepped
+stepOf : Printer -> Env -> Int -> Imperative.Comp -> Stepped
 stepOf r env ind (OBool c) = boolStep (r.cond env ind c)
 stepOf r env ind o = { code = r.op env ind o, decls = Nil }
 
--- Statements
---------------------------------------------------------------------------------
-
--- | what a match looks at: a name, or a value bound to one first
 type Scrut = { js : String, env : Env, pre : List String }
 
-scrutBound : JK -> Env -> Int -> Imperative.Val -> BoundN -> Scrut
+scrutBound : Printer -> Env -> Int -> Imperative.Val -> BoundN -> Scrut
 scrutBound r env ind v b =
   { js = b.js
   , env = b.env
   , pre = [indent ind ^ "const " ^ b.js ^ " = " ^ (r.val env ind v).code ^ ";"]
   }
 
-scrutOf : JK -> Env -> Int -> Imperative.Val -> Scrut
+scrutOf : Printer -> Env -> Int -> Imperative.Val -> Scrut
 scrutOf r env ind (SVar x) = case OrdMap.lookup env.names x of
   Just js -> { js = js, env = env, pre = Nil }
   Nothing -> scrutBound r env ind (SVar x) (bindName env "s")
@@ -806,14 +657,8 @@ declsOf js ind (v :: rest) i =
   (indent ind ^ "const " ^ v ^ " = " ^ js ^ ".a[" ^ debug i ^ "];")
   :: declsOf js ind rest (i + 1)
 
--- | an arm, laid out: its tag, whether it uses none of the fields it
--- | binds, and its lines -- the body alone if so (arms whose bodies are
--- | the same then share one, under all their labels: a match with a
--- | default copies it into the arm of every tag it stands for), the
--- | whole `case` otherwise
 data ArmJs = MkArmJs String Bool (List String)
 
--- (an arm's label: its tag's, or the default's)
 caseLabel : String -> String
 caseLabel tag =
   if strEq tag IR.defaultTag then "default:"
@@ -844,8 +689,6 @@ armBound sc ind tag lines rb =
              (lines rb.env (ind + 2))
              [indent (ind + 1) ^ "}"])))
 
--- | an arm, its body's lines made by `lines` (an environment, an
--- | indentation) and its parts (whether it names its fields)
 armJs : Scrut
       -> Int
       -> String
@@ -864,14 +707,13 @@ sameKey (Just k) a = case armJsKey a of
   Nothing -> False
 sameKey Nothing a = False
 
--- | the arms, those of one body sharing it (where the first of them was)
-sharedGo : Int -> List ArmJs -> List ArmJs -> List String
-sharedGo ind before [] = Nil
-sharedGo ind before (a@(MkArmJs tag False ls) :: rest) =
-  List.append ls (sharedGo ind (a :: before) rest)
-sharedGo ind before (a@(MkArmJs tag True ls) :: rest) =
+sharedArms : Int -> List ArmJs -> List ArmJs -> List String
+sharedArms ind before [] = Nil
+sharedArms ind before (a@(MkArmJs tag False ls) :: rest) =
+  List.append ls (sharedArms ind (a :: before) rest)
+sharedArms ind before (a@(MkArmJs tag True ls) :: rest) =
   if List.any (\b -> sameKey (armJsKey a) b) before
-  then sharedGo ind (a :: before) rest
+  then sharedArms ind (a :: before) rest
   else List.append
       (List.map
          (\b -> indent (ind + 1) ^ caseLabel (armJsTag b))
@@ -882,10 +724,8 @@ sharedGo ind before (a@(MkArmJs tag True ls) :: rest) =
             ls
             (List.append
                [indent (ind + 1) ^ "}"]
-               (sharedGo ind (a :: before) rest))))
+               (sharedArms ind (a :: before) rest))))
 
--- | a match: `switch` on the tag, the arms, then `inside` (a default)
--- | and `after` (what follows if no arm is taken)
 switchLines : Scrut
             -> Int
             -> List ArmJs
@@ -898,11 +738,9 @@ switchLines sc ind arms inside after =
     (List.append
        [indent ind ^ "switch (" ^ sc.js ^ ".$) {"]
        (List.append
-          (sharedGo ind Nil arms)
+          (sharedArms ind Nil arms)
           (List.append inside ((indent ind ^ "}") :: after))))
 
--- (an `if`, each arm's lines made by `lines`, a constant condition the
--- one arm alone)
 ifLines : Int
         -> JPred
         -> (Int -> List String)
@@ -949,9 +787,7 @@ setStmt ind st x env =
   , env = usingAll env st.decls
   }
 
--- (a match as a statement: each arm's statements, then on; no arm taken,
--- the program fails)
-caseStmt : JK
+caseStmt : Printer
          -> Int
          -> List (Imperative.Arm (List Imperative.St))
          -> Scrut
@@ -981,24 +817,16 @@ caseStmt r ind arms sc =
   , env = sc.env
   }
 
--- (a name computed where it is used, `SOnce`)
 inlined : Env -> String -> Code -> Env
-inlined env x c =
-  { gs = env.gs
-  , names = env.names
-  , used = env.used
-  , self = env.self
-  , inl = OrdMap.insert env.inl x c
-  }
+inlined env x c = { env | inl = OrdMap.insert env.inl x c }
 
--- | a statement's lines, and the names after it
-stmtGo : JK -> Env -> Int -> Imperative.St -> Printed
-stmtGo r env ind (SLet x o) = letStmt ind (stepOf r env ind o) x env
-stmtGo r env ind (SOnce x o) =
+stmtPrinted : Printer -> Env -> Int -> Imperative.St -> Printed
+stmtPrinted r env ind (SLet x o) = letStmt ind (stepOf r env ind o) x env
+stmtPrinted r env ind (SOnce x o) =
   { lines = Nil, env = inlined env x (r.op env ind o) }
-stmtGo r env ind (SDecl x) = declStmt ind (bindName env x)
-stmtGo r env ind (SSet x o) = setStmt ind (stepOf r env ind o) x env
-stmtGo r env ind (SIf c ts fs) =
+stmtPrinted r env ind (SDecl x) = declStmt ind (bindName env x)
+stmtPrinted r env ind (SSet x o) = setStmt ind (stepOf r env ind o) x env
+stmtPrinted r env ind (SIf c ts fs) =
   { lines =
       ifLines
         ind
@@ -1007,12 +835,12 @@ stmtGo r env ind (SIf c ts fs) =
         (\i -> (r.stmts env i fs Nothing).lines)
   , env = usingAll env (seqsOf (r.cond env ind c))
   }
-stmtGo r env ind (SCase v arms) = caseStmt r ind arms (scrutOf r env ind v)
+stmtPrinted r env ind (SCase v arms) = caseStmt r ind arms (scrutOf r env ind v)
 
 stmtsAfter : Printed -> Printed -> Printed
 stmtsAfter a b = { lines = List.append a.lines b.lines, env = b.env }
 
-stmtsThen : JK
+stmtsThen : Printer
           -> Int
           -> List Imperative.St
           -> Maybe Imperative.Tl
@@ -1020,22 +848,18 @@ stmtsThen : JK
           -> Printed
 stmtsThen r ind rest after p = stmtsAfter p (r.stmts p.env ind rest after)
 
-stmtsGo : JK
-        -> Env
-        -> Int
-        -> List Imperative.St
-        -> Maybe Imperative.Tl
-        -> Printed
-stmtsGo r env ind [] after = { lines = Nil, env = env }
-stmtsGo r env ind (st :: rest) after =
-  stmtsThen r ind rest after (stmtGo r env ind st)
+stmtsPrinted : Printer
+             -> Env
+             -> Int
+             -> List Imperative.St
+             -> Maybe Imperative.Tl
+             -> Printed
+stmtsPrinted r env ind [] after = { lines = Nil, env = env }
+stmtsPrinted r env ind (st :: rest) after =
+  stmtsThen r ind rest after (stmtPrinted r env ind st)
 
--- What is last
---------------------------------------------------------------------------------
-
--- (the arguments are of this round's `const`s: assigned one by one)
-again : JK -> Env -> Int -> List Imperative.Val -> List String
-again r env@{ self = Just s } ind args =
+nextRound : Printer -> Env -> Int -> List Imperative.Val -> List String
+nextRound r env@{ self = Just s } ind args =
   [ indent ind
     ^ joinWith
       " "
@@ -1045,23 +869,28 @@ again r env@{ self = Just s } ind args =
          args)
     ^ " continue;"
   ]
-again r env ind args = [indent ind ^ "return $abandon();"]
+nextRound r env ind args = [indent ind ^ "return $abandon();"]
 
--- | the most calls of unknown functions made last, one inside the
--- | other, before the stack is let go of
+-- JavaScript has no tail calls, and a computation (`Co`) is all of them,
+-- so a loop of operations is a stack as deep as the loop is long.  A call
+-- of an unknown function last counts itself in `$dep`, and every so often
+-- gives back a bounce (`$Bnc`, the function and its argument) instead: the
+-- stack is let go of to where the value was asked for (`$tr(f(x))`), which
+-- makes the call then.  A known definition called last is not counted:
+-- definitions are sequential, so a chain of them always ends, unless in a
+-- call of an unknown function, which counts.  Where JavaScript calls a
+-- function of the program, `$tr` and `$ext` stand between.
 bounceDepth : Int
 bounceDepth = 500
 
-atomGo : String -> Int -> Bool
-atomGo c i =
+atomChars : String -> Int -> Bool
+atomChars c i =
   if i >= strLength c then True
-  else (isWordCode (byteAt c i) || byteAt c i == 36) && atomGo c (i + 1)
+  else (isWordCode (byteAt c i) || byteAt c i == 36) && atomChars c (i + 1)
 
--- | code that is a name or a literal: computing it again is nothing
 isAtom : String -> Bool
-isAtom c = not (strEq c "") && atomGo c 0
+isAtom c = not (strEq c "") && atomChars c 0
 
--- | a value as a name: itself if it is one, else a `const`'s
 type Named = { js : String, pre : List String, env : Env }
 
 namedAs : Int -> Code -> BoundN -> Named
@@ -1102,7 +931,6 @@ bounceNamed ind ac f = bounceGive ind f (named f.env ind "a" ac)
 bounceLines : Env -> Int -> Code -> Code -> List String
 bounceLines env ind fc ac = bounceNamed ind ac (named env ind "f" fc)
 
--- | a `Bool` returned: the condition, as a value
 returnCond : Int -> JPred -> List String
 returnCond ind JTrue = [indent ind ^ "return $T;"]
 returnCond ind JFalse = [indent ind ^ "return $F;"]
@@ -1111,18 +939,16 @@ returnCond ind c =
     (letDeclarations ind (seqsOf c))
     [indent ind ^ "return " ^ condAtLeast 1 (condCode c) ^ " ? $T : $F;"]
 
--- | a value returned: an unknown function's, called last, counted (and,
--- | every so often, a bounce instead); a known definition's, called
--- | last, not counted, its bounce handed on
-returnLines : JK -> Env -> Int -> Imperative.Comp -> List String
+returnLines : Printer -> Env -> Int -> Imperative.Comp -> List String
 returnLines r env ind (OApply f args) =
-  if isUnitArgs args then bounceLines env ind (p3 "$force") (r.val env ind f)
-  else case unsnocE args of
-    Just (MkPair ini a) ->
+  if isUnitArgs args
+  then bounceLines env ind (callable "$force") (r.val env ind f)
+  else case List.last args of
+    Just a ->
       bounceLines
         env
         ind
-        (applied r env ind (r.val env ind f) ini)
+        (applied r env ind (r.val env ind f) (fromMaybe Nil (List.init args)))
         (r.val env ind a)
     Nothing -> [indent ind ^ "return " ^ (r.val env ind f).code ^ ";"]
 returnLines r env ind o@(OCall g args) =
@@ -1132,10 +958,10 @@ returnLines r env ind o@(OCall g args) =
 returnLines r env ind (OBool c) = returnCond ind (r.cond env ind c)
 returnLines r env ind o = [indent ind ^ "return " ^ (r.op env ind o).code ^ ";"]
 
-tailAfter : JK -> Int -> Imperative.Tl -> Printed -> List String
+tailAfter : Printer -> Int -> Imperative.Tl -> Printed -> List String
 tailAfter r ind t p = List.append p.lines (r.tail p.env ind t)
 
-caseTail : JK
+caseTail : Printer
          -> Int
          -> List (Imperative.Arm Imperative.Tl)
          -> Scrut
@@ -1152,52 +978,45 @@ caseTail r ind arms sc =
     Nil
     [indent ind ^ "return $nomatch(" ^ sc.js ^ ");"]
 
--- | what is last: returned, or, in a loop, the next round
-tailGo : JK -> Env -> Int -> Imperative.Tl -> List String
-tailGo r env ind (TSeq ss t) = tailAfter r ind t (r.stmts env ind ss (Just t))
-tailGo r env ind (TReturn o) = returnLines r env ind o
-tailGo r env ind (TLoop args) = again r env ind args
-tailGo r env ind (TIf c t f) =
+tailLines : Printer -> Env -> Int -> Imperative.Tl -> List String
+tailLines r env ind (TSeq ss t) =
+  tailAfter r ind t (r.stmts env ind ss (Just t))
+tailLines r env ind (TReturn o) = returnLines r env ind o
+tailLines r env ind (TLoop args) = nextRound r env ind args
+tailLines r env ind (TIf c t f) =
   ifLines ind (r.cond env ind c) (\i -> r.tail env i t) (\i -> r.tail env i f)
-tailGo r env ind (TCase v arms) = caseTail r ind arms (scrutOf r env ind v)
+tailLines r env ind (TCase v arms) = caseTail r ind arms (scrutOf r env ind v)
 
 bodyCode : String -> String
 bodyCode c = if strEq (strSlice c 0 1) "{" then "(" ^ c ^ ")" else c
 
--- (a step returned that is an expression's worth: not an unknown
--- function's call, counted, nor a known one's that may bounce, nor a
--- condition's `Bool`)
 exprBody : Env -> Imperative.Comp -> Bool
 exprBody env (OApply _ _) = False
-exprBody env (OCall g _) = not (bouncesG env g)
+exprBody env (OCall g _) = not (bounces env g)
 exprBody env (OBool _) = False
 exprBody env o = True
 
-blockOf : JK -> Env -> Int -> Imperative.Tl -> String
+blockOf : Printer -> Env -> Int -> Imperative.Tl -> String
 blockOf r env ind t =
   "{\n" ^ joinWith "\n" (r.tail env (ind + 1) t) ^ "\n" ^ indent ind ^ "}"
 
--- | a function's body: an expression, or a block if it does more
-bodyGo : JK -> Env -> Int -> Imperative.Tl -> String
-bodyGo r env ind t@(TReturn o) =
+bodyText : Printer -> Env -> Int -> Imperative.Tl -> String
+bodyText r env ind t@(TReturn o) =
   if exprBody env o then bodyCode (r.op env ind o).code else blockOf r env ind t
-bodyGo r env ind t = blockOf r env ind t
+bodyText r env ind t = blockOf r env ind t
 
-jk : JK
-jk =
-  { val = \env ind v -> valGo jk env ind v
-  , op = \env ind o -> opGo jk env ind o
-  , cond = \env ind c -> condGo jk env ind c
-  , body = \env ind t -> bodyGo jk env ind t
-  , tail = \env ind t -> tailGo jk env ind t
-  , stmts = \env ind ss after -> stmtsGo jk env ind ss after
+printer : Printer
+printer =
+  { val = \env ind v -> valCode printer env ind v
+  , op = \env ind o -> opCode printer env ind o
+  , cond = \env ind c -> condPred printer env ind c
+  , body = \env ind t -> bodyText printer env ind t
+  , tail = \env ind t -> tailLines printer env ind t
+  , stmts = \env ind ss after -> stmtsPrinted printer env ind ss after
   }
 
--- Definitions
---------------------------------------------------------------------------------
-
-env0Of : OrdMap.OrdMap String GInfo -> OrdMap.OrdMap String Unit -> Env
-env0Of gs met =
+startEnv : OrdMap.OrdMap String GInfo -> OrdMap.OrdMap String Unit -> Env
+startEnv gs met =
   { gs = gs
   , names = OrdMap.empty
   , used = met
@@ -1205,8 +1024,6 @@ env0Of gs met =
   , inl = OrdMap.empty
   }
 
--- where a function of several parameters is used as a value, it needs
--- its curried form
 wrapper : OrdMap.OrdMap String Unit
         -> String
         -> GInfo
@@ -1225,7 +1042,6 @@ wrapper curried key i js =
        ]
   else Nil
 
--- | whether it goes round again somewhere (heff.compile.imperative's `TLoop`)
 loops : Imperative.Tl -> Bool
 loops (TSeq _ t) = loops t
 loops (TLoop _) = True
@@ -1237,8 +1053,6 @@ loops (TCase _ arms) =
     arms
 loops t = False
 
--- (a loop; its parameters `x$`, each round's own `const`, which what it
--- closes over keeps)
 looped : String -> GInfo -> Imperative.Tl -> BoundNs -> List String
 looped key i t r =
   List.append
@@ -1261,7 +1075,7 @@ looped key i t r =
          ^ ";"
        ]
        (List.append
-          (jk.tail
+          (printer.tail
              (withSelf
                 (Just { key = key, params = List.map (\x -> x ^ "$") r.js })
                 r.env)
@@ -1278,17 +1092,14 @@ defFun key i t r =
          ^ " = ("
          ^ joinWith ", " r.js
          ^ ") => "
-         ^ jk.body r.env 0 t
+         ^ printer.body r.env 0 t
          ^ ";"
        ]
 
--- (a value computed at once: an expression; else in a block, called)
 eagerCode : Env -> Imperative.Tl -> String
-eagerCode env (TReturn o) = (jk.op env 0 o).code
-eagerCode env t = "(() => " ^ blockOf jk env 0 t ^ ")()"
+eagerCode env (TReturn o) = (printer.op env 0 o).code
+eagerCode env t = "(() => " ^ blockOf printer env 0 t ^ ")()"
 
--- | a definition's lines -- its curried form apart, which is the
--- | program's to say (`wrapper`) -- and its parameters' names
 type DefCode = { lines : List String, params : List String }
 
 defFunCode : String -> GInfo -> Imperative.Tl -> BoundNs -> DefCode
@@ -1301,7 +1112,7 @@ defCodeOf : OrdMap.OrdMap String GInfo
           -> GInfo
           -> DefCode
 defCodeOf gs met key (DefFun xs (MkBlock t)) i =
-  defFunCode key i t (bindAll (env0Of gs met) xs)
+  defFunCode key i t (bindAll (startEnv gs met) xs)
 defCodeOf gs met key (DefVal (MkBlock t)) i =
   { lines =
       if i.lazy
@@ -1309,27 +1120,21 @@ defCodeOf gs met key (DefVal (MkBlock t)) i =
            , "const "
              ^ i.js
              ^ " = $lazy(() => "
-             ^ jk.body (env0Of gs met) 0 t
+             ^ printer.body (startEnv gs met) 0 t
              ^ ");"
            ]
-      else ["", "const " ^ i.js ^ " = " ^ eagerCode (env0Of gs met) t ^ ";"]
+      else ["", "const " ^ i.js ^ " = " ^ eagerCode (startEnv gs met) t ^ ";"]
   , params = Nil
   }
-
--- Programs
---------------------------------------------------------------------------------
 
 whenHas : String -> String -> String -> Maybe String
 whenHas code k line = if contains k code then Just line else Nothing
 
--- | the helpers a String crosses to the host and back by, each its name
--- | and its line: a
--- | String is a JavaScript string each of whose code units is one of its
--- | bytes; the host's text is its UTF-8 (what is not UTF-8 U+FFFD, and
--- | a surrogate not in a pair, as `TextDecoder` and `TextEncoder` have
--- | it, a BOM kept), text that is ASCII as it is, and the host's bytes
--- | are its bytes -- by `Buffer` where there is one (Node.js), else by
--- | the web's encoders
+-- a String is a JavaScript string each code unit of which is one of its
+-- bytes; the host's text is its UTF-8 (what is not UTF-8 U+FFFD, a lone
+-- surrogate as `TextDecoder` and `TextEncoder` have it, a BOM kept), ASCII
+-- as it is, the host's bytes its bytes: by `Buffer` where there is one
+-- (Node.js), else by the web's encoders
 strHelpers : List (Pair String String)
 strHelpers =
   [ MkPair
@@ -1349,41 +1154,29 @@ strHelpers =
 strHelperIn : String -> Pair String String -> Maybe String
 strHelperIn text (MkPair k line) = whenHas text k line
 
--- | the string helpers `text` uses
 strHelpersIn : String -> List String
-strHelpersIn text = catMaybesL (List.map (\h -> strHelperIn text h) strHelpers)
+strHelpersIn text = List.mapMaybe (\h -> strHelperIn text h) strHelpers
 
--- | bounces (see Tail calls): how many calls last were made since the
--- | last one, a bounce, and a value asked for through them
 trampolineStr : String
 trampolineStr =
   "let $dep = 0; function $Bnc(f, a) { this.f = f; this.a = a; } const $trs = (r) => { do { $dep = 0; r = r.f(r.a); } while (r instanceof $Bnc); return r; }; const $tr = (r) => r instanceof $Bnc ? $trs(r) : r;"
 
--- | fuel (heff.compile.fuel): what is left of it, counted down by each
--- | tick, and how many limits are set (none: as good as endless); out of
--- | it under a limit, the computation is stopped, thrown out of, as a
--- | failure is, `heff:fuel`, for the limit to catch (std.fuel's)
 fuelStr : String
 fuelStr =
   "let $fuel = Infinity, $fuelOn = 0; const $fuelOut = () => { if ($fuelOn === 0) { $fuel = Infinity; return; } $fuel = 0; throw new Error(\"heff:fuel\"); };"
 
--- | a value of the program given to JavaScript: a function's value is
--- | asked for through its bounces, and so are a record's functions' (a
--- | `Bytes`, a `Uint8Array`, is no record, nor an array of numbers, a
--- | `Float64Array`)
 extStr : String
 extStr =
   "const $ext = (v) => typeof v === \"function\" ? (x) => $ext($tr(v(x))) : v !== null && typeof v === \"object\" && !Array.isArray(v) && !ArrayBuffer.isView(v) && !(\"$\" in v) ? Object.fromEntries(Object.entries(v).map(([l, x]) => [l, $ext(x)])) : v;"
 
--- | what the code uses of the runtime
 runtime : String -> List String
 runtime code =
   List.append
-    (catMaybesL
+    (List.mapMaybe
+       (\m -> m)
        [ if List.any (\k -> contains k code) ["$tr(", "$Bnc", "$force", "$lazy"]
        then Just trampolineStr
        else Nothing
-       -- (either may be used without the other)
        , if contains "$T" code || contains "$F" code
        then Just
            "const $T = { $: \"True\", a: [] }, $F = { $: \"False\", a: [] };"
@@ -1413,22 +1206,21 @@ type Uncurried = { params : List String, body : String }
 uncurryDone : List String -> String -> Uncurried
 uncurryDone ps s = { params = List.reverse ps, body = s }
 
-uncurryGo : List String -> String -> Uncurried
-uncurryGo ps s =
+uncurried : List String -> String -> Uncurried
+uncurried ps s =
   if startsWith "(" s
   then case indexOf ") => " (strSlice s 1 (strLength s)) 0 of
     Just i ->
       if isIdent (strSlice (strSlice s 1 (strLength s)) 0 i)
-      then uncurryGo
+      then uncurried
           (strSlice (strSlice s 1 (strLength s)) 0 i :: ps)
           (strSlice (strSlice s 1 (strLength s)) (i + 5) (strLength s - 1))
       else uncurryDone ps s
     Nothing -> uncurryDone ps s
   else uncurryDone ps s
 
--- | `(a) => (b) => body` as its parameters and body
 uncurryJs : String -> Uncurried
-uncurryJs js = uncurryGo Nil js
+uncurryJs js = uncurried Nil js
 
 primCalled : OrdMap.OrdMap String Unit
            -> Prim
@@ -1438,8 +1230,6 @@ primCalled m p args =
   if callsHelper p args then OrdMap.insert m ("$" ^ primName p ^ "(") MkUnit
   else m
 
--- | the primitives the code uses, as it writes them: `$p(` (given all
--- | its arguments) and `$p$c` (curried)
 primUses : OrdMap.OrdMap String Unit
          -> Imperative.Part
          -> OrdMap.OrdMap String Unit
@@ -1476,7 +1266,6 @@ primHelperU uses p u =
           ]
      else Nil)
 
--- (whether the code uses the primitive of the name)
 primUsed : OrdMap.OrdMap String Unit -> String -> Bool
 primUsed uses p =
   OrdMap.member uses ("$" ^ p ^ "(") || OrdMap.member uses ("$" ^ p ^ "$c")
@@ -1487,7 +1276,6 @@ primHelperOne uses p =
   then primHelperU uses (primName p) (uncurryJs (Prims.primJs p))
   else Nil
 
--- (the helpers of those of the primitives `uses` has)
 primHelpersOf : OrdMap.OrdMap String Unit -> List String
 primHelpersOf uses =
   List.concatMap
@@ -1499,7 +1287,6 @@ type Emitted = { lines : List String, globals : OrdMap.OrdMap String GInfo }
 shortsOf : List String -> List String
 shortsOf keys = List.map (\k -> safe (shortName k)) keys
 
--- names: the short one, unless two definitions share it
 jsPick : List String -> String -> String -> String
 jsPick shorts key s =
   if List.length (List.keepIf (\t -> strEq t s) shorts) > 1 then safe key else s
@@ -1541,21 +1328,6 @@ infoAll : List String
 infoAll shorts facts keys =
   List.foldl (\acc k -> infoOne shorts facts acc k) OrdMap.empty keys
 
--- The backend's cache: a definition's JavaScript as it keeps it
---------------------------------------------------------------------------------
-
--- A definition's JavaScript depends on the definition alone -- as both
--- backends are given it (heff.compile.lower's `shared`), its variables
--- named again from 0 -- and on what is known of itself and of the
--- globals it mentions (their names, arities, whether lazy, whether their
--- calls may bounce): a local is named past the names of those alone, not
--- of every global (`namesIn`).  The cache
--- (heff.build.backcache) keeps it by a hash of those (`jsVer`), with what
--- the program wants of it: its parameters' names, for its curried form;
--- the globals it uses as values, which have one; the primitives it uses,
--- which have helpers.
-
--- | a definition's JavaScript, as the cache keeps it
 type JsKept =
   { ver : String
   , lines : List String
@@ -1564,21 +1336,13 @@ type JsKept =
   , prims : List String
   }
 
--- | what the printer knows of the whole program: each global's name and
--- | facts
 type JsProgram = { info : OrdMap.OrdMap String GInfo }
 
--- (each once, in order: through a map, not a list searched)
-sortedOnceJ : List String -> List String
-sortedOnceJ xs = List.map fst (OrdMap.toList (setFrom xs))
-
--- | what the printer knows of a program of the definitions `keys`
 jsProgramOf : Facts.Facts -> List String -> JsProgram
 jsProgramOf facts keys = { info = infoAll (shortsOf keys) facts keys }
 
--- (what is known of a global)
-globalJsH : JsProgram -> String -> List IRText.HItem -> List IRText.HItem
-globalJsH p g rest = case OrdMap.lookup p.info g of
+globalItems : JsProgram -> String -> List IRText.HItem -> List IRText.HItem
+globalItems p g rest = case OrdMap.lookup p.info g of
   Just i ->
     HS g
     :: HS i.js
@@ -1588,9 +1352,6 @@ globalJsH p g rest = case OrdMap.lookup p.info g of
     :: rest
   Nothing -> HS g :: HS "" :: rest
 
--- | what a definition's JavaScript is made of, hashed: its key, its body
--- | (named again from 0), what is known of itself and of what it
--- | mentions
 jsVer : JsProgram -> String -> IR.Expr -> String
 jsVer p key b =
   IRText.hashOf
@@ -1598,9 +1359,9 @@ jsVer p key b =
      :: HS key
      :: HE b
      :: List.foldr
-       (globalJsH p)
+       (globalItems p)
        Nil
-       (sortedOnceJ (key :: IR.globalsIn b)))
+       (Worker.sortedOnce (key :: IR.globalsIn b)))
 
 keptCode : String -> Imperative.Def -> DefCode -> JsKept
 keptCode v d c =
@@ -1615,7 +1376,6 @@ keptCode v d c =
            (List.foldl primUses OrdMap.empty (Imperative.partsOf d)))
   }
 
--- (a global a definition mentions)
 globalOfPart : Imperative.Part -> Maybe String
 globalOfPart (PartVal (SGlobal g)) = Just g
 globalOfPart (PartOp (OCall g _)) = Just g
@@ -1626,19 +1386,18 @@ jsOfGlobal p g = case OrdMap.lookup p.info g of
   Just i -> Just i.js
   Nothing -> Nothing
 
--- | the names a definition's locals are named past: of itself and of the
--- | globals it mentions, not of every global -- one it does not mention
--- | a local of its may hide, unharmed
+-- A definition's JavaScript depends on the definition alone (its variables
+-- named again from 0) and on what is known of itself and of the globals it
+-- mentions: a local is named past the names of those alone, not of every
+-- global, so the cache can keep it by a hash of those (`jsVer`).
 namesIn : JsProgram -> Imperative.Def -> OrdMap.OrdMap String Unit
 namesIn p d =
   setFrom
-    (catMaybesL
-       (List.map
-          (jsOfGlobal p)
-          (Imperative.defKey d
-           :: catMaybesL (List.map globalOfPart (Imperative.partsOf d)))))
+    (List.mapMaybe
+       (jsOfGlobal p)
+       (Imperative.defKey d
+        :: List.mapMaybe globalOfPart (Imperative.partsOf d)))
 
--- | a definition printed
 keptOfDef : JsProgram -> String -> Imperative.Def -> JsKept
 keptOfDef p v d = case OrdMap.lookup p.info (Imperative.defKey d) of
   Just i ->
@@ -1653,13 +1412,12 @@ keptOfDef p v d = case OrdMap.lookup p.info (Imperative.defKey d) of
          i)
   Nothing -> keptCode v d { lines = Nil, params = Nil }
 
--- | the definitions' entries, last first, and those made here
 type JsAcc =
   { entries : List (Pair String JsKept), fresh : List (Pair String JsKept) }
 
-keptAtVerJ : String -> Maybe JsKept -> Maybe JsKept
-keptAtVerJ v (Just k) = if strEq k.ver v then Just k else Nothing
-keptAtVerJ v Nothing = Nothing
+keptAtVersion : String -> Maybe JsKept -> Maybe JsKept
+keptAtVersion v (Just k) = if strEq k.ver v then Just k else Nothing
+keptAtVersion v Nothing = Nothing
 
 jsMade : JsAcc -> String -> JsKept -> JsAcc
 jsMade acc key k =
@@ -1674,7 +1432,7 @@ jsAt : JsProgram
      -> Pair IR.Expr Int
      -> String
      -> JsAcc
-jsAt p kept acc d own v = case keptAtVerJ
+jsAt p kept acc d own v = case keptAtVersion
     v
     (OrdMap.lookup kept d.key) of
   Just k -> { entries = MkPair d.key k :: acc.entries, fresh = acc.fresh }
@@ -1691,7 +1449,6 @@ jsWith p kept acc d own = jsAt p kept acc d own (jsVer p d.key (fst own))
 jsOne : JsProgram -> OrdMap.OrdMap String JsKept -> JsAcc -> IR.Def -> JsAcc
 jsOne p kept acc d = jsWith p kept acc d (IR.freshen 0 d.body)
 
--- (a definition's lines, and its curried form where it has one)
 entryLines : JsProgram
            -> OrdMap.OrdMap String Unit
            -> Pair String JsKept
@@ -1702,8 +1459,6 @@ entryLines p curried (MkPair key k) = case OrdMap.lookup
   Just i -> List.append k.lines (wrapper curried key i k.params)
   Nothing -> k.lines
 
--- (the program: the definitions used as values -- by `roots` too --
--- each with its curried form)
 assembled : JsProgram
           -> List (Pair String JsKept)
           -> OrdMap.OrdMap String Unit
@@ -1716,8 +1471,6 @@ assembled p es curried =
        (setFrom
           (List.concatMap (\(e : Pair String JsKept) -> (snd e).prims) es)))
 
--- | the definitions printed, and those printed here, not taken from the
--- | cache (`kept`)
 type EmittedKept = { emitted : Emitted, fresh : List (Pair String JsKept) }
 
 emittedOf : JsProgram -> List String -> JsAcc -> EmittedKept
@@ -1746,9 +1499,6 @@ emitKeptIn p defs roots kept =
     roots
     (List.foldl (jsOne p kept) { entries = Nil, fresh = Nil } defs)
 
--- | the definitions (as both backends are given them), each printed --
--- | or taken as the cache keeps it, where it keeps it at its version --
--- | `roots` the globals the program's host uses
 emitKept : Facts.Facts
          -> List IR.Def
          -> List String
@@ -1766,31 +1516,15 @@ emitKept facts defs roots kept =
 emitDefs : Facts.Facts -> List IR.Def -> List String -> Emitted
 emitDefs facts defs roots = (emitKept facts defs roots OrdMap.empty).emitted
 
--- Runtime
---------------------------------------------------------------------------------
-
--- The runtime: a computation run by a handler whose (raw) monad is the
--- continuation monad, `(a -> ()) -> ()` -- the handler is the program's
--- (`heff.compile.lower`'s `entryBody`), its algebra `perform` handing each
--- operation here, to `$performer`.  An operation may finish later
--- (`Sleep`, `Fetch`, reading a file), and the rest of the computation
--- -- its continuation -- runs then: JavaScript's asynchrony, as a
--- handler, and the computation is the same whatever handles it.  There
--- is one monad for the whole program; each effect contributes an
--- algebra.  `perform` does an operation of the computation's effect:
--- `$sum` of two algebras gives each operation (`InL`, `InR`) to its
--- side's, and each world's algebra -- a provider's text, bundled
--- whole, its factories gathered (`$p0`, `$p1`, ...) -- knows its own
--- operations; what they hand out -- the host's things, foreign values
--- -- the program holds, one's given to another's by the program.  (An
--- operation done at once goes on at once, the stack deeper
--- each time: every so often it goes on after the stack is let go of,
--- lest a long loop of them overflow it.)  Where the world has the
--- custodian's effect, the monad reads the custodian current too, told
--- here before each operation (`$custody`), and what an operation carries
--- to run is given it by the provider that runs it (`$carried`).
-
--- (... each operation a tick of fuel, or not)
+-- A computation is run by a handler whose monad is the continuation monad,
+-- `(a -> ()) -> ()`: an operation may finish later (`Sleep`, `Fetch`) and
+-- its continuation runs then.  `$sum` gives each operation (`InL`, `InR`)
+-- to its side's algebra, each world's algebra a provider's text bundled
+-- whole.  An operation done at once goes on at once, the stack deeper each
+-- time, so every so often it goes on after the stack is let go of.  Where
+-- the world has the custodian's effect, the custodian current is told
+-- before each operation (`$custody`), and what an operation carries to run
+-- is given it by its provider (`$carried`).
 runStrBy : Bool -> String
 runStrBy ticked =
   joinWith
@@ -1815,14 +1549,11 @@ runStrBy ticked =
     , "};"
     ]
 
--- | fuel's contexts (std.fuel's, where its provider is): each computation
--- | has one, its count and the limits open in it, innermost last -- the
--- | program's first; a provider runs in one of its own, a fresh one, and
--- | knows the one the operation was performed in (`$fuelCaller`), and a
--- | continuation goes on in the one it was performed in, what runs out
--- | in it caught by its limits (`$fuelCaught`: the innermost's, which
--- | hands it on or not).  So a limit is the computation's, across the
--- | operations that finish later and boc's behaviours' turns
+-- Each computation has its own fuel context, its count and the limits open
+-- in it; a provider runs in a fresh one and knows the one the operation was
+-- performed in (`$fuelCaller`), and a continuation goes on in that one,
+-- what runs out in it caught by its limits (`$fuelCaught`).  So a limit is
+-- the computation's, across operations that finish later and boc's turns.
 fuelCtxStr : String
 fuelCtxStr =
   joinWith
@@ -1848,14 +1579,11 @@ hasSum : Effect.Effect -> Bool
 hasSum (Plus _ _) = True
 hasSum (Leaf _) = False
 
--- | the world's side of an effect: a provider module's name and text
--- | (`M.provider.js` beside `M.hf`)
 type Provider = { module : String, text : String }
 
 isImportLine : String -> Bool
 isImportLine l = startsWith "import " l
 
--- (after `export const `, up to the ` `)
 exportNameOf : String -> Maybe String
 exportNameOf l =
   if startsWith "export const " l
@@ -1864,13 +1592,12 @@ exportNameOf l =
     Nothing -> Just (strSlice l 13 (strLength l))
   else Nothing
 
--- | the factories a provider exports, in the order it declares them
--- | (a `$`-named export is the provider speaking about itself, `$host`)
+-- a `$`-named export is the provider speaking about itself (`$host`)
 exportedNames : String -> List String
 exportedNames text =
   List.keepIf
     (\n -> not (startsWith "$" n))
-    (catMaybesL (List.map (\l -> exportNameOf l) (lines text)))
+    (List.mapMaybe (\l -> exportNameOf l) (lines text))
 
 hostLineOf : String -> Maybe String
 hostLineOf l =
@@ -1880,19 +1607,14 @@ hostLineOf l =
     Nothing -> Just (strSlice l 22 (strLength l))
   else Nothing
 
--- | the one host a provider's world lives in (`export const $host =
--- | "page"`), if it says so; without it, any
 hostOf : String -> Maybe String
-hostOf text =
-  List.head (catMaybesL (List.map (\l -> hostLineOf l) (lines text)))
+hostOf text = List.head (List.mapMaybe (\l -> hostLineOf l) (lines text))
 
 unexportLine : String -> String
 unexportLine l =
   if startsWith "export const " l then "const " ^ strSlice l 13 (strLength l)
   else l
 
--- the provider's own module, in a scope of its own: its import lines
--- are hoisted to the file's top, its exported factories handed out
 bundleProvider : Int -> Provider -> String
 bundleProvider i p =
   joinWith
@@ -1909,21 +1631,18 @@ bundleProvider i p =
           , "})();"
           ]))
 
-bundleAll : Int -> List Provider -> List String
-bundleAll i [] = Nil
-bundleAll i (p :: rest) = bundleProvider i p :: bundleAll (i + 1) rest
+bundleAll : List Provider -> List String
+bundleAll provs =
+  List.map
+    (\(p : Pair Int Provider) -> bundleProvider (fst p) (snd p))
+    (List.indexed provs)
 
--- (the string helpers the providers use that the program's code, `have`,
--- has not brought already)
 provStrHelpers : List String -> List Provider -> List String
 provStrHelpers have provs =
   List.keepIf
     (\l -> not (List.any (\h -> strEq h l) have))
     (strHelpersIn (joinWith "\n" (List.map (\(p : Provider) -> p.text) provs)))
 
--- (the program run, where a provider counts fuel -- std.fuel's -- each
--- operation of the world a tick, the fuel's runtime there, `had` by the
--- code or given here)
 fueledRun : Bool -> Bool -> List String
 fueledRun had False = [runStr]
 fueledRun had True =
@@ -1941,16 +1660,12 @@ runtimeFor hasTr have provs eff =
              (List.any (\(p : Provider) -> contains "$fuel" p.text) provs)))
        (List.append
           (if hasSum eff then [sumStr] else Nil)
-          (List.append (provStrHelpers have provs) (bundleAll 0 provs))))
+          (List.append (provStrHelpers have provs) (bundleAll provs))))
 
-provIndexGo : Int -> String -> List Provider -> Int
-provIndexGo i md [] = 0
-provIndexGo i md (p :: rest) =
-  if strEq p.module md then i else provIndexGo (i + 1) md rest
+provIndex : String -> List Provider -> Int
+provIndex md provs =
+  fromMaybe 0 (List.indexWhere (\(p : Provider) -> strEq p.module md) provs)
 
--- (each leaf's algebra, its provider's factory called for a fresh one,
--- in order: what an operation given to a leaf at once (`PerformAt`,
--- `$performerAt`) goes to, and the sum's leaves)
 leavesOf : List Provider -> Effect.Effect -> String
 leavesOf provs eff =
   "["
@@ -1959,15 +1674,13 @@ leavesOf provs eff =
     (List.map
        (\k ->
           "$p"
-          ^ debug (provIndexGo 0 (Effect.moduleOfKey k) provs)
+          ^ debug (provIndex (Effect.moduleOfKey k) provs)
           ^ "."
           ^ Effect.nameOfKey k
           ^ "()")
        (Effect.leaves eff))
   ^ "]"
 
--- (each effect's handler, of the leaves' algebras `L`, from the `i`th:
--- an operation of a sum going to its side's)
 sumOf : Effect.Effect -> Int -> String
 sumOf (Leaf k) i = "L[" ^ debug i ^ "]"
 sumOf (Plus a b) i =
@@ -1980,47 +1693,26 @@ sumOf (Plus a b) i =
 handlerOf : List Provider -> Effect.Effect -> String
 handlerOf provs eff = leavesOf provs eff ^ ", (L) => " ^ sumOf eff 0
 
--- Outputs
---------------------------------------------------------------------------------
-
-findProv : String -> List Provider -> Maybe Provider
-findProv md [] = Nothing
-findProv md (p :: rest) = if strEq p.module md then Just p else findProv md rest
-
-provsForGo : List Provider -> List String -> List Provider
-provsForGo available [] = Nil
-provsForGo available (md :: rest) = case findProv md available of
-  Just p -> p :: provsForGo available rest
-  Nothing -> provsForGo available rest
-
--- (the chosen effect's providers, one per module, in the row's order)
 provsFor : List Provider -> Effect.Effect -> List Provider
 provsFor available eff =
-  provsForGo
-    available
-    (nubStr (List.map (\k -> Effect.moduleOfKey k) (Effect.leaves eff)))
+  List.mapMaybe
+    (\md -> List.find (\(p : Provider) -> strEq p.module md) available)
+    (List.unique (List.map (\k -> Effect.moduleOfKey k) (Effect.leaves eff)))
 
 importLinesOf : List Provider -> List String
-importLinesOf [] = Nil
-importLinesOf (p :: rest) =
-  List.append
-    (List.keepIf (\l -> isImportLine l) (lines p.text))
-    (importLinesOf rest)
+importLinesOf provs =
+  List.concatMap
+    (\(p : Provider) -> List.keepIf (\l -> isImportLine l) (lines p.text))
+    provs
 
--- | whether the program's code has the bounces' runtime already
 definesTr : Emitted -> Bool
 definesTr m = List.any (\l -> strEq l trampolineStr) m.lines
 
--- (a page loads its script as a classic script, not a module: what one
--- defines at its top is the page's, a global -- where `top`, the
--- page's own, cannot be defined again, and where two programs on a
--- page would both define `$run`.  So a page's program is a function's
--- body, called at once: what it defines is its own, and it runs in
--- strict mode, as a module does.  (Not a block: in a block, outside
--- strict mode, a `function` such as `$Bnc` would be the page's too.)
--- It needs nothing of the page but what is the page's already --
--- `document`, `setTimeout`, `fetch` -- and it starts itself, so it
--- gives the page nothing.)
+-- A page loads its script as a classic script, whose top-level definitions
+-- are the page's globals (where `top` cannot be defined again, and two
+-- programs would both define `$run`), so a page's program is a function's
+-- body, called at once, in strict mode as a module is.  Not a block: in a
+-- block outside strict mode a `function` such as `$Bnc` is the page's too.
 pageScope : List String -> List String
 pageScope body =
   "(() => {" :: "\"use strict\";" :: List.append body ["})();", ""]
@@ -2031,7 +1723,7 @@ runSource provs eff key m =
     "\n"
     ("// Generated from Hippogriff; do not edit."
      :: List.append
-       (nubStr (importLinesOf provs))
+       (List.unique (importLinesOf provs))
        (pageScope
           (List.append
              m.lines
@@ -2045,11 +1737,6 @@ runSource provs eff key m =
                ^ ");"
              ])))
 
--- | one file, a page's script, that runs a computation of an effect:
--- | the program, the runtime, and each world's algebra from its
--- | provider -- it imports nothing, so a page loads it from file:// too
--- | -- made through the backend's cache (heff.build.backcache), and what
--- | the cache is to keep anew
 type OutputKept =
   { output : Output
   , groups : List Lower.GroupOut
@@ -2097,10 +1784,6 @@ keptOutput : Bool
 keptOutput fuel provs eff key kept sk =
   keptLowered provs eff key kept sk (Lower.sharedKeptOf fuel sk)
 
--- | the program running `key`, of the effect `eff`, each definition of
--- | the core the cache keeps at its version (`vers`, `ks`, heff.compile.lower) taken
--- | as it keeps it, and each definition's JavaScript as it keeps it at
--- | what it is made of (`kept`)
 compileProgramKept : Bool
                    -> List Provider
                    -> Globals.Globals
@@ -2159,8 +1842,6 @@ compileExports exports l =
   , errors = l.errors
   }
 
--- | a module whose default export has the given definitions by the
--- | given names (all of them, by their keys, if none is given)
 compileJsWith : Globals.Globals -> List Export -> Output
 compileJsWith g exports =
   compileExports

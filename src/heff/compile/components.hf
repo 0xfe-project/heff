@@ -1,15 +1,10 @@
--- Workers and borrowing, for the C backend, a component at a time: the
--- definitions mentioning one another round a cycle, the components each
--- mentions first, each worked out given what was worked out of those
--- (heff.compile.worker's "A component at a time", heff.compile.borrow's
--- `borrowingIn`) -- the same as the whole program at once.  So the
--- backend's cache (heff.build.backcache) keeps what is worked out of a
--- component, by a hash of what it is worked out from: its definitions'
--- bodies, each hashed once (`bodyHashes`, which a definition's C is kept
--- by too), what is known of each, and what was worked out of each
--- definition it mentions outside it.  A component changed is worked out
--- again; one mentioning it, only where what was worked out of it
--- changed.
+-- Workers and borrowing are worked out a component of mutually mentioning
+-- definitions at a time, those it mentions first, which comes to what the
+-- whole program at once would.  So the backend's cache keeps what is worked
+-- out of a component by a hash of what it is worked out from: its bodies,
+-- what is known of each, and what was worked out of each definition it
+-- mentions outside it.  A component mentioning a changed one is worked out
+-- again only where what was worked out of that changed.
 
 module heff.compile.components
 
@@ -22,21 +17,16 @@ import heff.compile.repr as Repr
 import heff.compile.worker as Worker
 import std.ordmap as OrdMap
 
--- | each definition's body, its variables named again from 0, hashed
+hashOfBody : IR.Expr -> String
+hashOfBody b = IRText.hashOf [HE (fst (IR.freshen 0 b))]
+
 bodyHashes : List IR.Def -> OrdMap.OrdMap String String
 bodyHashes defs =
   List.foldl
-    (\m (d : IR.Def) ->
-       OrdMap.insert
-         m
-         d.key
-         (IRText.hashOf [HE (fst (IR.freshen 0 d.body))]))
+    (\m (d : IR.Def) -> OrdMap.insert m d.key (hashOfBody d.body))
     OrdMap.empty
     defs
 
--- | a definition of a component, as the cache keeps it: its key, what
--- | the workers' fixpoint did with it, its worker, what it is lent (a
--- | function's)
 type Member =
   { key : String
   , track : Worker.Track
@@ -44,75 +34,61 @@ type Member =
   , lent : Maybe (List Int)
   }
 
--- | a component, as the cache keeps it, by the key of its first
--- | definition: the hash of what it was worked out from, its definitions
--- | in order of their keys
 type Kept = { ver : String, members : List Member }
 
--- Hashes
---------------------------------------------------------------------------------
+sigItems : Repr.Sig -> List IRText.HItem -> List IRText.HItem
+sigItems s rest = HS (Repr.sigName s) :: rest
 
-sigH : Repr.Sig -> List IRText.HItem -> List IRText.HItem
-sigH s rest = HS (Repr.sigName s) :: rest
-
-changesH : List (Pair Int Repr.Sig) -> List IRText.HItem -> List IRText.HItem
-changesH cs rest =
+changesItems : List (Pair Int Repr.Sig)
+             -> List IRText.HItem
+             -> List IRText.HItem
+changesItems cs rest =
   HN (List.length cs)
   :: List.foldr
-    (\(c : Pair Int Repr.Sig) acc -> HN (fst c) :: sigH (snd c) acc)
+    (\(c : Pair Int Repr.Sig) acc -> HN (fst c) :: sigItems (snd c) acc)
     rest
     cs
 
-maybeSigH : Maybe Repr.Sig -> List IRText.HItem -> List IRText.HItem
-maybeSigH (Just s) rest = HN 1 :: sigH s rest
-maybeSigH Nothing rest = HN 0 :: rest
+maybeSigItems : Maybe Repr.Sig -> List IRText.HItem -> List IRText.HItem
+maybeSigItems (Just s) rest = HN 1 :: sigItems s rest
+maybeSigItems Nothing rest = HN 0 :: rest
 
-lentH : Maybe (List Int) -> List IRText.HItem -> List IRText.HItem
-lentH (Just is) rest =
+lentItems : Maybe (List Int) -> List IRText.HItem -> List IRText.HItem
+lentItems (Just is) rest =
   HN (List.length is + 1) :: List.foldr (\i acc -> HN i :: acc) rest is
-lentH Nothing rest = HN 0 :: rest
+lentItems Nothing rest = HN 0 :: rest
 
-trackH : Worker.Track -> List IRText.HItem -> List IRText.HItem
-trackH tr rest =
-  changesH
+trackItems : Worker.Track -> List IRText.HItem -> List IRText.HItem
+trackItems tr rest =
+  changesItems
     tr.first
-    (maybeSigH tr.hope (changesH tr.falls (changesH tr.again rest)))
+    (maybeSigItems tr.hope (changesItems tr.falls (changesItems tr.again rest)))
 
--- (what a definition mentioning it is worked out from: what was worked
--- out of it)
-sumOf : Member -> String
-sumOf m = IRText.hashOf (trackH m.track (lentH m.lent Nil))
+checksumOf : Member -> String
+checksumOf m = IRText.hashOf (trackItems m.track (lentItems m.lent Nil))
 
--- (the tags' fields that may be flat, which every worker is weighed
--- knowing)
-flatH : Facts.Facts -> String
-flatH facts =
+flatHash : Facts.Facts -> String
+flatHash facts =
   IRText.hashOf
     (List.foldr
        (\(p : Pair String (List Int)) acc ->
-          HS (fst p) :: lentH (Just (snd p)) acc)
+          HS (fst p) :: lentItems (Just (snd p)) acc)
        Nil
        (OrdMap.toList facts.flat))
 
-hashOr : IR.Expr -> Maybe String -> String
-hashOr b (Just h) = h
-hashOr b Nothing = IRText.hashOf [HE (fst (IR.freshen 0 b))]
+knownHashOr : Maybe String -> IR.Expr -> String
+knownHashOr (Just h) b = h
+knownHashOr Nothing b = hashOfBody b
 
--- (what is known of a definition of the component: its body, its
--- arity, whether a call of it may give back a bounce)
-memberH : Facts.Facts -> IR.Def -> List IRText.HItem -> List IRText.HItem
-memberH facts d rest =
+memberItems : Facts.Facts -> IR.Def -> List IRText.HItem -> List IRText.HItem
+memberItems facts d rest =
   HS d.key
   :: HS d.name
-  :: HS (hashOr d.body (OrdMap.lookup facts.hashes d.key))
+  :: HS (knownHashOr (OrdMap.lookup facts.hashes d.key) d.body)
   :: HN (fromMaybe (0 - 1) (OrdMap.lookup facts.arity d.key) + 1)
   :: HN (if OrdMap.member facts.bounce d.key then 1 else 0)
   :: rest
 
--- Components
---------------------------------------------------------------------------------
-
--- (each definition by the definitions it mentions)
 refsOf : OrdMap.OrdMap String IR.Def
        -> List IR.Def
        -> OrdMap.OrdMap String (List String)
@@ -139,15 +115,9 @@ componentsBy refs defs =
           Cycles.startWalk
           defs))
 
--- | the components of the definitions, those mentioning one another
--- | round a cycle, each after those it mentions
 componentsOf : List IR.Def -> List (List String)
 componentsOf defs = componentsBy (refsOf (Worker.byKey defs) defs) defs
 
--- | what is worked out so far: of each definition, what the workers'
--- | fixpoint did with it, its worker, what it is lent, what one
--- | mentioning it is worked out from; the components worked out here,
--- | as the cache is to keep them
 type Walked =
   { tracks : OrdMap.OrdMap String Worker.Track
   , sigs : Repr.Sigs
@@ -167,7 +137,6 @@ withLent : OrdMap.OrdMap String (List Int)
 withLent m k (Just is) = OrdMap.insert m k is
 withLent m k Nothing = m
 
--- (a component's definitions, worked out)
 walkedWith : Walked -> List Member -> List (Pair String Kept) -> Walked
 walkedWith w ms fresh =
   { tracks =
@@ -175,12 +144,13 @@ walkedWith w ms fresh =
   , sigs = List.foldl (\m (x : Member) -> withSig m x.key x.sig) w.sigs ms
   , lent = List.foldl (\m (x : Member) -> withLent m x.key x.lent) w.lent ms
   , sums =
-      List.foldl (\m (x : Member) -> OrdMap.insert m x.key (sumOf x)) w.sums ms
+      List.foldl
+        (\m (x : Member) -> OrdMap.insert m x.key (checksumOf x))
+        w.sums
+        ms
   , fresh = fresh
   }
 
--- (what the component's definitions mention outside it: definitions
--- worked out before)
 outside : Walked -> OrdMap.OrdMap String Unit -> List IR.Def -> List String
 outside w own defs =
   Worker.sortedOnce
@@ -191,13 +161,17 @@ outside w own defs =
 keySet : List String -> OrdMap.OrdMap String Unit
 keySet ks = List.foldl (\m k -> OrdMap.insert m k MkUnit) OrdMap.empty ks
 
--- (what a component is worked out from, hashed)
-verOf : Facts.Facts -> String -> Walked -> List IR.Def -> List String -> String
-verOf facts fl w defs out =
+versionOf : Facts.Facts
+          -> String
+          -> Walked
+          -> List IR.Def
+          -> List String
+          -> String
+versionOf facts flat w defs out =
   IRText.hashOf
-    (HS fl
+    (HS flat
      :: List.foldr
-       (memberH facts)
+       (memberItems facts)
        (List.foldr
           (\g acc -> HS g :: HS (fromMaybe "" (OrdMap.lookup w.sums g)) :: acc)
           Nil
@@ -227,11 +201,9 @@ memberOf wk bor (MkPair k tr) =
   , lent = OrdMap.lookup bor k
   }
 
--- (the component worked out here)
 membersOf : Worker.Worked -> OrdMap.OrdMap String (List Int) -> List Member
 membersOf wk bor = List.map (memberOf wk bor) wk.tracks
 
--- (... and kept anew, under the key of its first definition)
 keptAnew : Walked -> List String -> String -> List Member -> Walked
 keptAnew w ks ver ms =
   walkedWith
@@ -240,7 +212,6 @@ keptAnew w ks ver ms =
     (MkPair (fromMaybe "" (List.head ks)) { ver = ver, members = ms }
      :: w.fresh)
 
--- (... worked out here)
 computed : Facts.Facts
          -> Walked
          -> List String
@@ -257,48 +228,12 @@ computed facts w ks defs out ver =
        (Worker.componentWorkers facts (List.map (trackIn w) out) defs)
        (Borrow.borrowingIn (lentKnown w out) defs))
 
--- (the members, if kept at the version `ver`, of the keys `ks`)
 keptAt : String -> List String -> Maybe Kept -> Maybe (List Member)
 keptAt ver ks (Just k) =
-  if strEq k.ver ver
-     && List.length ks == List.length k.members
-     && List.all
-       (\p -> strEq (fst p) (snd p))
-       (List.zip ks (List.map (\(m : Member) -> m.key) k.members))
+  if strEq k.ver ver && ks == List.map (\(m : Member) -> m.key) k.members
   then Just k.members
   else Nothing
 keptAt ver ks Nothing = Nothing
-
-takenOr : Facts.Facts
-        -> Walked
-        -> List String
-        -> List IR.Def
-        -> List String
-        -> String
-        -> Maybe (List Member)
-        -> Walked
-takenOr facts w ks defs out ver (Just ms) = walkedWith w ms w.fresh
-takenOr facts w ks defs out ver Nothing = computed facts w ks defs out ver
-
--- (a component, of the keys `ks` in order, its definitions `defs`, what
--- it is worked out from hashed `ver`)
-componentAt : OrdMap.OrdMap String Kept
-            -> Facts.Facts
-            -> Walked
-            -> List String
-            -> List IR.Def
-            -> List String
-            -> String
-            -> Walked
-componentAt kept facts w ks defs out ver =
-  takenOr
-    facts
-    w
-    ks
-    defs
-    out
-    ver
-    (keptAt ver ks (OrdMap.lookup kept (fromMaybe "" (List.head ks))))
 
 componentDefs : OrdMap.OrdMap String Kept
               -> Facts.Facts
@@ -308,8 +243,11 @@ componentDefs : OrdMap.OrdMap String Kept
               -> List IR.Def
               -> List String
               -> Walked
-componentDefs kept facts fl w ks defs out =
-  componentAt kept facts w ks defs out (verOf facts fl w defs out)
+componentDefs kept facts flat w ks defs out =
+  let ver : String = versionOf facts flat w defs out
+  in case keptAt ver ks (OrdMap.lookup kept (fromMaybe "" (List.head ks))) of
+  Just ms -> walkedWith w ms w.fresh
+  Nothing -> computed facts w ks defs out ver
 
 componentOne : OrdMap.OrdMap String Kept
              -> Facts.Facts
@@ -318,28 +256,22 @@ componentOne : OrdMap.OrdMap String Kept
              -> Walked
              -> List String
              -> Walked
-componentOne kept facts fl byKey w ks =
+componentOne kept facts flat byKey w ks =
   componentDefs
     kept
     facts
-    fl
+    flat
     w
     (Worker.sortedOnce ks)
     (List.mapMaybe (\k -> OrdMap.lookup byKey k) (Worker.sortedOnce ks))
     (outside w (keySet ks) (List.mapMaybe (\k -> OrdMap.lookup byKey k) ks))
 
--- | what is worked out of the program's definitions (as the C backend
--- | lowers them, `facts` known of them, their hashes among it): the
--- | workers, the parameters each function is lent, and the components
--- | worked out here, each by the key of its first definition -- those
--- | the cache keeps (`kept`) at what they are worked out from taken as
--- | it keeps them
 -- | >>> OrdMap.size (worked OrdMap.empty (Facts.factsOf Nil) Nil).sigs
 -- | 0
 worked : OrdMap.OrdMap String Kept -> Facts.Facts -> List IR.Def -> Walked
 worked kept facts defs =
   List.foldl
-    (componentOne kept facts (flatH facts) (Worker.byKey defs))
+    (componentOne kept facts (flatHash facts) (Worker.byKey defs))
     { tracks = OrdMap.empty
     , sigs = OrdMap.empty
     , lent = OrdMap.empty

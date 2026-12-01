@@ -1,16 +1,8 @@
--- Arrays generated flat (#102), for the C backend: `generate` of a
--- function builds an array of the `V`s the function gives -- flat only
--- where they are `Float64`s, which the runtime can tell, and not where
--- they are `Int64`s or another fixed-width number's, which it cannot
--- tell from an `Int`'s -- so such an array is read an element at a
--- time, each looked at, and no loop of it is made vector operations.
--- But where the function is a lambda that gives every value it returns
--- as a number's box (heff.compile.repr's), the array is of that number:
--- built flat (`heff_arrayGenerate_i64`), each value unboxed as it comes,
--- as `replicate` builds one of a number kept unboxed.  And whether an
--- array keeps its elements as an array of a number kept unboxed would
--- (heff.compile.arrayloops) is whether it keeps them flat as that number
--- (`heff_arrayKeeps_i64`): the number not boxed to be looked at.
+-- An array is flat only of numbers the runtime can tell from boxed
+-- values (`Float64`s, not `Int64`s, which look like `Int`s), so it is
+-- built flat only where `generate`'s function is a lambda returning a
+-- number's box at every return (`heff_arrayGenerate_i64`), and kept
+-- flat as that number (`heff_arrayKeeps_i64`).
 
 module heff.compile.generate
 
@@ -19,80 +11,61 @@ import heff.elab.primitive
 import heff.compile.refcount as RefCount
 import heff.compile.repr as Repr
 
--- What a lambda gives
---------------------------------------------------------------------------------
-
--- (a number an array keeps flat)
 flatRepr : Repr.Repr -> Bool
 flatRepr RepF64 = True
 flatRepr (RepFix _) = True
 flatRepr r = False
 
--- (the number a value returned is the box of)
 boxedAs : RefCount.Value -> Maybe Repr.Repr
 boxedAs (RBox r _) = if flatRepr r then Just r else Nothing
 boxedAs e = Nothing
 
--- (what a value returned is: abandoned, any type's; else the box of)
 returnedAs : RefCount.Value -> List (Maybe Repr.Repr) -> List (Maybe Repr.Repr)
 returnedAs RAbandon acc = acc
 returnedAs e acc = boxedAs e :: acc
 
--- (what each return gives, in front of `acc`: `Nothing` for what is not
--- a number's box, or a call last, whose value is not seen)
-givesSt : (List (Maybe Repr.Repr)
-           -> List RefCount.Statement
-           -> List (Maybe Repr.Repr))
-        -> List (Maybe Repr.Repr)
-        -> RefCount.Statement
-        -> List (Maybe Repr.Repr)
-givesSt go acc (CReturn e) = returnedAs e acc
-givesSt go acc (CIf _ a b) = go (go acc a) b
-givesSt go acc (CSwitch _ arms _) =
-  List.foldl (\a arm -> go a (RefCount.caseArmBody arm)) acc arms
-givesSt go acc (CInPlace _ _) = Nothing :: acc
-givesSt go acc (CRoomed _ _) = Nothing :: acc
-givesSt go acc (CTail _ _) = Nothing :: acc
-givesSt go acc (CLoop _ _) = Nothing :: acc
-givesSt go acc (CLoopTo _ _ _) = Nothing :: acc
-givesSt go acc (CJump _ _ _) = Nothing :: acc
-givesSt go acc s = acc
+statementReturns : (List (Maybe Repr.Repr)
+                    -> List RefCount.Statement
+                    -> List (Maybe Repr.Repr))
+                 -> List (Maybe Repr.Repr)
+                 -> RefCount.Statement
+                 -> List (Maybe Repr.Repr)
+statementReturns returns acc (CReturn e) = returnedAs e acc
+statementReturns returns acc (CIf _ a b) = returns (returns acc a) b
+statementReturns returns acc (CSwitch _ arms _) =
+  List.foldl (\a arm -> returns a (RefCount.caseArmBody arm)) acc arms
+statementReturns returns acc (CInPlace _ _) = Nothing :: acc
+statementReturns returns acc (CRoomed _ _) = Nothing :: acc
+statementReturns returns acc (CTail _ _) = Nothing :: acc
+statementReturns returns acc (CLoop _ _) = Nothing :: acc
+statementReturns returns acc (CLoopTo _ _ _) = Nothing :: acc
+statementReturns returns acc (CJump _ _ _) = Nothing :: acc
+statementReturns returns acc s = acc
 
-gives : List (Maybe Repr.Repr)
-      -> List RefCount.Statement
-      -> List (Maybe Repr.Repr)
-gives acc ss = List.foldl (givesSt gives) acc ss
+returns : List (Maybe Repr.Repr)
+        -> List RefCount.Statement
+        -> List (Maybe Repr.Repr)
+returns acc ss = List.foldl (statementReturns returns) acc ss
 
 sameNumber : Repr.Repr -> Maybe Repr.Repr -> Bool
 sameNumber r (Just s) = Repr.reprEq r s
 sameNumber r Nothing = False
 
--- (the one number of them all, if they are all one's)
 oneNumber : List (Maybe Repr.Repr) -> Maybe Repr.Repr
 oneNumber (Just r :: rest) =
   if List.all (sameNumber r) rest then Just r else Nothing
 oneNumber rs = Nothing
 
--- | the number a lambda gives, the box of, wherever it returns
 givenNumber : RefCount.Value -> Maybe Repr.Repr
-givenNumber (RLam _ _ _ (MkCode body)) = oneNumber (gives Nil body)
+givenNumber (RLam _ _ _ (MkCode body)) = oneNumber (returns Nil body)
 givenNumber e = Nothing
 
--- (the function a `generate` is given)
-secondOf : List RefCount.Value -> Maybe RefCount.Value
-secondOf [_, f] = Just f
-secondOf es = Nothing
-
--- (a number's box, of a variable or a literal, kept flat: its repr)
 boxedPlain : RefCount.Value -> Maybe Repr.Repr
 boxedPlain (RBox r (RLocal _)) = if flatRepr r then Just r else Nothing
 boxedPlain (RBox r (RF64U _)) = if flatRepr r then Just r else Nothing
 boxedPlain (RBox r (RFixU _ _)) = if flatRepr r then Just r else Nothing
 boxedPlain e = Nothing
 
--- | whether an array keeps its elements as a number's array of `x`'s
--- | (heff.compile.arrayloops) -- `x` boxed for it, a number: whether it
--- | keeps them flat as that number, `x` not looked at nor boxed
 keepsAs : List RefCount.Value -> RefCount.Value
 keepsAs [a, x] =
   maybe
@@ -101,30 +74,23 @@ keepsAs [a, x] =
     (boxedPlain x)
 keepsAs es = RPrim ArrayKeepsAs es
 
--- | a primitive, `generate` made flat where its function gives a number,
--- | and an array's keeping looked at as a number's
 flatPrim : Prim -> List RefCount.Value -> RefCount.Value
-flatPrim ArrayGenerate es =
+flatPrim ArrayGenerate [n, f] =
   maybe
-    (RPrim ArrayGenerate es)
-    (\r -> RPrimAt ArrayGenerate r es)
-    (maybe Nothing givenNumber (secondOf es))
+    (RPrim ArrayGenerate [n, f])
+    (\r -> RPrimAt ArrayGenerate r [n, f])
+    (givenNumber f)
 flatPrim ArrayKeepsAs es = keepsAs es
 flatPrim p es = RPrim p es
 
--- Everywhere
---------------------------------------------------------------------------------
-
--- | a value, each `generate` in it flat where it may be (`go`: a
--- | lambda's body, so)
 genExp : (List RefCount.Statement -> List RefCount.Statement)
        -> RefCount.Value
        -> RefCount.Value
-genExp go (RTag t b es) = RTag t b (List.map (genExp go) es)
-genExp go (RTagIn e t b sm es) =
-  RTagIn (genExp go e) t b sm (List.map (genExp go) es)
-genExp go (RRec ls b es) = RRec ls b (List.map (genExp go) es)
-genExp go (RRecIn x n k f s ls fs sure) =
+genExp genStmts (RTag t b es) = RTag t b (List.map (genExp genStmts) es)
+genExp genStmts (RTagIn e t b sm es) =
+  RTagIn (genExp genStmts e) t b sm (List.map (genExp genStmts) es)
+genExp genStmts (RRec ls b es) = RRec ls b (List.map (genExp genStmts) es)
+genExp genStmts (RRecIn x n k f s ls fs sure) =
   RRecIn
     x
     n
@@ -132,71 +98,64 @@ genExp go (RRecIn x n k f s ls fs sure) =
     f
     s
     ls
-    (List.map (\p -> MkPair (fst p) (genExp go (snd p))) fs)
+    (List.map (\p -> MkPair (fst p) (genExp genStmts (snd p))) fs)
     sure
-genExp go (RField e i) = RField (genExp go e) i
-genExp go (RDupE e) = RDupE (genExp go e)
-genExp go (RFieldV e i) = RFieldV (genExp go e) i
-genExp go (RGetN e i n) = RGetN (genExp go e) i n
-genExp go (RFieldU r s e i) = RFieldU r s (genExp go e) i
-genExp go (RGetNU r s e i n) = RGetNU r s (genExp go e) i n
-genExp go (RWord r e) = RWord r (genExp go e)
-genExp go (RGetLabel e l) = RGetLabel (genExp go e) l
-genExp go (RPrim p es) = flatPrim p (List.map (genExp go) es)
-genExp go (RPrimAt p r es) = RPrimAt p r (List.map (genExp go) es)
-genExp go (RLam xs fv held (MkCode body)) =
-  RLam xs fv (List.map (genExp go) held) (MkCode (go body))
-genExp go (RCall g tr w args) =
-  RCall g tr w (List.map (Owned.mapArg (genExp go)) args)
-genExp go (RApply f es) = RApply (genExp go f) (List.map (genExp go) es)
-genExp go (RBool c) = RBool (Owned.mapCond (genExp go) c)
-genExp go (RBox r e) = RBox r (genExp go e)
-genExp go (RUnbox r e) = RUnbox r (genExp go e)
-genExp go (RPeek r e) = RPeek r (genExp go e)
-genExp go (RPrimU p es) = RPrimU p (List.map (genExp go) es)
-genExp go e = e
+genExp genStmts (RField e i) = RField (genExp genStmts e) i
+genExp genStmts (RDupE e) = RDupE (genExp genStmts e)
+genExp genStmts (RFieldV e i) = RFieldV (genExp genStmts e) i
+genExp genStmts (RGetN e i n) = RGetN (genExp genStmts e) i n
+genExp genStmts (RFieldU r s e i) = RFieldU r s (genExp genStmts e) i
+genExp genStmts (RGetNU r s e i n) = RGetNU r s (genExp genStmts e) i n
+genExp genStmts (RWord r e) = RWord r (genExp genStmts e)
+genExp genStmts (RGetLabel e l) = RGetLabel (genExp genStmts e) l
+genExp genStmts (RPrim p es) = flatPrim p (List.map (genExp genStmts) es)
+genExp genStmts (RPrimAt p r es) = RPrimAt p r (List.map (genExp genStmts) es)
+genExp genStmts (RLam xs fv held (MkCode body)) =
+  RLam xs fv (List.map (genExp genStmts) held) (MkCode (genStmts body))
+genExp genStmts (RCall g tr w args) =
+  RCall g tr w (List.map (Owned.mapArg (genExp genStmts)) args)
+genExp genStmts (RApply f es) =
+  RApply (genExp genStmts f) (List.map (genExp genStmts) es)
+genExp genStmts (RBool c) = RBool (Owned.mapCond (genExp genStmts) c)
+genExp genStmts (RBox r e) = RBox r (genExp genStmts e)
+genExp genStmts (RUnbox r e) = RUnbox r (genExp genStmts e)
+genExp genStmts (RPeek r e) = RPeek r (genExp genStmts e)
+genExp genStmts (RPrimU p es) = RPrimU p (List.map (genExp genStmts) es)
+genExp genStmts e = e
 
 genArm : (List RefCount.Statement -> List RefCount.Statement)
        -> RefCount.CaseArm
        -> RefCount.CaseArm
-genArm go (MkCArm t fs fl su pl tk body lv) =
-  MkCArm t fs fl su pl tk (go body) lv
+genArm genStmts (MkCArm t fs fl su pl tk body lv) =
+  MkCArm t fs fl su pl tk (genStmts body) lv
 
 genSt : (List RefCount.Statement -> List RefCount.Statement)
       -> RefCount.Statement
       -> RefCount.Statement
-genSt go (CLet x e) = CLet x (genExp go e)
-genSt go (CSet x e) = CSet x (genExp go e)
-genSt go (CIf c a b) = CIf (Owned.mapCond (genExp go) c) (go a) (go b)
-genSt go (CSwitch e arms r) =
-  CSwitch (genExp go e) (List.map (genArm go) arms) r
-genSt go (CReturn e) = CReturn (genExp go e)
-genSt go (CInPlace f es) = CInPlace (genExp go f) (List.map (genExp go) es)
-genSt go (CRoomed f es) = CRoomed (genExp go f) (List.map (genExp go) es)
-genSt go (CTail f es) = CTail (genExp go f) (List.map (genExp go) es)
-genSt go (CLoop ps es) = CLoop ps (List.map (genExp go) es)
-genSt go (CLoopTo t ps es) = CLoopTo t ps (List.map (genExp go) es)
-genSt go (CJump g w es) = CJump g w (List.map (genExp go) es)
-genSt go s = s
+genSt genStmts (CLet x e) = CLet x (genExp genStmts e)
+genSt genStmts (CSet x e) = CSet x (genExp genStmts e)
+genSt genStmts (CIf c a b) =
+  CIf (Owned.mapCond (genExp genStmts) c) (genStmts a) (genStmts b)
+genSt genStmts (CSwitch e arms r) =
+  CSwitch (genExp genStmts e) (List.map (genArm genStmts) arms) r
+genSt genStmts (CReturn e) = CReturn (genExp genStmts e)
+genSt genStmts (CInPlace f es) =
+  CInPlace (genExp genStmts f) (List.map (genExp genStmts) es)
+genSt genStmts (CRoomed f es) =
+  CRoomed (genExp genStmts f) (List.map (genExp genStmts) es)
+genSt genStmts (CTail f es) =
+  CTail (genExp genStmts f) (List.map (genExp genStmts) es)
+genSt genStmts (CLoop ps es) = CLoop ps (List.map (genExp genStmts) es)
+genSt genStmts (CLoopTo t ps es) = CLoopTo t ps (List.map (genExp genStmts) es)
+genSt genStmts (CJump g w es) = CJump g w (List.map (genExp genStmts) es)
+genSt genStmts s = s
 
--- | statements, each `generate` in them flat where it may be
 genStmts : List RefCount.Statement -> List RefCount.Statement
 genStmts ss = List.map (genSt genStmts) ss
 
 genFun : RefCount.Fun -> RefCount.Fun
-genFun f =
-  { key = f.key
-  , params = f.params
-  , lent = f.lent
-  , entry = genStmts f.entry
-  , body = genStmts f.body
-  , reprs = f.reprs
-  , ret = f.ret
-  , wrapper = f.wrapper
-  }
+genFun f = { f | entry = genStmts f.entry, body = genStmts f.body }
 
--- | a definition of the C backend's, each `generate` in it flat where
--- | its function gives a number
 generateDef : RefCount.Def -> RefCount.Def
 generateDef (DFun f) = DFun (genFun f)
 generateDef (DVal x ss rs) = DVal x (genStmts ss) rs

@@ -1,41 +1,23 @@
--- What is known of a program's definitions, as both backends are given
--- them (heff.compile.lower): worked out once, here, and read by each
--- emitter, which works out none of it itself (#40).
+-- What is known of a program's definitions, worked out once and read by
+-- each emitter, which works out none of it itself (#40):
 --
 -- - `arity`: how many parameters each function takes at once.
--- - `bounce`: the definitions a call of which may give back a bounce --
---   that apply a function not known last, or call such a definition
---   last (a call of an unknown function last counts itself, and every so
---   often lets the stack go: heff.compile.emit's "Tail calls").
--- - `lazy`: the definitions that are not functions and are computed
---   when first used: all but a value that mentions only definitions
---   before it computed at once (one that cannot fail).
--- - `lent`: each function's parameters lent to it, not given -- the C
---   backend's (heff.compile.borrow), none until it is told.
--- - `workers`: the functions with a worker, which takes some of their
---   parameters, or gives their result, unboxed, and how -- the C
---   backend's (heff.compile.worker), none until it is told.
+-- - `bounce`: the definitions a call of which may give back a bounce: that
+--   apply a function not known last, or call such a definition last
+--   (heff.compile.emit's "Tail calls").
+-- - `lazy`: the definitions computed when first used: all but functions
+--   and values mentioning only definitions before them computed at once.
 -- - `flat`: of each tag, the fields any of its tags is built with flat
---   (a `Float64`'s or a 64-bit integer's bits, #64): those a match reads
---   as the tag says -- the C backend's, none until it is told.
--- - `sure`: of each tag, the fields every tag of it is built with flat:
---   those a match reads as they are, nothing looked at -- the C
---   backend's, none until it is told.
--- - `sureRecs`: of each record's shape (`Repr.shapeKey`), the fields every
---   record of it is built with flat: those read as they are -- the C
---   backend's, none until it is told.
--- - `tuples`: the workers that give back a tuple (heff.compile.cpr), each
---   by how many values -- none until it is told.
--- - `words`: of each function, the parameters (by index) every call
---   gives an `Int` that fits a word (heff.compile.ranges, #79) -- the C
---   backend's, none until it is told.
--- - `tokens`: the functions given the cell of a tag to build in (#117,
---   heff.compile.tokens): of each function, the sizes of the cells its
---   copies are given; of each copy, its cell's -- the C backend's, none
---   until it is told.
--- - `hashes`: of each definition, its body, its variables named again
---   from 0, hashed -- what the backend's cache keeps what is made of it
---   by -- the C backend's, none until it is told.
+--   (#64), which a match reads as the tag says.
+-- - `sure`, `sureRecs`: of each tag and each record's shape, the fields
+--   every one is built with flat, read as they are.
+-- - `words`: of each function, the parameters every call gives an `Int`
+--   that fits a word (#79).
+-- - `hashes`: each definition's body, its variables named again from 0,
+--   hashed: what the backend's cache keeps what is made of it by.
+--
+-- The C backend's (`lent`, `workers`, `flat`, `sure`, `sureRecs`, `tuples`,
+-- `words`, `tokens`, `hashes`) are empty until it tells them.
 
 module heff.compile.facts
 
@@ -44,13 +26,9 @@ import heff.compile.ir as IR
 import heff.compile.repr as Repr
 import std.ordmap as OrdMap
 
--- | the copy of the function `g` given, first, the cell of a tag of `n`
--- | fields to build in
 tokKey : String -> Int -> String
 tokKey g n = g ^ "$tok" ^ debug n
 
--- | the functions given a cell: of each function, the sizes of its
--- | copies' cells; of each copy, its cell's size
 type Tokens =
   { byFun : OrdMap.OrdMap String (List Int), cells : OrdMap.OrdMap String Int }
 
@@ -72,27 +50,18 @@ type Facts =
   , hashes : OrdMap.OrdMap String String
   }
 
--- Arities
---------------------------------------------------------------------------------
-
 arityOfBody : IR.Expr -> Int
 arityOfBody (ELam xs _) = List.length xs
 arityOfBody b = 0
 
--- | whether a function's arity, if it has one, is `n`
 arityIs : Int -> Maybe Int -> Bool
 arityIs n (Just m) = n == m
 arityIs n Nothing = False
 
--- Bounces
---------------------------------------------------------------------------------
-
--- | whether a way out applies an unknown function
 tailApp : IR.Expr -> Bool
 tailApp (EApp _ _) = True
 tailApp e = False
 
--- | the definition a way out calls
 tailGlobals : IR.Expr -> List String
 tailGlobals (ECall g _) = [g]
 tailGlobals e = Nil
@@ -115,28 +84,22 @@ bounceStep defs set =
     set
     defs
 
-bounceGo : List IR.Def -> OrdMap.OrdMap String Unit -> OrdMap.OrdMap String Unit
-bounceGo defs set =
-  if OrdMap.size (bounceStep defs set) == OrdMap.size set then set
-  else bounceGo defs (bounceStep defs set)
+bouncingFrom : List IR.Def
+             -> OrdMap.OrdMap String Unit
+             -> OrdMap.OrdMap String Unit
+bouncingFrom defs set =
+  let next : OrdMap.OrdMap String Unit = bounceStep defs set
+  in if OrdMap.size next == OrdMap.size set then set
+  else bouncingFrom defs next
 
--- | the definitions that may give back a bounce
 bouncing : List IR.Def -> OrdMap.OrdMap String Unit
-bouncing defs = bounceGo defs OrdMap.empty
+bouncing defs = bouncingFrom defs OrdMap.empty
 
--- Laziness
---------------------------------------------------------------------------------
-
--- (each definition before, by whether it is lazy)
 type Seen = OrdMap.OrdMap String Bool
 
 eagerSeen : Seen -> String -> Bool
-eagerSeen seen k = case OrdMap.lookup seen k of
-  Just lz -> not lz
-  Nothing -> False
+eagerSeen seen k = maybe False not (OrdMap.lookup seen k)
 
--- | whether a definition is computed when first used: not when it is a
--- | value that mentions only definitions before it computed at once
 lazyOf : Seen -> String -> IR.Expr -> Bool
 lazyOf seen key b =
   arityOfBody b == 0
@@ -158,22 +121,14 @@ lazies defs =
     OrdMap.empty
     (OrdMap.toList (lazySeen defs))
 
--- Flat fields of tags (#64)
---------------------------------------------------------------------------------
-
--- (the places of the fields kept flat, of those of a tag built so)
 flatPlaces : List Repr.Repr -> List Int
 flatPlaces rs =
   List.map
     fst
-    (List.keepIf
-       (\p -> not (Repr.isBoxed (snd p)))
-       (List.zip (List.range 0 (List.length rs - 1)) rs))
+    (List.keepIf (\p -> not (Repr.isBoxed (snd p))) (List.indexed rs))
 
--- (each place once)
-unionI : List Int -> List Int -> List Int
-unionI xs ys =
-  List.append xs (List.keepIf (\y -> not (List.any (\x -> x == y) xs)) ys)
+placesOnto : List Int -> List Int -> List Int
+placesOnto xs ys = xs ++ List.keepIf (\y -> not (List.elem y xs)) ys
 
 flatInto : Repr.FlatTags -> String -> List Int -> Repr.FlatTags
 flatInto m t [] = m
@@ -181,26 +136,22 @@ flatInto m t is =
   OrdMap.insert
     m
     t
-    (unionI (fromMaybe Nil (OrdMap.lookup m t)) is)
+    (placesOnto (fromMaybe Nil (OrdMap.lookup m t)) is)
 
-flatW : Repr.FlatTags -> List IR.Expr -> Repr.FlatTags
-flatW m [] = m
-flatW m (ETag t args ts :: rest) =
-  flatW
+flatIn : Repr.FlatTags -> List IR.Expr -> Repr.FlatTags
+flatIn m [] = m
+flatIn m (ETag t args ts :: rest) =
+  flatIn
     (flatInto m t (flatPlaces (Repr.tagSlots ts (List.length args))))
     (IR.appendI args rest)
-flatW m (e :: rest) = flatW m (IR.partsOnto e rest)
+flatIn m (e :: rest) = flatIn m (IR.partsOnto e rest)
 
--- | of each tag, the fields its tags are built with flat anywhere in the
--- | program (`Repr.tagSlots`)
 -- | >>> OrdMap.toList (flatTags [IR.mkDef "f" "f" (ELam ["x"] (ETag "Just" [EVar "x"] [FtFloat])), IR.mkDef "g" "g" (ETag "Just" [EInt 1] [FtAny])])
 -- | [MkPair "Just" [0]]
 flatTags : List IR.Def -> Repr.FlatTags
 flatTags defs =
-  List.foldl (\m (d : IR.Def) -> flatW m [d.body]) OrdMap.empty defs
+  List.foldl (\m (d : IR.Def) -> flatIn m [d.body]) OrdMap.empty defs
 
--- (the places at which each tag is built flat: of a tag built so, those
--- of its fields, of any other, none)
 sureMeet : OrdMap.OrdMap String (List Int)
          -> String
          -> List Int
@@ -210,22 +161,19 @@ sureMeet m t is = case OrdMap.lookup m t of
     OrdMap.insert
       m
       t
-      (List.keepIf (\j -> List.any (\i -> i == j) is) js)
+      (List.keepIf (\j -> List.elem j is) js)
   Nothing -> OrdMap.insert m t is
 
-sureW : OrdMap.OrdMap String (List Int)
-      -> List IR.Expr
-      -> OrdMap.OrdMap String (List Int)
-sureW m [] = m
-sureW m (ETag t args ts :: rest) =
-  sureW
+sureIn : OrdMap.OrdMap String (List Int)
+       -> List IR.Expr
+       -> OrdMap.OrdMap String (List Int)
+sureIn m [] = m
+sureIn m (ETag t args ts :: rest) =
+  sureIn
     (sureMeet m t (flatPlaces (Repr.tagSlots ts (List.length args))))
     (IR.appendI args rest)
-sureW m (e :: rest) = sureW m (IR.partsOnto e rest)
+sureIn m (e :: rest) = sureIn m (IR.partsOnto e rest)
 
--- | of each tag, the fields every tag of it in the program is built with
--- | flat: read as they are, where only the program builds the tag (a
--- | backend knows what else does: its runtime, a provider)
 -- | >>> OrdMap.toList (sureTags [IR.mkDef "f" "f" (ELam ["x"] (ETag "Circle" [EVar "x"] [FtFloat])), IR.mkDef "g" "g" (ELam ["y"] (ETag "Just" [EVar "y"] [FtFloat])), IR.mkDef "h" "h" (ETag "Just" [EInt 1] [FtAny])])
 -- | [MkPair "Circle" [0]]
 sureTags : List IR.Def -> Repr.FlatTags
@@ -235,27 +183,23 @@ sureTags defs =
        (\p -> not (List.null (snd p)))
        (OrdMap.toList
           (List.foldl
-             (\m (d : IR.Def) -> sureW m [d.body])
+             (\m (d : IR.Def) -> sureIn m [d.body])
              OrdMap.empty
              defs)))
 
--- (... and each record of a shape, as `sureW` each tag)
-sureRecW : OrdMap.OrdMap String (List Int)
-         -> List IR.Expr
-         -> OrdMap.OrdMap String (List Int)
-sureRecW m [] = m
-sureRecW m (ERecord fs ts :: rest) =
-  sureRecW
+sureRecordsIn : OrdMap.OrdMap String (List Int)
+              -> List IR.Expr
+              -> OrdMap.OrdMap String (List Int)
+sureRecordsIn m [] = m
+sureRecordsIn m (ERecord fs ts :: rest) =
+  sureRecordsIn
     (sureMeet
        m
        (Repr.shapeKey (List.map fst fs))
        (flatPlaces (Repr.tagSlots ts (List.length fs))))
     (IR.pushFields fs rest)
-sureRecW m (e :: rest) = sureRecW m (IR.partsOnto e rest)
+sureRecordsIn m (e :: rest) = sureRecordsIn m (IR.partsOnto e rest)
 
--- | of each record's shape, the fields every record of it in the program
--- | is built with flat: read as they are, where only the program builds
--- | such a record (a backend knows what else does: a provider)
 -- | >>> OrdMap.toList (sureRecords [IR.mkDef "f" "f" (ELam ["x"] (ERecord [MkPair "a" (EVar "x"), MkPair "b" (EVar "x")] [FtFloat, FtFloat])), IR.mkDef "g" "g" (ERecord [MkPair "a" (EInt 1), MkPair "b" (EFloat 1.0)] [FtAny, FtFloat])])
 -- | [MkPair "a,b" [1]]
 sureRecords : List IR.Def -> Repr.FlatTags
@@ -265,14 +209,10 @@ sureRecords defs =
        (\p -> not (List.null (snd p)))
        (OrdMap.toList
           (List.foldl
-             (\m (d : IR.Def) -> sureRecW m [d.body])
+             (\m (d : IR.Def) -> sureRecordsIn m [d.body])
              OrdMap.empty
              defs)))
 
--- Facts
---------------------------------------------------------------------------------
-
--- | what is known of the definitions (none lent, no workers)
 -- | >>> OrdMap.toList (factsOf [IR.mkDef "f" "f" (ELam ["x"] (EApp (EVar "x") [EInt 1])), IR.mkDef "n" "n" (EInt 1)]).arity
 -- | [MkPair "f" 1]
 factsOf : List IR.Def -> Facts
@@ -291,127 +231,27 @@ factsOf defs =
   , hashes = OrdMap.empty
   }
 
--- | ... and the parameters lent
 withLent : OrdMap.OrdMap String (List Int) -> Facts -> Facts
-withLent lent f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withLent lent f = { f | lent = lent }
 
--- | ... and the workers
 withWorkers : Repr.Sigs -> Facts -> Facts
-withWorkers ws f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = ws
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withWorkers ws f = { f | workers = ws }
 
--- | ... and the tags' fields that may be flat, and those that are
 withFlat : Repr.FlatTags -> Repr.FlatTags -> Facts -> Facts
-withFlat fl su f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = fl
-  , sure = su
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withFlat fl su f = { f | flat = fl, sure = su }
 
--- | ... and the records' fields that are flat, by shape
 withSureRecs : Repr.FlatTags -> Facts -> Facts
-withSureRecs su f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = su
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withSureRecs su f = { f | sureRecs = su }
 
--- | ... and the functions giving back a tuple (heff.compile.cpr)
 withTuples : OrdMap.OrdMap String Int -> Facts -> Facts
-withTuples ts f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = ts
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withTuples ts f = { f | tuples = ts }
 
--- | ... and the parameters every call gives a word
 withWords : OrdMap.OrdMap String (List Int) -> Facts -> Facts
-withWords ws f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = ws
-  , tokens = f.tokens
-  , hashes = f.hashes
-  }
+withWords ws f = { f | words = ws }
 
--- | ... and the functions given a cell
 withTokens : Tokens -> Facts -> Facts
-withTokens tk f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = tk
-  , hashes = f.hashes
-  }
+withTokens tk f = { f | tokens = tk }
 
--- (the tags' fields flat in every tag of them the program builds, of the
--- tags not `others`)
 tagsOnlyHere : List String -> Repr.FlatTags -> Repr.FlatTags
 tagsOnlyHere others sure =
   OrdMap.fromList
@@ -419,8 +259,6 @@ tagsOnlyHere others sure =
        (\p -> not (List.elem (fst p) others))
        (OrdMap.toList sure))
 
--- (the shapes' fields flat in every record of them the program builds,
--- of the shapes no label of `lbls` is of)
 shapesOnlyHere : List String -> Repr.FlatTags -> Repr.FlatTags
 shapesOnlyHere lbls sure =
   OrdMap.fromList
@@ -432,37 +270,19 @@ shapesOnlyHere lbls sure =
                lbls))
        (OrdMap.toList sure))
 
--- | the fields flat in every value the program builds (`sure`,
--- | `sureRecs`) where code not the program's builds values too: of the
--- | tags not `tags` and the shapes no label of `lbls` is of -- what the
--- | runtime or a provider names, it may build, its fields `V`s
+-- a tag or shape the runtime or a provider names it may build too, its
+-- fields `V`s: `sure` holds only of the others
 sureOnlyHere : List String -> List String -> Facts -> Facts
 sureOnlyHere tags lbls f =
   withSureRecs
     (shapesOnlyHere lbls f.sureRecs)
     (withFlat f.flat (tagsOnlyHere tags f.sure) f)
 
--- | what the walk knows of the program (heff.compile.repr)
 knowOf : Facts -> Repr.Know
 knowOf f = { sigs = f.workers, flat = f.flat }
 
--- | the parameters of `key` every call gives a word
 wordsOf : Facts -> String -> List Int
 wordsOf f key = fromMaybe Nil (OrdMap.lookup f.words key)
 
--- | ... and the definitions' hashes
 withHashes : OrdMap.OrdMap String String -> Facts -> Facts
-withHashes hs f =
-  { arity = f.arity
-  , bounce = f.bounce
-  , lazy = f.lazy
-  , lent = f.lent
-  , workers = f.workers
-  , flat = f.flat
-  , sure = f.sure
-  , sureRecs = f.sureRecs
-  , tuples = f.tuples
-  , words = f.words
-  , tokens = f.tokens
-  , hashes = hs
-  }
+withHashes hs f = { f | hashes = hs }

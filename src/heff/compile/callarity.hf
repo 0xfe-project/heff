@@ -1,8 +1,6 @@
--- Calls at the arity they are made at (#35).  A function is called at
--- its arity when the call gives it as many arguments as it takes: given
--- more, it is called with those, and what it gives is called with the
--- rest -- a closure built and called, one more call, of a function not
--- known (in the C backend, `heff_apply`'s way of more arguments).  So:
+-- A function given more arguments than it takes is called with those,
+-- and what it gives is called with the rest: a closure built and called
+-- (#35).  So:
 --
 --   a definition every call of which gives it more arguments than it
 --   takes takes them all (`f = \x -> let t = .. in \y -> b`, every
@@ -12,20 +10,14 @@
 --   used, given more arguments than the lambda takes, takes them all
 --   (`op p (\x -> m)` where `op` calls its `k` as `k x k2`: `\x z -> m z`).
 --
--- The language is pure, and computes by value: a function every use of
+-- The language is pure and computes by value: a function every use of
 -- which gives it `n` arguments at once computes, given them, what it
--- computed given the first and then the rest -- the same, in the same
--- order, nothing computed twice, as nothing is shared between two of
--- its uses.  Co's computations, handled by a continuation monad (the
--- C backend's handler of a program, heff.compile.lower's entry), are
--- such: a continuation `\x -> c` given `x` and the monad's argument at
--- once.  Each round finds what more of it there is (a lambda taking more
--- gives more where it is used), until none.
+-- computed given the first and then the rest, nothing computed twice, as
+-- nothing is shared between two of its uses.  Each round finds what more
+-- there is (a lambda taking more gives more where it is used).
 --
--- Then, each call with all its arguments at once (`saturate`): a
--- definition that is a function of `n` parameters is called directly
--- (`ECall`) wherever it is given `n` arguments or more; the same for
--- primitives.
+-- Then each call with all its arguments at once (`saturate`) is a direct
+-- call (`ECall`, `EPrimCall`).
 
 module heff.compile.callarity
 
@@ -42,93 +34,50 @@ freshMany k =
     zs <- freshMany (k - 1)
     pure (z :: zs)
 
-dropC : {a : Type} -> Int -> List a -> List a
-dropC n [] = Nil
-dropC n (x :: xs) = if n <= 0 then x :: xs else dropC (n - 1) xs
+renaming : List String -> List String -> OrdMap.OrdMap String IR.Expr
+renaming (y :: ys) (z :: zs) = OrdMap.insert (renaming ys zs) y (EVar z)
+renaming _ _ = OrdMap.empty
 
-nthOr : Int -> Int -> List Int -> Int
-nthOr d i [] = d
-nthOr d i (x :: xs) = if i == 0 then x else nthOr d (i - 1) xs
+type Tables = { paramCalls : OrdMap.OrdMap String (List Int) }
 
-isNth : Int -> String -> List String -> Bool
-isNth i x [] = False
-isNth i x (y :: ys) = if i == 0 then strEq x y else isNth (i - 1) x ys
+type GlobalUse = { calls : Int, uses : Int, takes : Int }
 
-zipTo : List String -> List String -> OrdMap.OrdMap String IR.Expr
-zipTo (y :: ys) (z :: zs) = OrdMap.insert (zipTo ys zs) y (EVar z)
-zipTo _ _ = OrdMap.empty
-
--- What is known of the calls
---------------------------------------------------------------------------------
-
--- | for each definition that is a function, how many arguments each of
--- | its parameters is given wherever it is used (0: it is not only
--- | called -- or not known)
-type Tables = { pa : OrdMap.OrdMap String (List Int) }
-
--- | a definition, as it is used: the fewest arguments any use gives it
--- | (a use that is no call, none), and how often it is used -- twice for
--- | a use where what uses it may be computed more than once (a function,
--- | or under a lambda); and how many parameters it takes (none: it is
--- | not a function)
-type GUse = { calls : Int, uses : Int, takes : Int }
-
--- | what is noted in a definition: how many arguments its parameters
--- | are given wherever they are used (the fewest), how the definitions
--- | are used (in it and in those before it), and whether a lambda in it,
--- | handed to a definition, takes fewer than that one gives it
 type Notes =
   { vars : OrdMap.OrdMap String Int
-  , globals : OrdMap.OrdMap String GUse
+  , globals : OrdMap.OrdMap String GlobalUse
   , dirty : Bool
   }
 
--- (a definition's: what it is, and its parameters -- one handed on to
--- itself, where it was, says nothing of its uses; and whether what is
--- here may be computed more than once)
 type Here =
   { key : String
   , params : List String
   , many : Bool
-  , ar : OrdMap.OrdMap String Int
+  , arities : OrdMap.OrdMap String Int
   }
 
 underLam : Here -> Here
-underLam h = { key = h.key, params = h.params, many = True, ar = h.ar }
+underLam h = { h | many = True }
 
--- (more than any use gives: a parameter used by none but itself)
+-- more than any use gives: a parameter used by none but itself
 unused : Int
 unused = 1000000
 
--- (a parameter's use, given `k`: the fewest kept; anything else no
--- parameter)
 lessOf : String -> Int -> Maybe Int -> Notes -> Notes
 lessOf x k (Just k0) n =
-  if k < k0
-  then { vars = OrdMap.insert n.vars x k
-       , globals = n.globals
-       , dirty = n.dirty
-       }
-  else n
+  if k < k0 then { n | vars = OrdMap.insert n.vars x k } else n
 lessOf x k Nothing n = n
 
 noteVar : String -> Int -> Notes -> Notes
 noteVar x k n = lessOf x k (OrdMap.lookup n.vars x) n
 
--- (what no more use can make take more: a function called with no more
--- than it takes; a value used twice, or not called)
-settled : GUse -> Bool
+settled : GlobalUse -> Bool
 settled u =
   if u.takes > 0 then u.calls <= u.takes else u.uses >= 2 || u.calls == 0
 
-withUse : String -> GUse -> Notes -> Notes
-withUse g u n =
-  { vars = n.vars
-  , globals = OrdMap.insert n.globals g u
-  , dirty = n.dirty
-  }
+withUse : String -> GlobalUse -> Notes -> Notes
+withUse g u n = { n | globals = OrdMap.insert n.globals g u }
 
-noteUse : Here -> String -> Int -> Maybe GUse -> Notes -> Notes
+noteUse : Here -> String -> Int -> Maybe GlobalUse -> Notes -> Notes
 noteUse here g k (Just u) n =
   if settled u then n
   else withUse
@@ -143,39 +92,28 @@ noteUse here g k Nothing n =
     g
     { calls = k
     , uses = if here.many then 2 else 1
-    , takes = fromMaybe 0 (OrdMap.lookup here.ar g)
+    , takes = fromMaybe 0 (OrdMap.lookup here.arities g)
     }
     n
 
--- (a use of `g`, given `k` arguments)
 noteGlobal : Here -> String -> Int -> Notes -> Notes
 noteGlobal here g k n = noteUse here g k (OrdMap.lookup n.globals g) n
 
 dirtied : Notes -> Notes
-dirtied n = { vars = n.vars, globals = n.globals, dirty = True }
+dirtied n = { n | dirty = True }
 
-paramIn : Int -> Maybe (List Int) -> Int
-paramIn j (Just ps) = nthOr 0 j ps
-paramIn j Nothing = 0
-
--- (what parameter `j` of `h` is given, as far as is known)
 paramOf : Tables -> String -> Int -> Int
-paramOf t h j = paramIn j (OrdMap.lookup t.pa h)
+paramOf t h j =
+  maybe 0 (\ps -> fromMaybe 0 (List.index ps j)) (OrdMap.lookup t.paramCalls h)
 
--- (a variable handed to `h` as its argument `j` -- past the parameters
--- `h` takes, to what it gives: given none that is known)
 handed : Tables -> Here -> String -> Int -> String -> Notes -> Notes
 handed t here h j x n =
-  if strEq h here.key && isNth j x here.params then n
+  if strEq h here.key && List.index here.params j == Just x then n
   else noteVar x (paramOf t h j) n
 
--- (a lambda handed to `h` as its argument `j`, taking fewer than `h`
--- gives it: to take them all)
 wants : Tables -> String -> Int -> List String -> Bool
 wants t h j ys = paramOf t h j > List.length ys
 
--- (the arguments of a call of `h`, from `j` on: a variable handed to
--- it, a lambda that may take more -- the rest walked as any expression)
 argsNote : Tables -> Here -> String -> Int -> List IR.Expr -> Notes -> Notes
 argsNote t here h j [] n = n
 argsNote t here h j (EVar x :: args) n =
@@ -184,29 +122,24 @@ argsNote t here h j (ELam ys _ :: args) n =
   argsNote t here h (j + 1) args (if wants t h j ys then dirtied n else n)
 argsNote t here h j (_ :: args) n = argsNote t here h (j + 1) args n
 
--- (an application, by its head: what it says of the head and of the
--- arguments it is given)
 appNote : Tables -> Here -> IR.Expr -> List IR.Expr -> Notes -> Notes
 appNote t here (EVar x) args n = noteVar x (List.length args) n
 appNote t here (EGlobal g) args n =
   argsNote t here g 0 args (noteGlobal here g (List.length args) n)
 appNote t here f args n = n
 
--- (but the variables handed to a definition: noted already)
 pushNonVars : List IR.Expr -> List IR.Expr -> List IR.Expr
 pushNonVars [] rest = rest
 pushNonVars (EVar _ :: args) rest = pushNonVars args rest
 pushNonVars (a :: args) rest = a :: pushNonVars args rest
 
--- (what is left of an application to walk: its arguments, and its head
--- unless it was noted)
 appPush : IR.Expr -> List IR.Expr -> List IR.Expr -> List IR.Expr
 appPush (EVar _) args rest = IR.appendI args rest
 appPush (EGlobal _) args rest = pushNonVars args rest
 appPush f args rest = f :: IR.appendI args rest
 
--- | what is noted of the uses in the worklist (a walk that makes no
--- | closure for each node, as one of `List.foldl` would)
+-- a walk of a worklist, making no closure for each node as `List.foldl`
+-- would
 usesW : Tables -> Here -> List IR.Expr -> Notes -> Notes
 usesW t here [] n = n
 usesW t here (EVar x :: rest) n = usesW t here rest (noteVar x 0 n)
@@ -227,39 +160,33 @@ paramsOf : IR.Expr -> List String
 paramsOf (ELam xs _) = xs
 paramsOf _ = Nil
 
--- (the parameters, each used by none yet)
 seeded : List String -> OrdMap.OrdMap String Int
 seeded xs = List.foldl (\m x -> OrdMap.insert m x unused) OrdMap.empty xs
 
--- (a definition's uses, noted after those of the definitions before it;
--- `ar`, the definitions' arities)
 defNotes : Tables
          -> OrdMap.OrdMap String Int
-         -> OrdMap.OrdMap String GUse
+         -> OrdMap.OrdMap String GlobalUse
          -> IR.Def
          -> Notes
 defNotes t ar gl d =
   usesW
     t
-    { key = d.key, params = paramsOf d.body, many = False, ar = ar }
+    { key = d.key, params = paramsOf d.body, many = False, arities = ar }
     [d.body]
     { vars = seeded (paramsOf d.body), globals = gl, dirty = False }
 
--- (a parameter, by what its uses gave it: none if it has none)
 givenOf : Maybe Int -> Int
 givenOf (Just k) = if k >= unused then 0 else k
 givenOf Nothing = 0
 
--- | what is known of the calls of the definitions: what their parameters
--- | are given, and how each definition is used
-type Known = { tables : Tables, globals : OrdMap.OrdMap String GUse }
+type Known = { tables : Tables, globals : OrdMap.OrdMap String GlobalUse }
 
 knownAdd : Known -> IR.Def -> Notes -> Known
 knownAdd k d@{ body = ELam xs _ } n =
   { tables =
-      { pa =
+      { paramCalls =
           OrdMap.insert
-            k.tables.pa
+            k.tables.paramCalls
             d.key
             (List.map (\x -> givenOf (OrdMap.lookup n.vars x)) xs)
       }
@@ -271,38 +198,29 @@ arityOne : OrdMap.OrdMap String Int -> IR.Def -> OrdMap.OrdMap String Int
 arityOne m d@{ body = ELam xs _ } = OrdMap.insert m d.key (List.length xs)
 arityOne m d = m
 
--- | the definitions that are functions, and of how many parameters
 arities : List IR.Def -> OrdMap.OrdMap String Int
 arities defs = List.foldl arityOne OrdMap.empty defs
-
--- Making the calls so
---------------------------------------------------------------------------------
 
 varsOf : List String -> List IR.Expr
 varsOf zs = List.map (\z -> EVar z) zs
 
--- (a way out given `zs` too: a lambda's parameters the first of them,
--- anything else applied to them)
 extendAt : List String -> IR.Expr -> IR.Expr
 extendAt [] e = e
 extendAt zs (ELam ys b) =
   if List.length ys > List.length zs
-  then ELam (dropC (List.length zs) ys) (IR.subst (zipTo ys zs) b)
+  then ELam (List.drop (List.length zs) ys) (IR.subst (renaming ys zs) b)
   else IR.waysMap
-      (extendAt (dropC (List.length ys) zs))
-      (IR.subst (zipTo ys zs) b)
+      (extendAt (List.drop (List.length ys) zs))
+      (IR.subst (renaming ys zs) b)
 extendAt zs (EApp f args) = EApp f (List.append args (varsOf zs))
 extendAt zs EAbandon = EAbandon
 extendAt zs e = EApp e (varsOf zs)
 
--- | `e` given `zs` too, in each way out of it
 -- | >>> extend ["z"] (ELet "t" (EInt 1) (ELam ["y"] (EVar "y")))
 -- | ELet "t" (EInt 1) (EVar "z")
 extend : List String -> IR.Expr -> IR.Expr
 extend zs e = IR.waysMap (extendAt zs) e
 
--- (a definition every call of which gives it more than it takes: it
--- takes them all)
 raiseTo : IR.Def -> List String -> IR.Expr -> Maybe Int -> S IR.Def
 raiseTo d xs b (Just m) =
   if m > List.length xs
@@ -312,11 +230,9 @@ raiseTo d xs b (Just m) =
   else pure d
 raiseTo d xs b Nothing = pure d
 
--- (a definition that is not a function, used once -- by a call, where
--- what uses it is computed once: the program's computation, given the
--- continuation of its handler by the program's entry -- is one, taking
--- what it is given: computed when it is called, once, as it was when
--- first used)
+-- a value used once, by a call where what uses it is computed once (the
+-- program's computation, given its handler's continuation by the entry),
+-- takes what it is given: computed when called, once, as when first used
 raiseOnce : IR.Def -> Maybe Int -> Maybe Int -> S IR.Def
 raiseOnce d (Just m) (Just 1) =
   if m > 0
@@ -326,16 +242,15 @@ raiseOnce d (Just m) (Just 1) =
   else pure d
 raiseOnce d calls uses = pure d
 
-callsOf : Maybe GUse -> Maybe Int
+callsOf : Maybe GlobalUse -> Maybe Int
 callsOf (Just u) = Just u.calls
 callsOf Nothing = Nothing
 
-usesOf : Maybe GUse -> Maybe Int
+usesOf : Maybe GlobalUse -> Maybe Int
 usesOf (Just u) = Just u.uses
 usesOf Nothing = Nothing
 
--- (by how the definitions were used, as the round before found them)
-raiseDef : OrdMap.OrdMap String GUse -> IR.Def -> S IR.Def
+raiseDef : OrdMap.OrdMap String GlobalUse -> IR.Def -> S IR.Def
 raiseDef gl d@{ body = ELam xs b } =
   raiseTo d xs b (callsOf (OrdMap.lookup gl d.key))
 raiseDef gl d =
@@ -344,8 +259,6 @@ raiseDef gl d =
     (callsOf (OrdMap.lookup gl d.key))
     (usesOf (OrdMap.lookup gl d.key))
 
--- (a lambda given to parameter `j` of `h`, which is given more wherever
--- it is used: it takes them all)
 expandArg : Tables -> String -> Int -> IR.Expr -> S IR.Expr
 expandArg t h j (ELam ys b) =
   if wants t h j ys
@@ -355,52 +268,47 @@ expandArg t h j (ELam ys b) =
   else pure (ELam ys b)
 expandArg t h j a = pure a
 
-type XGo = IR.Expr -> S IR.Expr
+type Expand = IR.Expr -> S IR.Expr
 
-expandArgs : XGo -> Tables -> String -> Int -> List IR.Expr -> S (List IR.Expr)
-expandArgs go t h j [] = pure Nil
-expandArgs go t h j (a :: args) = do
-  a1 <- go a
+expandArgs : Expand
+           -> Tables
+           -> String
+           -> Int
+           -> List IR.Expr
+           -> S (List IR.Expr)
+expandArgs expandIn t h j [] = pure Nil
+expandArgs expandIn t h j (a :: args) = do
+  a1 <- expandIn a
   a2 <- expandArg t h j a1
-  rest <- expandArgs go t h (j + 1) args
+  rest <- expandArgs expandIn t h (j + 1) args
   pure (a2 :: rest)
 
--- (an application, by its head)
-expandApp : XGo -> Tables -> IR.Expr -> List IR.Expr -> S IR.Expr
-expandApp go t (EGlobal g) args = do
-  as2 <- expandArgs go t g 0 args
+expandApp : Expand -> Tables -> IR.Expr -> List IR.Expr -> S IR.Expr
+expandApp expandIn t (EGlobal g) args = do
+  as2 <- expandArgs expandIn t g 0 args
   pure (EApp (EGlobal g) as2)
-expandApp go t f args = do
-  f2 <- go f
-  as2 <- traverseS go args
+expandApp expandIn t f args = do
+  f2 <- expandIn f
+  as2 <- traverseS expandIn args
   pure (EApp f2 as2)
 
--- | the lambdas given to definitions in it, each taking what it is given
-expandGo : Tables -> IR.Expr -> S IR.Expr
-expandGo t (EApp f args) = expandApp (expandGo t) t f args
-expandGo t (ECall g args) = do
-  as2 <- expandArgs (expandGo t) t g 0 args
+expandedIn : Tables -> IR.Expr -> S IR.Expr
+expandedIn t (EApp f args) = expandApp (expandedIn t) t f args
+expandedIn t (ECall g args) = do
+  as2 <- expandArgs (expandedIn t) t g 0 args
   pure (ECall g as2)
-expandGo t e = IR.traverseParts (\_ p -> expandGo t p) e
+expandedIn t e = IR.traverseParts (\_ p -> expandedIn t p) e
 
 expandDef : Tables -> IR.Def -> S IR.Def
 expandDef t d = do
-  b <- expandGo t d.body
+  b <- expandedIn t d.body
   pure (IR.mkDef d.key d.name b)
 
--- Rounds
---------------------------------------------------------------------------------
-
--- A round goes through the definitions in order -- each after those it
--- uses, as a program's are -- raising each the round before found
--- called with more, noting its uses, and, where it hands a lambda to a
--- definition before it that gives that more (known in this round
--- already), making the lambda take it all and noting it again.  What a
--- definition is called with is known only once its callers, after it,
--- are: it is raised the next round.
-
--- | a round so far: what is known (of the definitions gone through),
--- | the definitions made, last first, and the names drawn up to
+-- A round goes through the definitions in order, each after those it
+-- uses, raising each the round before found called with more, noting its
+-- uses, and making a lambda it hands to a definition before it, which
+-- gives that more, take it all.  What a definition is called with is known
+-- only once its callers, after it, are: it is raised the next round.
 type Acc = { known : Known, defs : List IR.Def, supply : Int }
 
 accWith : Known -> IR.Def -> Int -> Acc -> Acc
@@ -414,8 +322,6 @@ expandedThen ar acc (MkPair d n) =
     n
     acc
 
--- (a definition noted: if it hands a lambda more than it takes, the
--- lambda made to take it, and the definition noted again)
 notedThen : OrdMap.OrdMap String Int -> Acc -> IR.Def -> Int -> Notes -> Acc
 notedThen ar acc d n notes =
   if notes.dirty then expandedThen ar acc (expandDef acc.known.tables d n)
@@ -425,47 +331,31 @@ raisedThen : OrdMap.OrdMap String Int -> Acc -> Pair IR.Def Int -> Acc
 raisedThen ar acc (MkPair d n) =
   notedThen ar acc d n (defNotes acc.known.tables ar acc.known.globals d)
 
-stepDef : OrdMap.OrdMap String GUse
+stepDef : OrdMap.OrdMap String GlobalUse
         -> OrdMap.OrdMap String Int
         -> Acc
         -> IR.Def
         -> Acc
 stepDef before ar acc d = raisedThen ar acc (raiseDef before d acc.supply)
 
--- | the definitions, and the names drawn up to
 type Called = { defs : List IR.Def, supply : Int }
 
-sameInts : List Int -> List Int -> Bool
-sameInts [] [] = True
-sameInts (x :: xs) (y :: ys) = x == y && sameInts xs ys
-sameInts _ _ = False
-
-sameAll : List (List Int) -> List (List Int) -> Bool
-sameAll [] [] = True
-sameAll (x :: xs) (y :: ys) = sameInts x y && sameAll xs ys
-sameAll _ _ = False
-
--- (what the parameters are given, alike)
 sameTables : Tables -> Tables -> Bool
 sameTables a b =
-  OrdMap.size a.pa == OrdMap.size b.pa
-  && sameAll (OrdMap.values a.pa) (OrdMap.values b.pa)
+  OrdMap.size a.paramCalls == OrdMap.size b.paramCalls
+  && OrdMap.values a.paramCalls == OrdMap.values b.paramCalls
 
 type More = Known -> List IR.Def -> Int -> Called
 
--- (after a round: done if it changed nothing -- drew no name -- and
--- knew what the round before knew; else one more)
 afterRound : More -> Known -> Int -> Acc -> Called
 afterRound more before n acc =
   if acc.supply == n && sameTables before.tables acc.known.tables
   then { defs = List.reverse acc.defs, supply = n }
   else more acc.known (List.reverse acc.defs) acc.supply
 
--- | the most rounds there are: each notes the whole program again, and
--- | a fourth found next to nothing in the compiler's own (a lambda made
--- | to take more, its definition called with more, that one raised, and
--- | what its ways out call with more raised in turn: Co's computations,
--- | a handler known, take the three)
+-- each round notes the whole program again, and a fourth found next to
+-- nothing in the compiler's own: Co's computations, a handler known, take
+-- the three
 roundsMost : Int
 roundsMost = 3
 
@@ -478,14 +368,13 @@ rounds left before defs n =
       n
       (List.foldl
          (stepDef before.globals (arities defs))
-         { known = { tables = { pa = OrdMap.empty }, globals = OrdMap.empty }
+         { known =
+             { tables = { paramCalls = OrdMap.empty }, globals = OrdMap.empty }
          , defs = Nil
          , supply = n
          }
          defs)
 
--- | the definitions, each call of a definition, and of a lambda handed to
--- | one, at the arity it is made at -- names drawn from `n` on
 -- | >>> List.map (\(d : IR.Def) -> d.body) (callArity 0 [IR.mkDef "f" "f" (ELam ["x"] (ELam ["y"] (EVar "y"))), IR.mkDef "g" "g" (EApp (EGlobal "f") [EInt 1, EInt 2])]).defs
 -- | [ELam ["x", "z$0"] (EVar "z$0"), EApp (EGlobal "f") [EInt 1, EInt 2]]
 -- | >>> List.map (\(d : IR.Def) -> d.body) (callArity 0 [IR.mkDef "op" "op" (ELam ["k"] (EApp (EVar "k") [EInt 1, EInt 2])), IR.mkDef "g" "g" (EApp (EGlobal "op") [ELam ["x"] (EGlobal "h")])]).defs
@@ -494,47 +383,45 @@ callArity : Int -> List IR.Def -> Called
 callArity n defs =
   rounds
     roundsMost
-    { tables = { pa = OrdMap.empty }, globals = OrdMap.empty }
+    { tables = { paramCalls = OrdMap.empty }, globals = OrdMap.empty }
     defs
     n
 
--- All the arguments at once
---------------------------------------------------------------------------------
-
-restOf : IR.Expr -> List IR.Expr -> IR.Expr
-restOf f args = if List.length args == 0 then f else EApp f args
+appliedToRest : IR.Expr -> List IR.Expr -> IR.Expr
+appliedToRest f args = if List.length args == 0 then f else EApp f args
 
 callOf : (IR.Expr -> IR.Expr)
        -> OrdMap.OrdMap String Int
        -> IR.Expr
        -> List IR.Expr
        -> IR.Expr
-callOf go ar h@(EGlobal g) args = case OrdMap.lookup ar g of
+callOf saturateIn ar h@(EGlobal g) args = case OrdMap.lookup ar g of
   Just n ->
     if List.length args >= n
-    then restOf (ECall g (List.take n args)) (List.drop n args)
-    else EApp (go h) args
-  Nothing -> EApp (go h) args
-callOf go ar h@(EPrim p) args =
+    then appliedToRest (ECall g (List.take n args)) (List.drop n args)
+    else EApp (saturateIn h) args
+  Nothing -> EApp (saturateIn h) args
+callOf saturateIn ar h@(EPrim p) args =
   if List.length args >= primArity p
-  then restOf
+  then appliedToRest
       (EPrimCall p (List.take (primArity p) args))
       (List.drop (primArity p) args)
-  else EApp (go h) args
-callOf go ar h args = EApp (go h) args
+  else EApp (saturateIn h) args
+callOf saturateIn ar h args = EApp (saturateIn h) args
 
--- (an application taken apart: its head, its arguments gone through)
 spineOf : (IR.Expr -> IR.Expr)
         -> OrdMap.OrdMap String Int
         -> Pair IR.Expr (List IR.Expr)
         -> IR.Expr
-spineOf go ar (MkPair h args) = callOf go ar h (List.map go args)
+spineOf saturateIn ar (MkPair h args) =
+  callOf saturateIn ar h (List.map saturateIn args)
 
-satGo : OrdMap.OrdMap String Int -> IR.Expr -> IR.Expr
-satGo ar (EApp f args) = spineOf (satGo ar) ar (IR.spine (EApp f args))
-satGo ar e = IR.mapParts (\_ p -> satGo ar p) e
+saturatedIn : OrdMap.OrdMap String Int -> IR.Expr -> IR.Expr
+saturatedIn ar (EApp f args) =
+  spineOf (saturatedIn ar) ar (IR.spine (EApp f args))
+saturatedIn ar e = IR.mapParts (\_ p -> saturatedIn ar p) e
 
 -- | >>> (saturate (arities [{ key = "f", name = "f", body = ELam ["x", "y"] (EVar "x") }]) { key = "g", name = "g", body = EApp (EGlobal "f") [EInt 1, EInt 2] }).body
 -- | ECall "f" [EInt 1, EInt 2]
 saturate : OrdMap.OrdMap String Int -> IR.Def -> IR.Def
-saturate ar d = { key = d.key, name = d.name, body = satGo ar d.body }
+saturate ar d = { d | body = saturatedIn ar d.body }

@@ -1,6 +1,5 @@
--- Borrowing, for the C backend: which of each function's parameters
--- are lent to it, not given (heff.compile.facts's `lent`), worked out
--- over the program in monadic form (heff.compile.lower).
+-- Which of each function's parameters are lent to it, not given
+-- (heff.compile.facts's `lent`), over the program in monadic form.
 
 module heff.compile.borrow
 
@@ -12,21 +11,13 @@ borOf : OrdMap.OrdMap String (List Int) -> String -> List Int
 borOf bor g = fromMaybe Nil (OrdMap.lookup bor g)
 
 paramsAt : Bool -> List Int -> List String -> List String
-paramsAt want bi xs =
+paramsAt lent lentIndices xs =
   List.map
-    fst
+    snd
     (List.keepIf
-       (\p ->
-          if want then List.elem (snd p) bi
-          else not (List.elem (snd p) bi))
-       (List.zipWith
-          (\x i -> MkPair x i)
-          xs
-          (List.range 0 (List.length xs - 1))))
+       (\p -> List.elem (fst p) lentIndices == lent)
+       (List.indexed xs))
 
--- | whether a primitive only reads the strings, bytes or arrays it is given,
--- | with a form in the runtime that is lent them (`_lent`, given a mask
--- | of the operands given it)
 lendingPrim : Prim -> Bool
 lendingPrim StrLength = True
 lendingPrim StrSlice = True
@@ -53,48 +44,37 @@ lendingPrim BytesHasAt = True
 lendingPrim BytesFind = True
 lendingPrim _ = False
 
--- A function's parameter is lent, not given (borrowed), where the
--- function only looks at it: matches on it, lends it on to a call's
--- borrowed parameter, or to a `lendingPrim`, or sets a field of it (a
--- destination, heff.compile.trmc) -- the fields a match on it binds are
--- then lent too, and so is what is set in it.  The caller keeps its reference; the callee counts none.  A
--- parameter one of whose matches builds a tag of the matched one's size
--- stays given (its cell is reused there), and so does one a loop (a call
--- of itself) would be given a value held.  A loop's parameter that
--- every step of it is lent -- the loop holds the value from one step to
--- the next -- is lent too, though a step gives it away: that step takes
--- a reference of its own (heff.compile.refcount's dup of what is lent),
--- where a given one would have the step before it take one for it, and
--- the steps that do not give it away drop it.  (A cown a loop sends to,
--- one of four each step: one count where it was four and three drops.)
--- Every parameter is lent at first; what is not is taken away until
--- nothing changes.
+-- A parameter is lent where the function only looks at it: matches on
+-- it, lends it on to a call's lent parameter or a `lendingPrim`, or sets a
+-- field of it (a destination, heff.compile.trmc); the fields a match on it
+-- binds, and what is set in it, are lent too.  One whose match builds a tag
+-- of the matched one's size stays given (its cell is reused), and so does
+-- one a loop would be given a value held.  A loop's parameter every step
+-- is lent is lent though a step gives it away: that step takes a reference
+-- of its own, where a given one would have the step before take one for it
+-- and the steps not giving it away drop it.  Every parameter is lent at
+-- first; what is not is taken away until nothing changes.
 
 isVar : String -> IR.Expr -> Bool
 isVar p (EVar x) = strEq p x
 isVar p _ = False
 
-indexedE : List IR.Expr -> List (Pair IR.Expr Int)
-indexedE es =
-  List.zipWith (\e i -> MkPair e i) es (List.range 0 (List.length es - 1))
-
--- (... of a condition: a comparison's operands as a primitive's, a
--- `Bool` looked at as a match's)
 onlyLentCond : (IR.Expr -> Bool) -> String -> IR.Cond -> Bool
-onlyLentCond go p (CRel q a b) =
+onlyLentCond onlyLentIn p (CRel q a b) =
   List.all
-    (\x -> (isVar p x && lendingPrim q) || go x)
+    (\x -> (isVar p x && lendingPrim q) || onlyLentIn x)
     [a, b]
-onlyLentCond go p (CTest e) = isVar p e || go e
-onlyLentCond go p (CNot c) = onlyLentCond go p c
-onlyLentCond go p (CIf a b c) =
-  onlyLentCond go p a && onlyLentCond go p b && onlyLentCond go p c
-onlyLentCond go p c = True
+onlyLentCond onlyLentIn p (CTest e) = isVar p e || onlyLentIn e
+onlyLentCond onlyLentIn p (CNot c) = onlyLentCond onlyLentIn p c
+onlyLentCond onlyLentIn p (CIf a b c) =
+  onlyLentCond onlyLentIn p a
+  && onlyLentCond onlyLentIn p b
+  && onlyLentCond onlyLentIn p c
+onlyLentCond onlyLentIn p c = True
 
--- (each use of `p` in it only looked at or lent: written out, as
--- `loopLent` is, not by `IR.partsOnto` -- each is asked of each
--- parameter of each function, round after round, and so the compiler
--- compiling itself took a few in a thousand more instructions)
+-- written out, as `loopLent` is, not by `IR.partsOnto`: asked of every
+-- parameter round after round, that cost the compiler a few in a thousand
+-- instructions compiling itself
 onlyLent : OrdMap.OrdMap String (List Int) -> String -> IR.Expr -> Bool
 onlyLent bor p (EVar x) = not (strEq p x)
 onlyLent bor p (EMatch s arms) =
@@ -103,9 +83,9 @@ onlyLent bor p (EMatch s arms) =
 onlyLent bor p (ECall g args) =
   List.all
     (\pr ->
-       (isVar p (fst pr) && List.elem (snd pr) (borOf bor g))
-       || onlyLent bor p (fst pr))
-    (indexedE args)
+       (isVar p (snd pr) && List.elem (fst pr) (borOf bor g))
+       || onlyLent bor p (snd pr))
+    (List.indexed args)
 onlyLent bor p (ELam _ b) = onlyLent bor p b
 onlyLent bor p (EApp f args) = List.all (onlyLent bor p) (f :: args)
 onlyLent bor p (ELet _ a b) = onlyLent bor p a && onlyLent bor p b
@@ -123,138 +103,123 @@ onlyLent bor p (ESet _ a b) = onlyLent bor p a && onlyLent bor p b
 onlyLent bor p (EValues es) = List.all (onlyLent bor p) es
 onlyLent bor p _ = True
 
--- (whether some node of the worklist is one `f` holds of)
-anyW : (IR.Expr -> Bool) -> List IR.Expr -> Bool
-anyW f [] = False
-anyW f (e :: rest) = f e || anyW f (IR.partsOnto e rest)
+anyNode : (IR.Expr -> Bool) -> List IR.Expr -> Bool
+anyNode f [] = False
+anyNode f (e :: rest) = f e || anyNode f (IR.partsOnto e rest)
 
--- (a tag of `n` fields -- not a tuple, which is no cell,
--- heff.compile.cpr)
 buildsHere : Int -> IR.Expr -> Bool
 buildsHere n (ETag t args _) = List.length args == n && not (IR.isTupleTag t)
 buildsHere n _ = False
 
--- (whether it builds one)
 buildsSize : Int -> IR.Expr -> Bool
-buildsSize n e = anyW (buildsHere n) [e]
+buildsSize n e = anyNode (buildsHere n) [e]
 
 armReuses : IR.Arm -> Bool
 armReuses (MkArm _ vs b) = not (List.null vs) && buildsSize (List.length vs) b
 
--- (a match on `p` that may reuse its cell)
 reusesHere : String -> IR.Expr -> Bool
 reusesHere p (EMatch s arms) = isVar p s && List.any armReuses arms
 reusesHere p _ = False
 
--- (whether a match in it may reuse the cell of `p`)
 reuses : String -> IR.Expr -> Bool
-reuses p e = anyW (reusesHere p) [e]
+reuses p e = anyNode (reusesHere p) [e]
 
 scrutLent : List String -> IR.Expr -> Bool
-scrutLent ds (EVar x) = List.elem x ds
-scrutLent ds _ = False
+scrutLent lentNames (EVar x) = List.elem x lentNames
+scrutLent lentNames _ = False
 
--- Elements lent: `let x = arrayIndex a i`, `a` lent, is lent too -- the
--- array holds it while it is lent -- where `x` is known to be no number
--- an array may keep flat (heff.compile.refcount's "Elements lent", which
--- reads it so): a match (not an `if`) looks at it, or the function is
--- given it, calling itself, at a parameter a match looks at.  So a walk
--- down nested arrays, a trie's lookup, lends each level on to the next.
+-- `let x = arrayIndex a i`, `a` lent, is lent too (the array holds it)
+-- where `x` is known to be no number an array may keep flat: a match, not
+-- an `if`, looks at it, or the function gives it to itself at a parameter a
+-- match looks at (heff.compile.refcount's "Elements lent" reads it so).  A
+-- walk down nested arrays, a trie's lookup, lends each level to the next.
 
--- | a function, as it calls itself: its key, its parameters, its body
 type Loop = { key : String, params : List String, body : IR.Expr }
 
--- (whether a match's arms, as `IR.boolArms` has them, are no `if`'s)
 notIf : Maybe (Pair IR.Expr IR.Expr) -> Bool
 notIf Nothing = True
 notIf (Just _) = False
 
--- (a match, not an `if`, looking at `x`)
 matchOn : String -> IR.Expr -> Bool
 matchOn x (EMatch s arms) = isVar x s && notIf (IR.boolArms arms)
 matchOn x _ = False
 
--- (whether `x` is given at one of the parameters a match in `b` looks at)
 taggedArg : IR.Expr -> String -> List String -> List IR.Expr -> Bool
 taggedArg b x (p :: ps) (a :: rest) =
-  (isVar x a && anyW (matchOn p) [b]) || taggedArg b x ps rest
+  (isVar x a && anyNode (matchOn p) [b]) || taggedArg b x ps rest
 taggedArg b x _ _ = False
 
--- (a call of the function itself giving `x` where a match looks at it)
 loopOn : Loop -> String -> IR.Expr -> Bool
-loopOn lp x (ECall g args) =
-  strEq g lp.key && taggedArg lp.body x lp.params args
-loopOn lp x _ = False
+loopOn loop x (ECall g args) =
+  strEq g loop.key && taggedArg loop.body x loop.params args
+loopOn loop x _ = False
 
--- (`let x = a`, an element of an array lent with `ds`, lent too; and
--- what is set in a field of a cell lent, a destination (heff.compile.trmc),
--- held by it)
 peeks : Loop -> List String -> String -> IR.Expr -> IR.Expr -> Bool
-peeks lp ds x (EPrimCall ArrayIndex (a :: _)) b =
-  scrutLent ds a
-  && anyW (\e -> matchOn x e || loopOn lp x e) [b]
-peeks lp ds x (EPrimCall SetField (d :: _)) b = scrutLent ds d
-peeks lp ds x _ b = False
+peeks loop lentNames x (EPrimCall ArrayIndex (a :: _)) b =
+  scrutLent lentNames a
+  && anyNode (\e -> matchOn x e || loopOn loop x e) [b]
+peeks loop lentNames x (EPrimCall SetField (d :: _)) b = scrutLent lentNames d
+peeks loop lentNames x _ b = False
 
--- (the variables lent with `ds`: the fields of matches on them, and
--- their elements (above))
 lentVars : Loop -> List String -> IR.Expr -> List String
-lentVars lp ds (EMatch s arms) =
+lentVars loop lentNames (EMatch s arms) =
   List.concatMap
     (\a ->
-       if scrutLent ds s
+       if scrutLent lentNames s
        then List.append
            (IR.armVars a)
-           (lentVars lp (List.append (IR.armVars a) ds) (IR.armBody a))
-       else lentVars lp ds (IR.armBody a))
+           (lentVars loop (List.append (IR.armVars a) lentNames) (IR.armBody a))
+       else lentVars loop lentNames (IR.armBody a))
     arms
-lentVars lp ds (ELet x a b) =
+lentVars loop lentNames (ELet x a b) =
   List.append
-    (lentVars lp ds a)
-    (if peeks lp ds x a b then x :: lentVars lp (x :: ds) b
-     else lentVars lp ds b)
-lentVars lp ds (ESet _ a b) = List.append (lentVars lp ds a) (lentVars lp ds b)
-lentVars lp ds _ = Nil
+    (lentVars loop lentNames a)
+    (if peeks loop lentNames x a b then x :: lentVars loop (x :: lentNames) b
+     else lentVars loop lentNames b)
+lentVars loop lentNames (ESet _ a b) =
+  List.append (lentVars loop lentNames a) (lentVars loop lentNames b)
+lentVars loop lentNames _ = Nil
 
--- (what a step of a loop may give a parameter it is lent: one of `ds`,
--- or a literal that counts no reference, as heff.compile.refcount's
--- `uncounted` has them, nothing dropped after the call -- what a cycle gives the
--- parameters of another of its functions, never read (heff.compile.cycles's
--- pads))
+-- a literal that counts no reference, as heff.compile.refcount's
+-- `uncounted` has them: what a cycle pads the parameters of another of its
+-- functions with (heff.compile.cycles)
 held : List String -> IR.Expr -> Bool
-held ds (EStr _) = True
-held ds (EInt n) = 0 - 1152921504606846976 < n && n < 1152921504606846976
-held ds (ETag _ [] _) = True
-held ds a = List.any (\d -> isVar d a) ds
+held lentNames (EStr _) = True
+held lentNames (EInt n) = 0 - 1152921504606846976 < n && n < 1152921504606846976
+held lentNames (ETag _ [] _) = True
+held lentNames a = List.any (\d -> isVar d a) lentNames
 
--- (each call of `key` given at `i` one of `ds` -- not under a lambda: a
--- call there is the closure's, no step of the loop (no jump back to its
--- start), and a value it holds given there it drops after the call, as
--- any caller of a function lent one does; the names and literals hold no
--- call)
+-- not under a lambda: a call there is the closure's, no step of the loop,
+-- and it drops after the call a value it gives, as any lending caller does
 loopLent : String -> Int -> List String -> IR.Expr -> Bool
-loopLent key i ds (ECall g args) =
+loopLent key i lentNames (ECall g args) =
   (not (strEq g key)
    || List.all
-     (\pr -> not (snd pr == i) || held ds (fst pr))
-     (indexedE args))
-  && List.all (loopLent key i ds) args
-loopLent key i ds (EMatch s arms) =
-  loopLent key i ds s && List.all (\a -> loopLent key i ds (IR.armBody a)) arms
-loopLent key i ds (ELet _ a b) = loopLent key i ds a && loopLent key i ds b
-loopLent key i ds (ETag _ args _) = List.all (loopLent key i ds) args
-loopLent key i ds (EApp f args) = List.all (loopLent key i ds) (f :: args)
-loopLent key i ds (EBool c) = List.all (loopLent key i ds) (IR.condParts c)
-loopLent key i ds (ESet _ a b) = loopLent key i ds a && loopLent key i ds b
-loopLent key i ds (EValues es) = List.all (loopLent key i ds) es
-loopLent key i ds (ERecord fs _) = List.all (\f -> loopLent key i ds (snd f)) fs
-loopLent key i ds (EProj e _ _ _) = loopLent key i ds e
-loopLent key i ds (EPrimCall _ args) = List.all (loopLent key i ds) args
-loopLent key i ds (ELam _ _) = True
-loopLent key i ds _ = True
+     (\pr -> not (fst pr == i) || held lentNames (snd pr))
+     (List.indexed args))
+  && List.all (loopLent key i lentNames) args
+loopLent key i lentNames (EMatch s arms) =
+  loopLent key i lentNames s
+  && List.all (\a -> loopLent key i lentNames (IR.armBody a)) arms
+loopLent key i lentNames (ELet _ a b) =
+  loopLent key i lentNames a && loopLent key i lentNames b
+loopLent key i lentNames (ETag _ args _) =
+  List.all (loopLent key i lentNames) args
+loopLent key i lentNames (EApp f args) =
+  List.all (loopLent key i lentNames) (f :: args)
+loopLent key i lentNames (EBool c) =
+  List.all (loopLent key i lentNames) (IR.condParts c)
+loopLent key i lentNames (ESet _ a b) =
+  loopLent key i lentNames a && loopLent key i lentNames b
+loopLent key i lentNames (EValues es) = List.all (loopLent key i lentNames) es
+loopLent key i lentNames (ERecord fs _) =
+  List.all (\f -> loopLent key i lentNames (snd f)) fs
+loopLent key i lentNames (EProj e _ _ _) = loopLent key i lentNames e
+loopLent key i lentNames (EPrimCall _ args) =
+  List.all (loopLent key i lentNames) args
+loopLent key i lentNames (ELam _ _) = True
+loopLent key i lentNames _ = True
 
--- (whether a call of `key` is in it, not under a lambda: a step of the
--- loop, as `loopLent` reads one)
 steps : String -> IR.Expr -> Bool
 steps key (ECall g args) = strEq g key || List.any (steps key) args
 steps key (EMatch s arms) =
@@ -277,11 +242,11 @@ lentAt : OrdMap.OrdMap String (List Int)
        -> List String
        -> Int
        -> Bool
-lentAt bor key xs b ds i = case List.drop i xs of
+lentAt bor key xs b lentNames i = case List.drop i xs of
   p :: _ ->
     (onlyLent bor p b || steps key b)
     && not (reuses p b)
-    && loopLent key i ds b
+    && loopLent key i lentNames b
   [] -> False
 
 borDef : OrdMap.OrdMap String (List Int)
@@ -310,7 +275,6 @@ borSize : OrdMap.OrdMap String (List Int) -> Int
 borSize bor =
   List.sum (List.map (\p -> List.length (snd p)) (OrdMap.toList bor))
 
--- (again until no parameter is taken away: `size` how many were lent)
 borFix : List IR.Def
        -> Int
        -> OrdMap.OrdMap String (List Int)
@@ -326,14 +290,11 @@ borAll m d@{ body = ELam xs _ } =
   OrdMap.insert m d.key (List.range 0 (List.length xs - 1))
 borAll m d = m
 
--- What is lent only grows with what is lent (to the function itself, to
--- those it calls), and a parameter is only ever taken away: so what is
--- left is the greatest fixpoint, whatever the order -- a component of
--- the calls at a time, the components it calls first, what they are lent
--- known, comes to what the whole program at once would.
+-- What is lent only grows with what is lent, and a parameter is only ever
+-- taken away: what is left is the greatest fixpoint whatever the order, so
+-- a component at a time, those it calls first, comes to what the whole
+-- program at once would.
 
--- | the borrowed parameters of a component's functions `defs`, by index,
--- | those of the functions they call outside it `known`
 -- | >>> OrdMap.size (borrowingIn OrdMap.empty [IR.mkDef "f" "f" (ELam ["x"] (EVar "x"))])
 -- | 1
 borrowingIn : OrdMap.OrdMap String (List Int)
