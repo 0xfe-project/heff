@@ -10,10 +10,17 @@ import heff.elab.params as Params
 import heff.syntax.presyntax as Presyntax
 import std.ordmap as OrdMap
 
-type Err = { span : Params.Span, msg : String }
+type Err = { span : Params.Span, code : Maybe Int, msg : String }
 
 mkErr : Params.Span -> String -> Err
-mkErr span msg = { span = span, msg = msg }
+mkErr span msg = { span = span, code = Nothing, msg = msg }
+
+guardLeavesOut : Params.Span -> Err
+guardLeavesOut span =
+  { span = span
+  , code = Just 17
+  , msg = Params.nonExhaustive "the values the condition rejects"
+  }
 
 bind : {a b : Type} -> Either Err a -> (a -> Either Err b) -> Either Err b
 bind (Left e) f = Left e
@@ -93,10 +100,17 @@ binPat : List BinSeg -> Params.Span -> MatchPat
 binPat [s] sp = soleBin s s.value s.ty s.size sp
 binPat segs sp = PBin segs sp
 
-type Clause = { pats : List MatchPat, rhs : Presyntax.Checkable }
+type Clause =
+  { pats : List MatchPat
+  , cond : Maybe Presyntax.Inferable
+  , rhs : Presyntax.Checkable
+  }
 
 mkClause : List MatchPat -> Presyntax.Checkable -> Clause
-mkClause pats rhs = { pats = pats, rhs = rhs }
+mkClause pats rhs = { pats = pats, cond = Nothing, rhs = rhs }
+
+withPats : List MatchPat -> Clause -> Clause
+withPats pats r = { r | pats = pats }
 
 appendC : {a : Type} -> List a -> List a -> List a
 appendC [] ys = ys
@@ -320,10 +334,12 @@ piIdents r (PiInstance x _ _ t) acc = x :: r.typ t acc
 piIdents r (PiAnon d) acc = r.typ d acc
 
 altIdents : Idents
-          -> Params.Spanned (Presyntax.Alt Presyntax.Checkable)
+          -> Params.Spanned
+            (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
           -> List String
           -> List String
-altIdents r (At (MkAlt p b) _) acc = patIdents p (r.chk b acc)
+altIdents r (At (MkAlt p c b) _) acc =
+  patIdents p (r.chk b (maybe acc (\g -> r.inf g acc) c))
 
 paramIdents : Idents
             -> Params.Spanned (Presyntax.Param Presyntax.TypeForm)
@@ -438,7 +454,10 @@ identsOf n acc = idents.chk n acc
 -- | before `acc`
 rowNames : Clause -> List String -> List String
 rowNames r acc =
-  namesOfAll (\p a -> appendC (patVars p) a) r.pats (identsOf r.rhs acc)
+  namesOfAll
+    (\p a -> appendC (patVars p) a)
+    r.pats
+    (identsOf r.rhs (maybe acc (\c -> idents.inf c acc) r.cond))
 
 fresh : List String -> String -> String
 fresh used x = if List.elem x used then fresh used (x ^ "'") else x
@@ -492,10 +511,13 @@ type Renamer =
 
 -- | `p -> e`: `x` is `v` in `e`, unless `p` binds `x`
 renameAlt : Renamer
-          -> Params.Spanned (Presyntax.Alt Presyntax.Checkable)
-          -> Params.Spanned (Presyntax.Alt Presyntax.Checkable)
-renameAlt r (At (MkAlt p b) sp) =
-  if binds r.x p then At (MkAlt p b) sp else At (MkAlt p (r.chk b)) sp
+          -> Params.Spanned
+            (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+          -> Params.Spanned
+            (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+renameAlt r (At (MkAlt p c b) sp) =
+  if binds r.x p then At (MkAlt p c b) sp
+  else At (MkAlt p (Presyntax.mapMaybe r.inf c) (r.chk b)) sp
 
 renameArg : Renamer
           -> Params.Spanned (Presyntax.Arg Presyntax.Checkable)
@@ -701,6 +723,18 @@ bindVar v (PVar x) e =
   if not (strEq x "_") && not (strEq x v) then rename x v e else e
 bindVar v _ e = e
 
+bindCond : String -> MatchPat -> Presyntax.Inferable -> Presyntax.Inferable
+bindCond v (PVar x) c =
+  if not (strEq x "_") && not (strEq x v) then (renamer x v).inf c else c
+bindCond v _ c = c
+
+bindRow : String -> MatchPat -> Clause -> Clause
+bindRow v p r =
+  { r
+  | cond = Presyntax.mapMaybe (bindCond v p) r.cond
+  , rhs = bindVar v p r.rhs
+  }
+
 isTagP : MatchPat -> Bool
 isTagP (PTag _ _ _) = True
 isTagP _ = False
@@ -820,9 +854,7 @@ type TagCol =
 -- | (in the arm of a tag of `n` arguments, as many `_`)
 anyIn : Int -> Int -> Clause -> Clause
 anyIn c n a =
-  mkClause
-    (spliceAt c (List.map (\(i : Int) -> PVar "_") (upTo n)) a.pats)
-    a.rhs
+  withPats (spliceAt c (List.map (\(i : Int) -> PVar "_") (upTo n)) a.pats) a
 
 anyArm : Int -> Clause -> TagArm -> TagArm
 anyArm c a arm =
@@ -875,10 +907,9 @@ tagColAt c v col r (PTag t ps sp) =
     c
     col
     { tag = t, arity = List.length ps, pats = ps, span = sp }
-    (mkClause (spliceAt c ps r.pats) r.rhs)
+    (withPats (spliceAt c ps r.pats) r)
     (OrdMap.lookup col.arms t)
-tagColAt c v col r (PVar x) =
-  anyStep c col (mkClause r.pats (bindVar v (PVar x) r.rhs))
+tagColAt c v col r (PVar x) = anyStep c col (bindRow v (PVar x) r)
 tagColAt c v col r (PLit l) = anyStep c col r
 tagColAt c v col r (PRec _ _) = col
 tagColAt c v col r (PBin _ _) = col
@@ -913,7 +944,10 @@ armWith : CK
         -> Int
         -> TagArm
         -> List String
-        -> Either Err (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+        -> Either
+          Err
+          (Params.Spanned
+             (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
 armWith r used bound sp vars c arm fs = do
   u <-
     bindU
@@ -946,7 +980,9 @@ armOf : CK
       -> Int
       -> String
       -> TagArm
-      -> Either Err (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+      -> Either
+        Err
+        (Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
 armOf r used bound sp vars c v arm =
   armWith r used bound sp vars c arm (armFields used bound arm.rows c arm.row v)
 
@@ -957,9 +993,8 @@ litYesOne : Int
           -> List Clause
           -> List Clause
 litYesOne c l v r acc = case patAt c r of
-  PLit l' ->
-    if sameLit l l' then mkClause (dropAt c r.pats) r.rhs :: acc else acc
-  PVar x -> mkClause (dropAt c r.pats) (bindVar v (PVar x) r.rhs) :: acc
+  PLit l' -> if sameLit l l' then withPats (dropAt c r.pats) r :: acc else acc
+  PVar x -> withPats (dropAt c r.pats) (bindRow v (PVar x) r) :: acc
   PTag _ _ _ -> acc
   PRec _ _ -> acc
   PAs _ _ -> acc
@@ -1049,12 +1084,6 @@ noLitHere sp c rows =
 clausePats : Clause -> List MatchPat
 clausePats r = r.pats
 
-clauseRhs : Clause -> Presyntax.Checkable
-clauseRhs r = r.rhs
-
-bindPair : Presyntax.Checkable -> Pair String MatchPat -> Presyntax.Checkable
-bindPair e (MkPair v p) = bindVar v p e
-
 defaultOf : CK
           -> List String
           -> List String
@@ -1065,7 +1094,9 @@ defaultOf : CK
           -> List Clause
           -> Either
             Err
-            (List (Params.Spanned (Presyntax.Alt Presyntax.Checkable)))
+            (List
+               (Params.Spanned
+                  (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)))
 defaultOf r used bound sp vars rows c [] = Right Nil
 defaultOf r used bound sp vars rows c rest = do
   b <-
@@ -1076,9 +1107,9 @@ defaultOf r used bound sp vars rows c rest = do
       (dropAt c vars)
       (List.map
          (\(row : Clause) ->
-            mkClause
+            withPats
               (dropAt c row.pats)
-              (bindVar (varAt vars c) (patAt c row) row.rhs))
+              (bindRow (varAt vars c) (patAt c row) row))
          rest)
   pure [Presyntax.alt (At (PatVar "_") sp) b]
 
@@ -1092,7 +1123,9 @@ defaultArm : CK
            -> Int
            -> Either
              Err
-             (List (Params.Spanned (Presyntax.Alt Presyntax.Checkable)))
+             (List
+                (Params.Spanned
+                   (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)))
 defaultArm r used bound sp vars rows c =
   defaultOf
     r
@@ -1173,13 +1206,13 @@ orWildcard Nothing = PVar "_"
 recSpecialize : Int -> List String -> String -> Clause -> Clause
 recSpecialize c fs v r = case patAt c r of
   PRec fps _ ->
-    mkClause
+    withPats
       (spliceAt c (List.map (\f -> orWildcard (lookupField f fps)) fs) r.pats)
-      r.rhs
+      r
   _ ->
-    mkClause
+    withPats
       (spliceAt c (List.map (\(f : String) -> PVar "_") fs) r.pats)
-      (bindVar v (patAt c r) r.rhs)
+      (bindRow v (patAt c r) r)
 
 -- | (`fs`: the fields named, `rows`: the rows taken apart by them)
 recSubs : List String
@@ -2098,24 +2131,54 @@ compileAt r used bound sp vars rows c p =
   tagsAt r used bound sp vars rows c (tagCol c (varAt vars c) rows)
 
 -- | `x@p` matched against the variable `v`: `p`, and `x` means `v`
-peelAs : String
-       -> MatchPat
-       -> Presyntax.Checkable
-       -> Pair MatchPat Presyntax.Checkable
-peelAs v (PAs x p) e = peelAs v p (bindVar v (PVar x) e)
-peelAs v p e = MkPair p e
+peelAs : String -> MatchPat -> Clause -> Pair MatchPat Clause
+peelAs v (PAs x p) r = peelAs v p (bindRow v (PVar x) r)
+peelAs v p r = MkPair p r
 
 consPat : MatchPat -> Clause -> Clause
-consPat p r = mkClause (p :: r.pats) r.rhs
+consPat p r = withPats (p :: r.pats) r
 
 -- | a row, no column of it `x@p`
-peelCols : List String -> List MatchPat -> Presyntax.Checkable -> Clause
-peelCols (v :: vs) (p :: ps) e = case peelAs v p e of
-  MkPair p' e' -> consPat p' (peelCols vs ps e')
-peelCols _ ps e = mkClause ps e
+peelCols : List String -> List MatchPat -> Clause -> Clause
+peelCols (v :: vs) (p :: ps) r = case peelAs v p r of
+  MkPair p' r' -> consPat p' (peelCols vs ps r')
+peelCols _ ps r = withPats ps r
 
 peelRow : List String -> Clause -> Clause
-peelRow vars r = peelCols vars r.pats r.rhs
+peelRow vars r = peelCols vars r.pats r
+
+orElse : Params.Span
+       -> Presyntax.Inferable
+       -> Presyntax.Checkable
+       -> Presyntax.Checkable
+       -> Presyntax.Checkable
+orElse sp c a b =
+  At
+    (CMatch
+       c
+       [ Presyntax.alt (Presyntax.patTag "True" (Params.spanOf c) Nil) a
+       , Presyntax.alt (Presyntax.patTag "False" (Params.spanOf c) Nil) b
+       ])
+    sp
+
+leaf : CK
+     -> List String
+     -> List String
+     -> Params.Span
+     -> List String
+     -> Clause
+     -> List Clause
+     -> Either Err Presyntax.Checkable
+leaf r used bound sp vars row rest =
+  let taken =
+    List.foldl (\q vp -> bindRow (fst vp) (snd vp) q) row (zipC vars row.pats)
+  in case taken.cond of
+  Nothing -> Right taken.rhs
+  Just c -> case rest of
+    [] -> Left (guardLeavesOut (Params.spanOf c))
+    _ -> do
+      fallback <- r.compile used bound sp vars rest
+      pure (orElse sp c taken.rhs fallback)
 
 compilePeeled : CK
               -> List String
@@ -2129,13 +2192,9 @@ compilePeeled r used bound sp vars [] = Right (At CAbandon sp)
 compilePeeled r used bound sp vars rows@(row :: rest) = case findTagLit
     (clausePats row)
     0 of
-  -- the first equation matches whatever is left: it is the answer
-  Nothing ->
-    Right
-      (List.foldl
-         (\e vp -> bindPair e vp)
-         (clauseRhs row)
-         (zipC vars (clausePats row)))
+  -- the first equation matches whatever is left: it is the answer,
+  -- where its condition holds
+  Nothing -> leaf r used bound sp vars row rest
   Just c -> compileAt r used bound sp vars rows c (patAt c row)
 
 -- | the match tree for `rows` over the variables `vars`, column by column
@@ -2288,11 +2347,11 @@ desugar f params eqNs sp = do
 -- | equations, over one column -- a fresh name for the scrutinee
 type CaseTree = { scrutinee : String, tree : Presyntax.Checkable }
 
-caseAlt : Params.Spanned (Presyntax.Alt Presyntax.Checkable)
+caseAlt : Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
         -> Either Err Clause
-caseAlt (At (MkAlt p rhs) _) = do
+caseAlt (At (MkAlt p c rhs) _) = do
   p' <- pat p
-  pure (mkClause [p'] rhs)
+  pure { pats = [p'], cond = c, rhs = rhs }
 
 -- | (`used`: the names the alternatives have, which no name the match
 -- | makes may be)
@@ -2313,7 +2372,9 @@ caseTreeUsing : Params.Span -> List Clause -> List String -> Either Err CaseTree
 caseTreeUsing sp rows used = caseTreeOf sp rows used (fresh used "it")
 
 caseTree : Params.Span
-         -> List (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+         -> List
+           (Params.Spanned
+              (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
          -> Either Err CaseTree
 caseTree sp altNs = do
   rows <- traverseC (\n -> caseAlt n) altNs
@@ -2382,7 +2443,10 @@ unreachedGo : List (List MatchPat) -> Int -> List Clause -> List Int
 unreachedGo above i [] = Nil
 unreachedGo above i (r :: rest) =
   if reached above (List.map bare r.pats)
-  then unreachedGo (List.map bare r.pats :: above) (i + 1) rest
+  then unreachedGo
+      (maybe (List.map bare r.pats :: above) (\c -> above) r.cond)
+      (i + 1)
+      rest
   else i :: unreachedGo above (i + 1) rest
 
 -- (where each of the rows `rows` no value reaches is, the rows of `ns`,
@@ -2409,8 +2473,10 @@ equationHead (At (MkEquation f fsp ps rhs) _) =
     fsp
     (Params.spanOf (Presyntax.lastOr (At (PatVar f) fsp) ps))
 
-altPattern : Params.Spanned (Presyntax.Alt Presyntax.Checkable) -> Params.Span
-altPattern (At (MkAlt p rhs) _) = Params.spanOf p
+altPattern : Params.Spanned
+             (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+           -> Params.Span
+altPattern (At (MkAlt p _ rhs) _) = Params.spanOf p
 
 -- | the heads of the equations no argument reaches: the equations above
 -- | match every value it does (#108)
@@ -2422,7 +2488,9 @@ unreachedEquations eqNs =
 
 -- | the patterns of the alternatives of a `case` no value reaches, as
 -- | `unreachedEquations`
-unreachedAlts : List (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+unreachedAlts : List
+                (Params.Spanned
+                   (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
               -> List Params.Span
 unreachedAlts altNs =
   unreachedAt altPattern altNs (traverseC (\n -> caseAlt n) altNs)

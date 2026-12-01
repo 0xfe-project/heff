@@ -45,6 +45,11 @@ failP sp code msg =
     , note = Nothing
     }
 
+failClauses : {a : Type} -> Int -> Clauses.Err -> Elab a
+failClauses code err = case err.code of
+  Just c -> failWith err.span c err.msg
+  Nothing -> failP err.span code err.msg
+
 failNoteP : {a : Type} -> Params.Span -> Int -> String -> String -> Elab a
 failNoteP sp code msg note =
   throwE
@@ -309,9 +314,9 @@ doPat p = case (Presyntax.patSpineOf p).head of
       "a `case` pattern is a pattern: a tag applied to patterns, a literal, or `_`"
 
 doCase : TK
-       -> Params.Spanned (Presyntax.Alt Presyntax.Checkable)
+       -> Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
        -> Elab (Pair String (Pair (Array String) Rules.Chk))
-doCase tk (At (MkAlt p body) _) = do
+doCase tk (At (MkAlt p _ body) _) = do
   px <- doPat p
   case px of
     MkPair x xs -> do
@@ -346,8 +351,11 @@ flatPat gr = case Params.nodeOf gr.head of
 
 -- | flat: a tag applied to names, or `_`; anything else goes through the
 -- | match-tree compiler
-flatCaseAlt : Params.Spanned (Presyntax.Alt Presyntax.Checkable) -> Bool
-flatCaseAlt (At (MkAlt p _) _) = flatPat (Presyntax.patSpineOf p)
+flatCaseAlt : Params.Spanned
+              (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+            -> Bool
+flatCaseAlt (At (MkAlt p Nothing _) _) = flatPat (Presyntax.patSpineOf p)
+flatCaseAlt _ = False
 
 tagSpanOf : Presyntax.Pat
           -> List (Pair String Params.Span)
@@ -357,10 +365,12 @@ tagSpanOf p acc = case (Presyntax.patSpineOf p).head of
   At (PatVar "_") sp -> MkPair "_" sp :: acc
   _ -> acc
 
-tagSpans : List (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+tagSpans : List
+           (Params.Spanned
+              (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
          -> List (Pair String Params.Span)
 tagSpans [] = Nil
-tagSpans (At (MkAlt p _) _ :: rest) = tagSpanOf p (tagSpans rest)
+tagSpans (At (MkAlt p _ _) _ :: rest) = tagSpanOf p (tagSpans rest)
 
 -- (why an arm of a flat `case` that names what an arm above names is
 -- never reached)
@@ -482,15 +492,18 @@ opPat g (At (PatAs x xsp q) sp) = do
   pure (At (PatAs x xsp q') sp)
 opPat g p = pure p
 
-altHasOp : Params.Spanned (Presyntax.Alt Presyntax.Checkable) -> Bool
-altHasOp (At (MkAlt p _) _) = hasOpPat p
+altHasOp : Params.Spanned
+           (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+         -> Bool
+altHasOp (At (MkAlt p _ _) _) = hasOpPat p
 
 opAlt : Globals.Globals
-      -> Params.Spanned (Presyntax.Alt Presyntax.Checkable)
-      -> Elab (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
-opAlt g (At (MkAlt p body) sp) = do
+      -> Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable)
+      -> Elab
+        (Params.Spanned (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
+opAlt g (At (MkAlt p c body) sp) = do
   p' <- opPat g p
-  pure (At (MkAlt p' body) sp)
+  pure (At (MkAlt p' c body) sp)
 
 eqnHasOp : Params.Spanned (Presyntax.Equation Presyntax.Checkable) -> Bool
 eqnHasOp (At (MkEquation _ _ ps _) _) = not (allL (\m -> not (hasOpPat m)) ps)
@@ -509,7 +522,7 @@ localEqs : TK
          -> Params.Span
          -> Elab Rules.Chk
 localEqs tk f eqs sp = case Clauses.desugar f Nil eqs sp of
-  Left err -> failP err.span 10 err.msg
+  Left err -> failClauses 10 err
   Right b -> do
     seeArms (List.map EquationCovered (Clauses.unreachedEquations eqs))
     tk.chkJ b
@@ -758,16 +771,15 @@ seen (Just see) s = see s
 treeFailed : TK
            -> Maybe (Rules.Syn -> Rules.Syn)
            -> Presyntax.Inferable
-           -> Params.Span
-           -> String
+           -> Clauses.Err
            -> Elab Rules.Chk
-treeFailed tk Nothing scrutN sp msg = failP sp 3 msg
-treeFailed tk (Just see) scrutN sp msg = do
+treeFailed tk Nothing scrutN err = failClauses 3 err
+treeFailed tk (Just see) scrutN err = do
   scrut <- tk.infJ scrutN
   pure
       (MkChk (\e a -> do
        pm <- Rules.runSyn (see scrut) e
-       failP sp 3 msg))
+       failClauses 3 err))
 
 -- | a `case` of `casesN` on `scrutN`, as `see` sees what it infers, if
 -- | given (`let p = e` refuses a pattern that can fail)
@@ -775,7 +787,9 @@ matchF : TK
        -> Params.Span
        -> Maybe (Rules.Syn -> Rules.Syn)
        -> Presyntax.Inferable
-       -> List (Params.Spanned (Presyntax.Alt Presyntax.Checkable))
+       -> List
+         (Params.Spanned
+            (Presyntax.Alt Presyntax.Inferable Presyntax.Checkable))
        -> Elab Rules.Chk
 matchF tk sp see scrutN casesN =
   -- (a scrutinee `(e : T)`, `e` a tag or a record, is `e` in the core,
@@ -795,7 +809,7 @@ matchF tk sp see scrutN casesN =
   -- compiled into the flat matches above, on a name for the scrutinee,
   -- bound once
   else case Clauses.caseTree sp casesN of
-    Left err -> treeFailed tk see scrutN err.span err.msg
+    Left err -> treeFailed tk see scrutN err
     Right r -> do
       seeArms
           (List.map
@@ -840,11 +854,11 @@ rawF tk (At (CMatch scrutN casesN) sp) =
 -- does not), bound once by a beta-redex; `let p = e in e'`, a `case` of
 -- one alternative, whose pattern must not fail to match
 rawF tk (At (CLetIn rhsN alt0) sp) = case alt0 of
-  At (MkAlt (At (PatVar x) _) bodyN) _ -> do
+  At (MkAlt (At (PatVar x) _) Nothing bodyN) _ -> do
     rhs <- tk.infJ rhsN
     body <- recoveringChk (tk.chkJ bodyN)
     pure (Rules.caseLet x rhs body)
-  At (MkAlt p _) _ ->
+  At (MkAlt p _ _) _ ->
     if altHasOp alt0
     then pure
         (MkChk (\e a -> do
@@ -1202,7 +1216,7 @@ equationsBody : String
               -> Elab Rules.Chk
 equationsBody name args eqs sp = do
   bodyN <- case Clauses.desugar name (explicitNames args) eqs sp of
-    Left err -> failP err.span 10 err.msg
+    Left err -> failClauses 10 err
     Right b -> pure b
   seeArms (List.map EquationCovered (Clauses.unreachedEquations eqs))
   -- (in descriptive position as the clause compiler made it)

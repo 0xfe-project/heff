@@ -113,9 +113,24 @@ increments = List.map (\x -> x + 1) [1, 2]
 -- | [1, 9]
 oddSquares : List Int -> List Int
 oddSquares xs = [y | x <- xs, x % 2 == 1, let y = x * x]
+
+-- | >>> size 50
+-- | "medium"
+size : Int -> String
+size n = case n of
+  m
+    | m < 10 -> "small"
+    | m < 100 -> "medium"
+  _ -> "large"
 ```
 
 - `case e of` matches `e` against patterns, one arm a line.
+- `p | c -> e`, an arm with a condition, is taken where `e` matches `p`
+  and `c`, which sees `p`'s names, is `True`; where `c` is not, the arms
+  after it are tried. A pattern may have several `| c -> e`, each on a
+  line of its own under it, tried from the top. Such an arm does not
+  cover its pattern: the values `c` rejects need an arm after it
+  (E0317 otherwise).
 - `if c then a else b` is `a` where `c` is `True`.
 - `if let p = e then a else b` is `a` where `e` matches `p`, `p`'s names
   bound in `a`, and `b` where it does not; `b` sees none of them. `p`

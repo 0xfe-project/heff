@@ -242,8 +242,9 @@ data PiBinder t c
   | PiInstance String Params.Span Params.Span t
   | PiAnon t
 
--- | `p -> e`
-data Alt e = MkAlt Pat e
+-- | `p -> e`, or `p | c -> e`: the arm is taken where `c` holds, the
+-- | arms after it tried where it does not
+data Alt g e = MkAlt Pat (Maybe g) e
 
 -- | a statement of a `do` block: `x <- e`, `let p = e`, `e`, `let mut x
 -- | = e` (the name, where it is, what it is first; `let mut x : T = e`
@@ -359,8 +360,13 @@ data ExprF
                                          (UpdateSet (Params.Spanned ExprF))))
   | EMatch (Params.Spanned ExprF) (List
                                      (Params.Spanned
-                                        (Alt (Params.Spanned ExprF))))
-  | ELetIn (Params.Spanned ExprF) (Params.Spanned (Alt (Params.Spanned ExprF)))
+                                        (Alt
+                                           (Params.Spanned ExprF)
+                                           (Params.Spanned ExprF))))
+  | ELetIn (Params.Spanned ExprF) (Params.Spanned
+                                     (Alt
+                                        (Params.Spanned ExprF)
+                                        (Params.Spanned ExprF)))
   | EDo (List (Params.Spanned (Stmt (Params.Spanned ExprF))))
   | ELocal (Params.Spanned ExprF) (List
                                      (Params.Spanned
@@ -470,11 +476,18 @@ patOp x xsp ps =
     (spanning xsp (Params.spanOf (lastOr (At (PatVar x) xsp) ps)))
 
 -- | `p -> e`, from the pattern to the body
-alt : {a : Type}
+alt : {g a : Type}
     -> Pat
     -> Params.Spanned a
-    -> Params.Spanned (Alt (Params.Spanned a))
-alt p e = At (MkAlt p e) (spanning (Params.spanOf p) (Params.spanOf e))
+    -> Params.Spanned (Alt g (Params.Spanned a))
+alt p e = At (MkAlt p Nothing e) (spanning (Params.spanOf p) (Params.spanOf e))
+
+altWith : {g a : Type}
+        -> Pat
+        -> Maybe g
+        -> Params.Spanned a
+        -> Params.Spanned (Alt g (Params.Spanned a))
+altWith p c e = At (MkAlt p c e) (spanning (Params.spanOf p) (Params.spanOf e))
 
 -- | `\x -> e`, from the binder to the body
 lamName : String -> Params.Span -> Expr -> Expr
@@ -558,11 +571,23 @@ data CheckableF t
                                                                               (Params.Spanned
                                                                                  (Alt
                                                                                     (Params.Spanned
+                                                                                       (InferableF
+                                                                                          (Params.Spanned
+                                                                                             (CheckableF
+                                                                                                t))
+                                                                                          t))
+                                                                                    (Params.Spanned
                                                                                        (CheckableF
                                                                                           t)))))
   | CLetIn (Params.Spanned
               (InferableF (Params.Spanned (CheckableF t)) t)) (Params.Spanned
                                                                  (Alt
+                                                                    (Params.Spanned
+                                                                       (InferableF
+                                                                          (Params.Spanned
+                                                                             (CheckableF
+                                                                                t))
+                                                                          t))
                                                                     (Params.Spanned
                                                                        (CheckableF
                                                                           t))))
@@ -803,7 +828,7 @@ letVar x xsp v body =
 annHole : Expr -> Expr
 annHole e = At (EAnn e (holeE (Params.spanOf e))) (Params.spanOf e)
 
-matchOf : Params.Span -> Expr -> List (Params.Spanned (Alt Expr)) -> Expr
+matchOf : Params.Span -> Expr -> List (Params.Spanned (Alt Expr Expr)) -> Expr
 matchOf sp s alts = At (EMatch s alts) sp
 
 -- | a condition: a tag alone, `True`, infers no type, so it is the
@@ -925,10 +950,15 @@ stmtAcc f st (At (StmtLetElse p e ss) sp) =
 altAcc : {s : Type}
        -> (s -> Expr -> Pair s Expr)
        -> s
-       -> Params.Spanned (Alt Expr)
-       -> Pair s (Params.Spanned (Alt Expr))
-altAcc f st (At (MkAlt p e) sp) =
-  pairK (f st e) (\st1 e' -> MkPair st1 (At (MkAlt p e') sp))
+       -> Params.Spanned (Alt Expr Expr)
+       -> Pair s (Params.Spanned (Alt Expr Expr))
+altAcc f st (At (MkAlt p Nothing e) sp) =
+  pairK (f st e) (\st1 e' -> MkPair st1 (At (MkAlt p Nothing e') sp))
+altAcc f st (At (MkAlt p (Just c) e) sp) =
+  pairK
+    (f st c)
+    (\st1 c' ->
+       pairK (f st1 e) (\st2 e' -> MkPair st2 (At (MkAlt p (Just c') e') sp)))
 
 fieldSetAcc : {s : Type}
             -> (s -> Expr -> Pair s Expr)
@@ -1247,12 +1277,14 @@ asAction lift cx b =
     (lift Nil b)
     (\bs b' -> wrapBinds cx bs (pureOf cx (Params.spanOf b') b'))
 
-altHasNest : Params.Spanned (Alt Expr) -> Bool
-altHasNest (At (MkAlt _ b) _) = hasNest b
+altHasNest : Params.Spanned (Alt Expr Expr) -> Bool
+altHasNest (At (MkAlt _ _ b) _) = hasNest b
 
 -- (an arm made by `f`)
-altBy : (Expr -> Expr) -> Params.Spanned (Alt Expr) -> Params.Spanned (Alt Expr)
-altBy f (At (MkAlt p b) sp) = At (MkAlt p (f b)) sp
+altBy : (Expr -> Expr)
+      -> Params.Spanned (Alt Expr Expr)
+      -> Params.Spanned (Alt Expr Expr)
+altBy f (At (MkAlt p c b) sp) = At (MkAlt p c (f b)) sp
 
 -- | an expression's `(<- c)` lifted out of it, the guard said for its
 -- | lambdas and `do` blocks of their own: what to bind before it, and it
@@ -1291,7 +1323,7 @@ liftE l acc (At (EMatch s alts) sp) =
        else pairK
            (accList (altAcc (liftE l)) acc1 alts)
            (\acc2 alts' -> MkPair acc2 (At (EMatch s' alts') sp)))
-liftE l acc (At (ELetIn rhs (At (MkAlt p body) asp)) sp) =
+liftE l acc (At (ELetIn rhs (At (MkAlt p c body) asp)) sp) =
   pairK
     (liftE l acc rhs)
     (\acc1 rhs' ->
@@ -1302,14 +1334,14 @@ liftE l acc (At (ELetIn rhs (At (MkAlt p body) asp)) sp) =
               (At
                  (ELetIn
                     rhs'
-                    (At (MkAlt p (asAction (liftE l) l.cx body)) asp))
+                    (At (MkAlt p c (asAction (liftE l) l.cx body)) asp))
                  sp)
             :: acc1)
            (At (EVar (madeName "v" sp)) sp)
        else pairK
            (liftE l acc1 body)
            (\acc2 body' ->
-              MkPair acc2 (At (ELetIn rhs' (At (MkAlt p body') asp)) sp)))
+              MkPair acc2 (At (ELetIn rhs' (At (MkAlt p c body') asp)) sp)))
 liftE l acc (At (ETry tr) sp) = MkPair acc (At (ETry tr) sp)
 liftE l acc (At (EWith w x xsp body) sp) =
   MkPair acc (At (EWith w x xsp body) sp)
@@ -1344,12 +1376,12 @@ stmtNeeds ctl (At (StmtLet _ e) _) = hasNest e
 stmtNeeds ctl (At (StmtLetMut _ _ _) _) = True
 stmtNeeds ctl (At (StmtLetElse _ _ _) _) = True
 
-armNeeds : (Expr -> Bool) -> Params.Spanned (Alt Expr) -> Bool
-armNeeds ctl (At (MkAlt _ b) _) = List.any (stmtNeeds ctl) (armStmts b)
+armNeeds : (Expr -> Bool) -> Params.Spanned (Alt Expr Expr) -> Bool
+armNeeds ctl (At (MkAlt _ _ b) _) = List.any (stmtNeeds ctl) (armStmts b)
 
 -- (an arm that does nothing, an `if let`'s with no `else`)
-armEmpty : Params.Spanned (Alt Expr) -> Bool
-armEmpty (At (MkAlt _ (At (EDo []) _)) _) = True
+armEmpty : Params.Spanned (Alt Expr Expr) -> Bool
+armEmpty (At (MkAlt _ _ (At (EDo []) _)) _) = True
 armEmpty _ = False
 
 -- | whether a statement is one of the block's own (not an action): `x :=
@@ -1371,9 +1403,11 @@ isControl _ = False
 
 -- | an arm of an `if` or a `case` of statements: its pattern, its
 -- | statements
-altStmts : Params.Spanned (Alt Expr)
-         -> Pair Pat (List (Params.Spanned (Stmt Expr)))
-altStmts (At (MkAlt p b) _) = MkPair p (armStmts b)
+type Arm =
+  { pat : Pat, cond : Maybe Expr, stmts : List (Params.Spanned (Stmt Expr)) }
+
+altStmts : Params.Spanned (Alt Expr Expr) -> Arm
+altStmts (At (MkAlt p c b) _) = { pat = p, cond = c, stmts = armStmts b }
 
 -- | the statements, taken apart, knotted
 type DoT = { stmts : DoCx -> List (Params.Spanned (Stmt Expr)) -> End -> Expr }
@@ -1477,11 +1511,11 @@ breakOf Nothing = Nothing
 armT : DoT
      -> DoCx
      -> End
-     -> Pair Pat (List (Params.Spanned (Stmt Expr)))
-     -> Params.Spanned (Alt Expr)
-armT t cx end (MkPair p ss) = case firstMut cx (patNames p) of
-  Just x -> alt p (badE (Params.spanOf p) (mutClash x))
-  Nothing -> alt p (t.stmts cx ss end)
+     -> Arm
+     -> Params.Spanned (Alt Expr Expr)
+armT t cx end a = case firstMut cx (patNames a.pat) of
+  Just x -> alt a.pat (badE (Params.spanOf a.pat) (mutClash x))
+  Nothing -> altWith a.pat a.cond (t.stmts cx a.stmts end)
 
 -- (a `catch` arm's statements, if there is one)
 catchStmts : CatchArm Expr -> List (Params.Spanned (Stmt Expr))
@@ -1502,7 +1536,7 @@ stmtsFall ss = case List.last ss of
   exprFalls (At (EReturn _) _) = False
   exprFalls (At (EMatch s alts) sp) =
     not (isControl (At (EMatch s alts) sp))
-    || List.any (\a -> stmtsFall (snd (altStmts a))) alts
+    || List.any (\a -> stmtsFall (altStmts a).stmts) alts
   exprFalls (At (ETry (MkTry _ body c)) _) =
     stmtsFall body || stmtsFall (catchStmts c)
   exprFalls (At (EWith _ _ _ body) _) = stmtsFall body
@@ -1510,17 +1544,17 @@ stmtsFall ss = case List.last ss of
 
 -- (an arm that reaches its end and binds nothing the statements after
 -- it could see: they may go on in it)
-bindsNothing : Pair Pat (List (Params.Spanned (Stmt Expr))) -> Bool
-bindsNothing (MkPair p ss) =
-  List.null (patNames p)
+bindsNothing : Arm -> Bool
+bindsNothing a =
+  List.null (patNames a.pat)
   && List.all
     (\s -> case s of
      At (StmtExpr _) _ -> True
      _ -> False)
-    ss
+    a.stmts
 
 -- (one arm reaches its end, and binds nothing)
-oneFalls : List (Pair Pat (List (Params.Spanned (Stmt Expr)))) -> Bool
+oneFalls : List Arm -> Bool
 oneFalls [a] = bindsNothing a
 oneFalls _ = False
 
@@ -1529,11 +1563,12 @@ armOn : DoT
       -> DoCx
       -> List (Params.Spanned (Stmt Expr))
       -> End
-      -> Pair Pat (List (Params.Spanned (Stmt Expr)))
-      -> Params.Spanned (Alt Expr)
-armOn t cx rest end (MkPair p ss) =
-  if stmtsFall ss then armT t cx end (MkPair p (List.append ss rest))
-  else armT t cx end (MkPair p ss)
+      -> Arm
+      -> Params.Spanned (Alt Expr Expr)
+armOn t cx rest end a =
+  if stmtsFall a.stmts
+  then armT t cx end { a | stmts = List.append a.stmts rest }
+  else armT t cx end a
 
 -- (whether an expression may `return`: not in a lambda, where it is
 -- refused)
@@ -1568,9 +1603,9 @@ stmtsJump ss =
     ss
 
 -- (each arm reaches its end, and leaves nowhere else)
-armsGive : List (Pair Pat (List (Params.Spanned (Stmt Expr)))) -> Bool
+armsGive : List Arm -> Bool
 armsGive arms =
-  List.all (\a -> stmtsFall (snd a) && not (stmtsJump (snd a))) arms
+  List.all (\(a : Arm) -> stmtsFall a.stmts && not (stmtsJump a.stmts)) arms
 
 -- In `run do`, an `if` or a `case` of statements whose arms each reach
 -- their end (and leave nowhere else) is no join point: each arm gives
@@ -1622,14 +1657,14 @@ condT : DoT
       -> DoCx
       -> Params.Span
       -> Expr
-      -> List (Pair Pat (List (Params.Spanned (Stmt Expr))))
+      -> List Arm
       -> List (Params.Spanned (Stmt Expr))
       -> End
       -> Expr
 condT t cx sp s arms [] end =
   hoist cx s (\s' -> matchOf sp s' (List.map (armT t cx end) arms))
 condT t cx sp s arms rest end =
-  if oneFalls (List.keepIf (\a -> stmtsFall (snd a)) arms)
+  if oneFalls (List.keepIf (\(a : Arm) -> stmtsFall a.stmts) arms)
   then hoist cx s (\s' -> matchOf sp s' (List.map (armOn t cx rest end) arms))
   else if cx.names.giveBack && armsGive arms
   then hoist
@@ -1730,7 +1765,7 @@ afterArms : DoT
           -> Bool
           -> List (Params.Spanned (Stmt Expr))
           -> End
-          -> List (Params.Spanned (Alt Expr))
+          -> List (Params.Spanned (Alt Expr Expr))
 afterArms t cx sp True rest end =
   [ alt
     (patTag "Left" sp [At (PatVar (madeName "returned" sp)) sp])
@@ -2212,8 +2247,8 @@ controlT t cx (At (EIfThen c a) sp) rest end =
     cx
     sp
     (boolOf c)
-    [ MkPair (patTag "True" sp Nil) (armStmts a)
-    , MkPair (patTag "False" sp Nil) Nil
+    [ { pat = patTag "True" sp Nil, cond = Nothing, stmts = armStmts a }
+    , { pat = patTag "False" sp Nil, cond = Nothing, stmts = Nil }
     ]
     rest
     end
@@ -2252,7 +2287,7 @@ stmtsLeave ss = case List.last ss of
   leaves (At (EReturn _) _) = True
   leaves (At (EWord AbandonWord) _) = True
   leaves (At (EMatch s alts) sp) =
-    List.all (\a -> stmtsLeave (snd (altStmts a))) alts
+    List.all (\a -> stmtsLeave (altStmts a).stmts) alts
   leaves (At (ETry (MkTry _ body c)) _) =
     stmtsLeave body && stmtsLeave (catchStmts c)
   leaves (At (EWith _ _ _ body) _) = stmtsLeave body
@@ -2412,7 +2447,12 @@ stmtT t cx (At (StmtLetElse p e els) lsp) rest end = case firstMut
       cx
       lsp
       e
-      [MkPair p rest, MkPair (At (PatVar "_") lsp) (elseLeaving lsp els)]
+      [ { pat = p, cond = Nothing, stmts = rest }
+      , { pat = At (PatVar "_") lsp
+        , cond = Nothing
+        , stmts = elseLeaving lsp els
+        }
+      ]
       Nil
       end
 stmtT t cx (At (StmtLetMut x xsp e) sp) rest end =
@@ -2776,9 +2816,10 @@ piBinderOf r (PiInstance x xsp bsp t) = PiInstance x xsp bsp (typeForm r t)
 piBinderOf r (PiAnon t) = PiAnon (typeForm r t)
 
 altOf : Classifier
-      -> Params.Spanned (Alt Expr)
-      -> Params.Spanned (Alt Checkable)
-altOf r (At (MkAlt p b) sp) = At (MkAlt p (checkable r b)) sp
+      -> Params.Spanned (Alt Expr Expr)
+      -> Params.Spanned (Alt Inferable Checkable)
+altOf r (At (MkAlt p c b) sp) =
+  At (MkAlt p (mapMaybe (inferable r) c) (checkable r b)) sp
 
 fieldDeclOf : Classifier
             -> Params.Spanned (FieldDecl Expr Expr)
@@ -3272,8 +3313,8 @@ argN r (ArgProject x) = ArgProject x
 argN r (ArgNamed x c) = ArgNamed x (r.c N c)
 argN r (ArgEvidence x) = ArgEvidence x
 
-altN : MK -> Alt Checkable -> Alt Checkable
-altN r (MkAlt p b) = MkAlt p (r.c N b)
+altN : MK -> Alt Inferable Checkable -> Alt Inferable Checkable
+altN r (MkAlt p c b) = MkAlt p (mapMaybe (r.i N) c) (r.c N b)
 
 fieldSetM : MK -> Params.Case -> FieldSet Checkable -> FieldSet Checkable
 fieldSetM r cs (SetField x sp e) = SetField x sp (r.c cs e)
