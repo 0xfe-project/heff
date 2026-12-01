@@ -131,10 +131,11 @@ oddSquares xs = [y | x <- xs, x % 2 == 1, let y = x * x]
 - `[e | x <- xs, c, let y = f x]` is the list of `e` for each `x` of the
   list `xs` where `c` holds, `y` named in the clauses after it and in
   `e`; a clause sees the names of those before it, so `[(x, y) | x <-
-  xs, y <- f x]` goes through `f x` for each `x`. `x <- xs` is
-  `List.map` or `List.concatMap` of a lambda, so `(a, b) <- ps` takes
-  each pair apart, and a pattern that can fail is non-exhaustive
-  (E0317), as a lambda's.
+  xs, y <- f x]` goes through `f x` for each `x`. `p <- xs` takes each
+  element apart by the pattern `p`, `(a, b) <- ps`, and passes over the
+  elements that do not match: `[x | Just x <- ms]` is the values of the
+  `Just`s, as in Haskell. It is `List.map` or `List.concatMap` of a
+  lambda.
 - A lambda whose type is not known where it is written waits until the
   rest of the definition says it. Where nothing ever does, it is taken
   as an explicit function, `a -> b`:
