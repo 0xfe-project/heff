@@ -27,29 +27,30 @@ import heff.compile.ir as IR
 import heff.compile.supply
 import std.ordmap as OrdMap
 
--- (whether `x` occurs in `e`)
 mentions : String -> IR.Expr -> Bool
 mentions x e = (IR.occurrences x e).count > 0
 
--- (a variable of an arm, named afresh: but `_`)
 freshVar : String -> S String
 freshVar v = if strEq v "_" then pure "_" else freshS (IR.baseOf v)
 
--- (whether the arm `c`, of a look at the field `f` of `x` taken apart
--- of `vs`, wants `x` whole and no field of it but `f`)
 keepsWhole : String -> List String -> String -> IR.Expr -> Bool
-keepsWhole x vs f c =
+keepsWhole x fields looked c =
   mentions x c
   && not
-    (List.any (\v -> not (strEq v f) && not (strEq v "_") && mentions v c) vs)
+    (List.any
+       (\v -> not (strEq v looked) && not (strEq v "_") && mentions v c)
+       fields)
 
--- (... that arm, where it gives `x` up or wants a field but `f`: `x`,
--- of the tag `t`, taken apart again there, its fields named afresh)
-again : String -> String -> List String -> String -> IR.Arm -> S IR.Arm
-again x t vs f (MkArm t2 ws c) =
-  if keepsWhole x vs f c then pure (MkArm t2 ws c)
+takenApartAgain : String
+                -> String
+                -> List String
+                -> String
+                -> IR.Arm
+                -> S IR.Arm
+takenApartAgain x tag fields looked (MkArm t2 ws c) =
+  if keepsWhole x fields looked c then pure (MkArm t2 ws c)
   else do
-    vs2 <- traverseS freshVar vs
+    fields2 <- traverseS freshVar fields
     pure
         (MkArm
            t2
@@ -57,49 +58,41 @@ again x t vs f (MkArm t2 ws c) =
            (EMatch
               (EVar x)
               [ MkArm
-                t
-                vs2
+                tag
+                fields2
                 (IR.subst
                    (OrdMap.fromList
-                      (List.zipWith (\v w -> MkPair v (EVar w)) vs vs2))
+                      (List.zipWith (\v w -> MkPair v (EVar w)) fields fields2))
                    c)
               ]))
 
--- (whether the look's arms part: some want `x` whole, some do not)
-parts : String -> List IR.Arm -> Bool
-parts x inner =
+armsPartOnWhole : String -> List IR.Arm -> Bool
+armsPartOnWhole x inner =
   List.any (\a -> mentions x (IR.armBody a)) inner
   && List.any (\a -> not (mentions x (IR.armBody a))) inner
 
--- (an arm of a match of `x`, its body gone through already)
-armOf : String -> IR.Arm -> S IR.Arm
-armOf x (MkArm t vs (EMatch (EVar f) inner)) =
-  if List.elem f vs && parts x inner
+rematchArm : String -> IR.Arm -> S IR.Arm
+rematchArm x (MkArm t vs (EMatch (EVar f) inner)) =
+  if List.elem f vs && armsPartOnWhole x inner
   then do
-    inner2 <- traverseS (again x t vs f) inner
+    inner2 <- traverseS (takenApartAgain x t vs f) inner
     pure (MkArm t vs (EMatch (EVar f) inner2))
   else pure (MkArm t vs (EMatch (EVar f) inner))
-armOf x a = pure a
+rematchArm x a = pure a
 
--- (a match of a variable, its arms gone through already)
-matchOf : IR.Expr -> S IR.Expr
-matchOf (EMatch (EVar x) arms) = do
-  arms2 <- traverseS (armOf x) arms
+rematchMatch : IR.Expr -> S IR.Expr
+rematchMatch (EMatch (EVar x) arms) = do
+  arms2 <- traverseS (rematchArm x) arms
   pure (EMatch (EVar x) arms2)
-matchOf e = pure e
+rematchMatch e = pure e
 
--- | an expression, each arm of a match of a variable that looks at a
--- | field so made, inner ones first
-go : IR.Expr -> S IR.Expr
-go e = bind (IR.traverseParts (\_ p -> go p) e) matchOf
+rematchExpr : IR.Expr -> S IR.Expr
+rematchExpr e = bind (IR.traverseParts (\_ p -> rematchExpr p) e) rematchMatch
 
--- (a definition gone through)
-defOf : IR.Def -> S IR.Def
-defOf d = do
-  b <- go d.body
+rematchDef : IR.Def -> S IR.Def
+rematchDef d = do
+  b <- rematchExpr d.body
   pure (IR.mkDef d.key d.name b)
 
--- | the program, each definition gone through; where fresh names go on
--- | from
 rematchProgram : IR.Supply -> List IR.Def -> Pair (List IR.Def) IR.Supply
-rematchProgram n defs = traverseS defOf defs n
+rematchProgram n defs = traverseS rematchDef defs n

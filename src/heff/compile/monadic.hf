@@ -24,10 +24,6 @@ import heff.compile.ir as IR
 import heff.compile.simplify as Simplify
 import heff.compile.supply
 
--- (a name of the operands it binds)
-fresh : S String
-fresh = freshS "t"
-
 -- | a name or a literal
 atom : IR.Expr -> Bool
 atom (EVar _) = True
@@ -41,12 +37,10 @@ atom (EFloat32 _) = True
 atom (EPrim _) = True
 atom _ = False
 
--- | ... or a lambda
 value : IR.Expr -> Bool
 value (ELam _ _) = True
 value e = atom e
 
--- | an operand that may stay where it is
 inPlace : IR.Expr -> Bool
 inPlace (ELam _ _) = True
 inPlace (ETag _ args _) = List.all value args
@@ -55,8 +49,8 @@ inPlace (EProj e _ _ _) = atom e
 inPlace (EPrimCall p args) = not (Simplify.primFails p) && List.all atom args
 inPlace e = atom e
 
--- | an operand, normal (by `go`), given to `k`: bound first unless it may
--- | stay (`stays`); the bindings it made on the way bound before it
+-- | an operand, normal, given to `k`: bound first unless it may stay
+-- | (`stays`); the bindings it made on the way bound before it
 bindAs : (IR.Expr -> Bool) -> IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
 bindAs stays (ELet y c d) k = do
   r <- bindAs stays d k
@@ -67,34 +61,24 @@ bindAs stays (ESet ys c d) k = do
 bindAs stays e k =
   if stays e then k e
   else do
-    t <- fresh
+    t <- freshS "t"
     body <- k (EVar t)
     pure (ELet t e body)
 
--- | ... bound unless it is a name or a literal: what a match looks at
--- | (its arms then see what it looked at by a name, and the C backend's
--- | reference counts know it)
-bindAtom : IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
-bindAtom (ELet y c d) k = do
-  r <- bindAtom d k
-  pure (ELet y c r)
-bindAtom (ESet ys c d) k = do
-  r <- bindAtom d k
-  pure (ESet ys c r)
-bindAtom e k =
-  if atom e then k e
-  else do
-    t <- fresh
-    body <- k (EVar t)
-    pure (ELet t e body)
+-- | what a match looks at stays only as a name or a literal (its arms
+-- | then see it by a name, and the C backend's reference counts know it),
+-- | or as a condition (an `if` on it builds no `Bool`)
+scrutineeStays : IR.Expr -> Bool
+scrutineeStays (EBool _) = True
+scrutineeStays e = atom e
 
 operandWith : (IR.Expr -> Bool)
             -> (IR.Expr -> S IR.Expr)
             -> IR.Expr
             -> (IR.Expr -> S IR.Expr)
             -> S IR.Expr
-operandWith stays go e k = do
-  e' <- go e
+operandWith stays norm e k = do
+  e' <- norm e
   bindAs stays e' k
 
 operandsWith : (IR.Expr -> Bool)
@@ -102,68 +86,58 @@ operandsWith : (IR.Expr -> Bool)
              -> List IR.Expr
              -> (List IR.Expr -> S IR.Expr)
              -> S IR.Expr
-operandsWith stays go [] k = k Nil
-operandsWith stays go (a :: rest) k =
+operandsWith stays norm [] k = k Nil
+operandsWith stays norm (a :: rest) k =
   operandWith
     stays
-    go
+    norm
     a
-    (\a' -> operandsWith stays go rest (\rest' -> k (a' :: rest')))
+    (\a' -> operandsWith stays norm rest (\rest' -> k (a' :: rest')))
 
--- (a binding of a binding: the inner first, names being unique)
+-- | a binding of a binding: the inner first, names being unique
 flatLet : String -> IR.Expr -> IR.Expr -> IR.Expr
 flatLet x (ELet y c d) b = ELet y c (flatLet x d b)
 flatLet x (ESet ys c d) b = ESet ys c (flatLet x d b)
 flatLet x a b = ELet x a b
 
-fieldN : (IR.Expr -> Bool)
-       -> (IR.Expr -> S IR.Expr)
-       -> List (Pair String IR.Expr)
-       -> List IR.FieldTy
-       -> S IR.Expr
-fieldN stays go fs ts =
+normRecord : (IR.Expr -> Bool)
+           -> (IR.Expr -> S IR.Expr)
+           -> List (Pair String IR.Expr)
+           -> List IR.FieldTy
+           -> S IR.Expr
+normRecord stays norm fs ts =
   operandsWith
     stays
-    go
+    norm
     (List.map snd fs)
     (\vs -> pure (ERecord (List.zipWith (\p v -> MkPair (fst p) v) fs vs) ts))
-
--- | ... what a match looks at, a condition kept where it is (an `if`
--- | on it builds no `Bool`)
-bindScrut : IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
-bindScrut (ELet y c d) k = do
-  r <- bindScrut d k
-  pure (ELet y c r)
-bindScrut (ESet ys c d) k = do
-  r <- bindScrut d k
-  pure (ESet ys c r)
-bindScrut (EBool c) k = k (EBool c)
-bindScrut e k = bindAtom e k
 
 -- | a condition, in monadic form, given to `k`: what it computes whenever
 -- | it is computed bound before it as an operand is; what an arm of a
 -- | `CIf` computes, computed only where it is chosen, in monadic form in
 -- | its place
-condN : (IR.Expr -> Bool)
-      -> (IR.Expr -> S IR.Expr)
-      -> IR.Cond
-      -> (IR.Cond -> S IR.Expr)
-      -> S IR.Expr
-condN stays go (CRel p a b) k =
-  operandsWith stays go [a, b] (\vs -> case vs of
-    [a2, b2] -> k (CRel p a2 b2)
-    _ -> k (CRel p a b))
-condN stays go (CTest e) k = operandWith stays go e (\e2 -> k (CTest e2))
-condN stays go (CNot c) k = condN stays go c (\c2 -> k (CNot c2))
-condN stays go (CIf a b c) k =
-  condN
+normCond : (IR.Expr -> Bool)
+         -> (IR.Expr -> S IR.Expr)
+         -> IR.Cond
+         -> (IR.Cond -> S IR.Expr)
+         -> S IR.Expr
+normCond stays norm (CRel p a b) k =
+  operandWith
     stays
-    go
+    norm
+    a
+    (\a2 -> operandWith stays norm b (\b2 -> k (CRel p a2 b2)))
+normCond stays norm (CTest e) k = operandWith stays norm e (\e2 -> k (CTest e2))
+normCond stays norm (CNot c) k = normCond stays norm c (\c2 -> k (CNot c2))
+normCond stays norm (CIf a b c) k =
+  normCond
+    stays
+    norm
     a (\a2 -> do
-      b2 <- IR.condTraverse (mo := instanceMonadS) go b
-      c2 <- IR.condTraverse (mo := instanceMonadS) go c
+      b2 <- IR.condTraverse (mo := instanceMonadS) norm b
+      c2 <- IR.condTraverse (mo := instanceMonadS) norm c
       k (CIf a2 b2 c2))
-condN stays go c k = k c
+normCond stays norm c k = k c
 
 -- | an expression in monadic form, the operands that may stay where they
 -- | are as `stays` says
@@ -193,7 +167,7 @@ normWith stays (ETag t args ts) =
     (normWith stays)
     args
     (\args' -> pure (ETag t args' ts))
-normWith stays (ERecord fs ts) = fieldN stays (normWith stays) fs ts
+normWith stays (ERecord fs ts) = normRecord stays (normWith stays) fs ts
 normWith stays (EProj e l sh t) =
   operandWith stays (normWith stays) e (\e' -> pure (EProj e' l sh t))
 normWith stays (ELet x a b) = do
@@ -202,14 +176,14 @@ normWith stays (ELet x a b) = do
   pure (flatLet x a' b')
 normWith stays (EMatch s arms) = do
   s0 <- normWith stays s
-  bindScrut s0 (\s' -> do
+  bindAs scrutineeStays s0 (\s' -> do
     arms' <-
       traverseS
         (IR.traverseArmM (mo := instanceMonadS) (\_ b -> normWith stays b))
         arms
     pure (EMatch s' arms'))
 normWith stays (EBool c) =
-  condN stays (normWith stays) c (\c2 -> pure (EBool c2))
+  normCond stays (normWith stays) c (\c2 -> pure (EBool c2))
 normWith stays (EValues es) =
   operandsWith stays (normWith stays) es (\es' -> pure (EValues es'))
 normWith stays e = IR.traverseParts (\_ p -> normWith stays p) e
@@ -219,13 +193,10 @@ defWith stays d = do
   b <- normWith stays d.body
   pure (IR.mkDef d.key d.name b)
 
--- | the definitions in monadic form, names drawn from `supply` on
--- | >>> monadicProgram 0 [IR.mkDef "f" "f" (ELam ["x"] (ECall "g" [ECall "h" [EVar "x"], EInt 1]))]
+-- | the definitions in monadic form, names drawn from `supply` on; and
+-- | where fresh names go on from
+-- | >>> fst (monadicFrom 0 [IR.mkDef "f" "f" (ELam ["x"] (ECall "g" [ECall "h" [EVar "x"], EInt 1]))])
 -- | [IR.mkDef "f" "f" (ELam ["x"] (ELet "t$0" (ECall "h" [EVar "x"]) (ECall "g" [EVar "t$0", EInt 1])))]
-monadicProgram : Int -> List IR.Def -> List IR.Def
-monadicProgram supply defs = fst (traverseS (defWith inPlace) defs supply)
-
--- | ... and where fresh names go on from
 monadicFrom : Int -> List IR.Def -> Pair (List IR.Def) Int
 monadicFrom supply defs = traverseS (defWith inPlace) defs supply
 

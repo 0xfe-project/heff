@@ -32,9 +32,6 @@ import heff.compile.simplify as Simplify
 import heff.compile.supply
 import std.ordmap as OrdMap
 
--- Operands
---------------------------------------------------------------------------------
-
 -- | the names bound to a name, along the run of bindings: each the name
 -- | it is
 type Aliases = OrdMap.OrdMap String String
@@ -42,18 +39,10 @@ type Aliases = OrdMap.OrdMap String String
 nameOf : Aliases -> String -> String
 nameOf al x = fromMaybe x (OrdMap.lookup al x)
 
--- (a name or a literal, as a key)
 atomKey : Aliases -> IR.Expr -> Maybe String
 atomKey al (EVar x) = Just ("v" ^ nameOf al x)
 atomKey al (EInt n) = Just ("i" ^ debug n)
 atomKey al _ = Nothing
-
--- (each a name or a literal, their keys)
-atomKeys : Aliases -> List IR.Expr -> Maybe (List String)
-atomKeys al [] = Just Nil
-atomKeys al (e :: rest) = case atomKey al e of
-  Just k -> maybe Nothing (\ks -> Just (k :: ks)) (atomKeys al rest)
-  Nothing -> Nothing
 
 -- | an operand, as a key: the same key, the same value, wherever none
 -- | of its names is bound again
@@ -65,17 +54,13 @@ operandKey al (EPrimCall p argv) =
   else maybe
       Nothing
       (\ks -> Just (primName p ^ "(" ^ joinWith "," ks ^ ")"))
-      (atomKeys al argv)
+      (traverse (mo := instanceMonadMaybe) (atomKey al) argv)
 operandKey al e = atomKey al e
 
--- (the names of an operand, as the key has them)
 operandVars : Aliases -> IR.Expr -> List String
 operandVars al (EVar x) = [nameOf al x]
-operandVars al (EPrimCall _ argv) = IR.concatMapI (operandVars al) argv
+operandVars al (EPrimCall _ argv) = List.concatMap (operandVars al) argv
 operandVars al _ = Nil
-
--- Reads
---------------------------------------------------------------------------------
 
 -- | a rune read (`rune`), or its width: of its operands, their key and
 -- | names, where along the run of bindings it is (`at`), and whether it
@@ -89,36 +74,32 @@ type Read =
   , sure : Bool
   }
 
--- (of two operands)
-readOf2 : Aliases -> Bool -> Bool -> Int -> List IR.Expr -> Maybe Read
-readOf2 al rune sure at [s, i] = case operandKey al s of
-  Just ks ->
-    maybe
-      Nothing
-      (\ki ->
-         Just
-           { rune = rune
-           , key = ks ^ ";" ^ ki
-           , args = [s, i]
-           , vars = IR.appendI (operandVars al s) (operandVars al i)
-           , at = at
-           , sure = sure
-           })
-      (operandKey al i)
+readOfOperands : Aliases -> Bool -> Bool -> Int -> List IR.Expr -> Maybe Read
+readOfOperands al rune sure at [s, i] = case operandKey al s of
+  Just ks -> case operandKey al i of
+    Just ki ->
+      Just
+        { rune = rune
+        , key = ks ^ ";" ^ ki
+        , args = [s, i]
+        , vars = operandVars al s ++ operandVars al i
+        , at = at
+        , sure = sure
+        }
+    Nothing -> Nothing
   Nothing -> Nothing
-readOf2 al rune sure at _ = Nothing
+readOfOperands al rune sure at _ = Nothing
 
--- | a primitive's call, if a read
 readOf : Aliases -> Bool -> Int -> Prim -> List IR.Expr -> Maybe Read
-readOf al sure at StrRuneAt argv = readOf2 al True sure at argv
-readOf al sure at StrRuneWidth argv = readOf2 al False sure at argv
+readOf al sure at StrRuneAt argv = readOfOperands al True sure at argv
+readOf al sure at StrRuneWidth argv = readOfOperands al False sure at argv
 readOf al sure at p argv = Nothing
 
 consRead : Maybe Read -> List Read -> List Read
 consRead (Just r) rs = r :: rs
 consRead Nothing rs = rs
 
--- (what a condition computes whenever it is: its first test's)
+-- | what a condition computes whenever it is: its first test's
 condSure : IR.Cond -> List IR.Expr -> List IR.Expr
 condSure (CRel _ x y) rest = x :: y :: rest
 condSure (CTest x) rest = x :: rest
@@ -128,29 +109,28 @@ condSure _ rest = rest
 
 -- | the reads computed whenever the worklist is, the first of it at `at`:
 -- | its operands', not an arm's nor a lambda's, nor a binding's in it
-sureW : Aliases -> Int -> List Read -> List IR.Expr -> List Read
-sureW al at acc [] = acc
-sureW al at acc (EPrimCall p argv :: rest) =
-  sureW al at (consRead (readOf al True at p argv) acc) (IR.appendI argv rest)
-sureW al at acc (ECall _ argv :: rest) = sureW al at acc (IR.appendI argv rest)
-sureW al at acc (EApp f argv :: rest) =
-  sureW al at acc (f :: IR.appendI argv rest)
-sureW al at acc (ETag _ argv _ :: rest) = sureW al at acc (IR.appendI argv rest)
-sureW al at acc (ERecord fs _ :: rest) = sureW al at acc (IR.pushFields fs rest)
-sureW al at acc (EProj e _ _ _ :: rest) = sureW al at acc (e :: rest)
-sureW al at acc (EMatch s _ :: rest) = sureW al at acc (s :: rest)
-sureW al at acc (EBool c :: rest) = sureW al at acc (condSure c rest)
-sureW al at acc (EValues es :: rest) = sureW al at acc (IR.appendI es rest)
-sureW al at acc (_ :: rest) = sureW al at acc rest
+sureReads : Aliases -> Int -> List Read -> List IR.Expr -> List Read
+sureReads al at acc [] = acc
+sureReads al at acc (EPrimCall p argv :: rest) =
+  sureReads al at (consRead (readOf al True at p argv) acc) (argv ++ rest)
+sureReads al at acc (ECall _ argv :: rest) = sureReads al at acc (argv ++ rest)
+sureReads al at acc (EApp f argv :: rest) =
+  sureReads al at acc (f :: argv ++ rest)
+sureReads al at acc (ETag _ argv _ :: rest) = sureReads al at acc (argv ++ rest)
+sureReads al at acc (ERecord fs _ :: rest) =
+  sureReads al at acc (IR.pushFields fs rest)
+sureReads al at acc (EProj e _ _ _ :: rest) = sureReads al at acc (e :: rest)
+sureReads al at acc (EMatch s _ :: rest) = sureReads al at acc (s :: rest)
+sureReads al at acc (EBool c :: rest) = sureReads al at acc (condSure c rest)
+sureReads al at acc (EValues es :: rest) = sureReads al at acc (es ++ rest)
+sureReads al at acc (_ :: rest) = sureReads al at acc rest
 
--- (the reads of which none of `xs` is a name)
 unbound : List String -> List Read -> List Read
 unbound xs rs =
   List.keepIf
-    (\(r : Read) -> not (List.any (\x -> List.any (strEq x) r.vars) xs))
+    (\(r : Read) -> not (List.any (\x -> List.elem x r.vars) xs))
     rs
 
--- (a primitive's call, if a read, not surely computed)
 readIn : Aliases -> Int -> IR.Expr -> Maybe Read
 readIn al at (EPrimCall p argv) = readOf al False at p argv
 readIn al at e = Nothing
@@ -164,36 +144,24 @@ anyReads al at e =
   consRead
     (readIn al at e)
     (IR.foldParts
-       (\xs p rs -> IR.appendI (unbound xs (anyReads al at p)) rs)
+       (\xs p rs -> unbound xs (anyReads al at p) ++ rs)
        e
        Nil)
 
--- (the reads of the binding at `at`: those surely computed, then all)
 readsAt : Aliases -> Int -> IR.Expr -> List Read
-readsAt al at e = sureW al at (anyReads al at e) [e]
+readsAt al at e = sureReads al at (anyReads al at e) [e]
 
--- (one a rune read, the other a width)
-otherKind : Bool -> Bool -> Bool
-otherKind True b = not b
-otherKind False b = b
-
--- (the first of `rs` surely computed, of the key of `r`, `r` where none
--- is before it)
 firstSure : List Read -> Read -> Read
 firstSure [] r = r
 firstSure (q :: rs) r =
   firstSure rs (if q.sure && strEq q.key r.key && q.at < r.at then q else r)
 
--- (of `rs`, the other read of `r`'s key, where it or after)
 partnerIn : List Read -> Read -> Bool
 partnerIn rs r =
   List.any
-    (\(q : Read) ->
-       otherKind q.rune r.rune && strEq q.key r.key && q.at >= r.at)
+    (\(q : Read) -> q.rune /= r.rune && strEq q.key r.key && q.at >= r.at)
     rs
 
--- | a read surely computed, the first of its key, whose other read is
--- | among `rs` too, after it
 pairedIn : List Read -> Maybe Read
 pairedIn rs = case List.find
     (\(r : Read) -> r.sure && partnerIn rs (firstSure rs r))
@@ -201,7 +169,6 @@ pairedIn rs = case List.find
   Just r -> Just (firstSure rs r)
   Nothing -> Nothing
 
--- (`al`, the name `x` bound again: not one any name is, nor bound to it)
 rebound : Aliases -> String -> Aliases
 rebound al x =
   OrdMap.fromList
@@ -209,7 +176,6 @@ rebound al x =
        (\(p : Pair String String) -> not (strEq (fst p) x || strEq (snd p) x))
        (OrdMap.toList al))
 
--- (`al`, a binding gone past: a name bound to a name, as that name)
 aliasing : Aliases -> String -> IR.Expr -> Aliases
 aliasing al x (EVar y) = OrdMap.insert (rebound al x) x (nameOf al y)
 aliasing al x a = rebound al x
@@ -218,35 +184,24 @@ aliasing al x a = rebound al x
 -- | a read surely computed whose other read is computed there or after,
 -- | before either's names are bound again
 pairAlong : Aliases -> Int -> List Read -> IR.Expr -> Maybe Read
-pairAlong al at seen (ELet x a b) = case pairedIn
-    (IR.appendI (readsAt al at a) seen) of
+pairAlong al at seen (ELet x a b) =
+  let seenHere = readsAt al at a ++ seen
+  in case pairedIn seenHere of
+  Just r -> Just r
+  Nothing -> pairAlong (aliasing al x a) (at + 1) (unbound [x] seenHere) b
+pairAlong al at seen (ESet xs a b) =
+  let seenHere = readsAt al at a ++ seen
+  in case pairedIn seenHere of
   Just r -> Just r
   Nothing ->
-    pairAlong
-      (aliasing al x a)
-      (at + 1)
-      (unbound [x] (IR.appendI (readsAt al at a) seen))
-      b
-pairAlong al at seen (ESet xs a b) = case pairedIn
-    (IR.appendI (readsAt al at a) seen) of
-  Just r -> Just r
-  Nothing ->
-    pairAlong
-      (List.foldl rebound al xs)
-      (at + 1)
-      (unbound xs (IR.appendI (readsAt al at a) seen))
-      b
-pairAlong al at seen e = pairedIn (IR.appendI (readsAt al at e) seen)
-
--- Read once
---------------------------------------------------------------------------------
+    pairAlong (List.foldl rebound al xs) (at + 1) (unbound xs seenHere) b
+pairAlong al at seen e = pairedIn (readsAt al at e ++ seen)
 
 -- | the key of the reads made one, its operands' names, and the names
 -- | the rune and the width are given
 type Once =
   { key : String, vars : List String, runeName : String, widthName : String }
 
--- (a call of `p`, a read of the key: the name it is given)
 readName : Once -> Aliases -> Prim -> List IR.Expr -> Maybe String
 readName o al p argv = case readOf al False 0 p argv of
   Just r ->
@@ -255,9 +210,8 @@ readName o al p argv = case readOf al False 0 p argv of
     else Nothing
   Nothing -> Nothing
 
--- (whether one of `xs` is a name of the key's operands)
 rebinds : Once -> List String -> Bool
-rebinds o xs = List.any (\x -> List.any (strEq x) o.vars) xs
+rebinds o xs = List.any (\x -> List.elem x o.vars) xs
 
 -- | each read of the key in `e`, its name: but in a lambda, or where a
 -- | name of its operands is bound again
@@ -273,8 +227,6 @@ readNameOf : Once -> Aliases -> IR.Expr -> Maybe String
 readNameOf o al (EPrimCall p argv) = readName o al p argv
 readNameOf o al e = Nothing
 
--- (a binding along the run, what follows gone on along it: of a read,
--- its name put for the one bound)
 letNamed : Maybe String -> String -> IR.Expr -> IR.Expr -> IR.Expr
 letNamed (Just y) x a b = IR.subst (OrdMap.singleton x (EVar y)) b
 letNamed Nothing x a b = ELet x a b
@@ -295,7 +247,6 @@ namedAlong o al (ESet xs a b) =
     (if rebinds o xs then b else namedAlong o (List.foldl rebound al xs) b)
 namedAlong o al e = named o al e
 
--- (the read of both, bound to `t`, `e` given their names)
 readBoth : Once -> Aliases -> List IR.Expr -> String -> IR.Expr -> IR.Expr
 readBoth o al args t e =
   ELet
@@ -327,31 +278,26 @@ readOnceAt o al args t at (ESet xs a b) =
   else readBoth o al args t (ESet xs a b)
 readOnceAt o al args t at e = readBoth o al args t e
 
--- The pass
---------------------------------------------------------------------------------
-
--- (the parts of a run of bindings off it, by `go`: each binding's, and
--- the end's)
-alongOf : (IR.Expr -> S IR.Expr) -> IR.Expr -> S IR.Expr
-alongOf go (ELet x a b) = do
-  a2 <- go a
-  b2 <- alongOf go b
+partsAlong : (IR.Expr -> S IR.Expr) -> IR.Expr -> S IR.Expr
+partsAlong inner (ELet x a b) = do
+  a2 <- inner a
+  b2 <- partsAlong inner b
   pure (ELet x a2 b2)
-alongOf go (ESet xs a b) = do
-  a2 <- go a
-  b2 <- alongOf go b
+partsAlong inner (ESet xs a b) = do
+  a2 <- inner a
+  b2 <- partsAlong inner b
   pure (ESet xs a2 b2)
-alongOf go e = IR.traverseParts (\_ p -> go p) e
+partsAlong inner e = IR.traverseParts (\_ p -> inner p) e
 
 -- | an expression: each pair of reads along its run of bindings read
 -- | once, then its parts
-exprOf : IR.Expr -> S IR.Expr
-exprOf e = case pairAlong OrdMap.empty 0 Nil e of
+readOnceIn : IR.Expr -> S IR.Expr
+readOnceIn e = case pairAlong OrdMap.empty 0 Nil e of
   Just r -> do
     t <- freshS "t"
     rn <- freshS "rune"
     wn <- freshS "width"
-    exprOf
+    readOnceIn
         (readOnceAt
            { key = r.key, vars = r.vars, runeName = rn, widthName = wn }
            OrdMap.empty
@@ -359,28 +305,25 @@ exprOf e = case pairAlong OrdMap.empty 0 Nil e of
            t
            r.at
            e)
-  Nothing -> alongOf exprOf e
+  Nothing -> partsAlong readOnceIn e
 
 isRead : Prim -> Bool
 isRead StrRuneAt = True
 isRead StrRuneWidth = True
 isRead _ = False
 
--- (whether a rune or a width is read in `e`)
-reads : IR.Expr -> Bool
-reads (EPrimCall p argv) = isRead p || List.any reads argv
-reads e = IR.foldParts (\_ p b -> b || reads p) e False
+readsRune : IR.Expr -> Bool
+readsRune (EPrimCall p argv) = isRead p || List.any readsRune argv
+readsRune e = IR.foldParts (\_ p b -> b || readsRune p) e False
 
-defOf : IR.Def -> S IR.Def
-defOf d =
-  if reads d.body
+readOnceDef : IR.Def -> S IR.Def
+readOnceDef d =
+  if readsRune d.body
   then do
-    b <- exprOf d.body
+    b <- readOnceIn d.body
     pure (IR.mkDef d.key d.name b)
   else pure d
 
--- | the program, each definition gone through; where fresh names go on
--- | from
 -- | >>> fst (runesProgram 0 [IR.mkDef "f" "f" (ELam ["s", "i"] (ELet "r" (EPrimCall StrRuneAt [EVar "s", EVar "i"]) (EPrimCall IntAdd [EVar "r", EPrimCall StrRuneWidth [EVar "s", EVar "i"]])))])
 -- | [{ key = "f", name = "f", body = ELam ["s", "i"] (ELet "t$0" (EPrimCall StrRuneDecode [EVar "s", EVar "i"]) (EMatch (EVar "t$0") [MkArm "#_,_" ["rune$1", "width$2"] (EPrimCall IntAdd [EVar "rune$1", EVar "width$2"])])) }]
 -- | >>> fst (runesProgram 0 [IR.mkDef "f" "f" (ELam ["s", "i"] (ELet "w" (EPrimCall StrRuneWidth [EVar "s", EVar "i"]) (ELet "s2" (EVar "s") (EMatch (EBool (CRel RuneEq (EPrimCall StrRuneAt [EVar "s2", EVar "i"]) (EInt 65533))) [MkArm "True" [] (EVar "w"), MkArm "False" [] (EPrimCall StrRuneWidth [EVar "s", EVar "i"])]))))])
@@ -390,4 +333,4 @@ defOf d =
 -- | >>> fst (runesProgram 0 [IR.mkDef "f" "f" (ELam ["s", "i"] (EMatch (EVar "s") [MkArm "A" [] (EPrimCall StrRuneAt [EVar "s", EVar "i"]), MkArm "B" [] (EPrimCall StrRuneWidth [EVar "s", EVar "i"])]))])
 -- | [{ key = "f", name = "f", body = ELam ["s", "i"] (EMatch (EVar "s") [MkArm "A" [] (EPrimCall StrRuneAt [EVar "s", EVar "i"]), MkArm "B" [] (EPrimCall StrRuneWidth [EVar "s", EVar "i"])]) }]
 runesProgram : IR.Supply -> List IR.Def -> Pair (List IR.Def) IR.Supply
-runesProgram n defs = traverseS defOf defs n
+runesProgram n defs = traverseS readOnceDef defs n

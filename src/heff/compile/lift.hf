@@ -10,47 +10,35 @@ module heff.compile.lift
 
 import heff.compile.ir as IR
 
--- The variables an expression mentions and does not bind
---------------------------------------------------------------------------------
-
--- (in the order they are first met)
 addFree : List String -> String -> List String -> List String
 addFree bound x acc =
   if List.elem x bound || List.elem x acc then acc else x :: acc
 
-freeGo : List String -> IR.Expr -> List String -> List String
-freeGo bound (EVar x) acc = addFree bound x acc
-freeGo bound e acc =
-  IR.foldParts (\xs p a -> freeGo (IR.appendI xs bound) p a) e acc
+freeOnto : List String -> IR.Expr -> List String -> List String
+freeOnto bound (EVar x) acc = addFree bound x acc
+freeOnto bound e acc =
+  IR.foldParts (\xs p a -> freeOnto (xs ++ bound) p a) e acc
 
--- | the variables `e` mentions and does not bind, but `bound`
+-- | the variables `e` mentions and does not bind, but `bound`, in the
+-- | order they are first met
 freeVars : List String -> IR.Expr -> List String
-freeVars bound e = List.reverse (freeGo bound e Nil)
+freeVars bound e = List.reverse (freeOnto bound e Nil)
 
--- A variable replaced (the names in a program are its own: nothing is
--- captured)
---------------------------------------------------------------------------------
-
-replaceGo : String -> IR.Expr -> IR.Expr -> IR.Expr
-replaceGo x r e@(EVar y) = if strEq y x then r else e
-replaceGo x r e = IR.mapParts (\_ p -> replaceGo x r p) e
-
--- Lifting
---------------------------------------------------------------------------------
+-- the names in a program are its own: nothing is captured
+replaceVar : String -> IR.Expr -> IR.Expr -> IR.Expr
+replaceVar x r e@(EVar y) = if strEq y x then r else e
+replaceVar x r e = IR.mapParts (\_ p -> replaceVar x r p) e
 
 -- | the globals made so far (the last first), and how many
 type Acc = { out : List IR.Def, n : Int }
 
-type LiftK = { go : IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc }
+type Walk = { expr : IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc }
 
--- (computations adding globals)
 type L a = Acc -> Pair a Acc
 
-bindTake : {a b : Type} -> (a -> L b) -> Pair a Acc -> Pair b Acc
-bindTake f (MkPair x acc) = f x acc
-
 bindL : {a b : Type} -> L a -> (a -> L b) -> L b
-bindL m f = \acc -> bindTake f (m acc)
+bindL m f = \acc -> case m acc of
+  MkPair x acc2 -> f x acc2
 
 pureL : {a : Type} -> a -> L a
 pureL x = \acc -> MkPair x acc
@@ -58,100 +46,59 @@ pureL x = \acc -> MkPair x acc
 instance instanceMonadL : Monad L
 instanceMonadL = { pure = pureL, bind = bindL }
 
--- (each part of it, in order)
-liftParts : LiftK -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
-liftParts k d acc e =
-  IR.traversePartsM (mo := instanceMonadL) (\_ p a -> k.go d a p) e acc
+liftParts : Walk -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
+liftParts walk d acc e =
+  IR.traversePartsM (mo := instanceMonadL) (\_ p a -> walk.expr d a p) e acc
 
--- | the global a local definition is, given the variables it takes
 calledAs : String -> List String -> IR.Expr
 calledAs key [] = EGlobal key
 calledAs key fvs = EApp (EGlobal key) (List.map (\x -> EVar x) fvs)
 
--- | its body, taking those variables first
 withParams : List String -> IR.Expr -> IR.Expr
 withParams [] b = b
-withParams fvs (ELam xs b) = ELam (IR.appendI fvs xs) b
+withParams fvs (ELam xs b) = ELam (fvs ++ xs) b
 withParams fvs b = ELam fvs b
 
--- | the global of a local definition `f`, of the definition `d`
 liftedDef : IR.Def -> Int -> String -> List String -> IR.Expr -> IR.Def
 liftedDef d n f fvs body =
-  IR.mkDef
-    (d.key ^ "." ^ IR.baseOf f ^ "$" ^ debug n)
+  let key = d.key ^ "." ^ IR.baseOf f ^ "$" ^ debug n
+  in IR.mkDef
+    key
     (d.name ^ "." ^ IR.baseOf f)
-    (withParams
-       fvs
-       (replaceGo
-          f
-          (calledAs (d.key ^ "." ^ IR.baseOf f ^ "$" ^ debug n) fvs)
-          body))
+    (withParams fvs (replaceVar f (calledAs key fvs) body))
 
--- (the local definition's global, its own local definitions lifted too)
-liftFixDef : LiftK -> Acc -> List String -> IR.Def -> Pair IR.Expr Acc
-liftFixDef k acc fvs ld = case k.go
-    ld
-    { out = acc.out, n = acc.n + 1 }
-    ld.body of
+liftFix : Walk -> IR.Def -> Acc -> String -> IR.Expr -> Pair IR.Expr Acc
+liftFix walk d acc f body =
+  let fvs = freeVars [f] body
+  in let ld = liftedDef d acc.n f fvs body
+  in case walk.expr ld { out = acc.out, n = acc.n + 1 } ld.body of
   MkPair b2 acc2 ->
     MkPair
       (calledAs ld.key fvs)
       { out = IR.mkDef ld.key ld.name b2 :: acc2.out, n = acc2.n }
 
-liftFix : LiftK -> IR.Def -> Acc -> String -> IR.Expr -> Pair IR.Expr Acc
-liftFix k d acc f body =
-  liftFixDef
-    k
-    acc
-    (freeVars (f :: Nil) body)
-    (liftedDef d acc.n f (freeVars (f :: Nil) body) body)
-
-fixOf : IR.Expr -> Maybe (Pair String IR.Expr)
-fixOf (EFix f b) = Just (MkPair f b)
-fixOf e = Nothing
-
--- (`\x -> b`, of one parameter)
-oneParam : IR.Expr -> Maybe (Pair String IR.Expr)
-oneParam (ELam xs b) = case xs of
-  [x] -> Just (MkPair x b)
-  _ -> Nothing
-oneParam e = Nothing
-
-liftArgs : LiftK -> IR.Def -> Acc -> IR.Expr -> List IR.Expr -> Pair IR.Expr Acc
-liftArgs k d acc f args = liftParts k d acc (EApp f args)
-
--- (a local definition bound by a beta-redex, as elaboration binds it: its
--- name is its global, given the variables, wherever it is used -- so that
--- what is defined after it takes those variables, not it)
-liftRedex : LiftK
+-- a local definition bound by a beta-redex, as elaboration binds it, is
+-- its global given the variables wherever it is used: so what is defined
+-- after it takes those variables, not it
+liftRedex : Walk
           -> IR.Def
           -> Acc
           -> String
           -> IR.Expr
           -> IR.Expr
           -> Pair IR.Expr Acc
-liftRedex k d acc x b a = case fixOf a of
-  Just (MkPair f fb) -> case liftFix k d acc f fb of
-    MkPair call acc2 -> k.go d acc2 (replaceGo x call b)
-  Nothing -> liftArgs k d acc (ELam [x] b) [a]
+liftRedex walk d acc x b a = case a of
+  EFix f fb -> case liftFix walk d acc f fb of
+    MkPair call acc2 -> walk.expr d acc2 (replaceVar x call b)
+  _ -> liftParts walk d acc (EApp (ELam [x] b) [a])
 
-liftApp : LiftK -> IR.Def -> Acc -> IR.Expr -> List IR.Expr -> Pair IR.Expr Acc
-liftApp k d acc f args = case oneParam f of
-  Just (MkPair x b) -> case args of
-    [a] -> liftRedex k d acc x b a
-    _ -> liftArgs k d acc f args
-  Nothing -> liftArgs k d acc f args
+liftExpr : Walk -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
+liftExpr walk d acc (EFix f b) = liftFix walk d acc f b
+liftExpr walk d acc (EApp (ELam [x] b) [a]) = liftRedex walk d acc x b a
+liftExpr walk d acc e = liftParts walk d acc e
 
-liftGo : LiftK -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
-liftGo k d acc (EFix f b) = liftFix k d acc f b
-liftGo k d acc (EApp f args) = liftApp k d acc f args
-liftGo k d acc e = liftParts k d acc e
-
-lk : LiftK
-lk = { go = \d acc e -> liftGo lk d acc e }
-
--- Which come first
---------------------------------------------------------------------------------
+liftWalk : Walk
+liftWalk = { expr = \d acc e -> liftExpr liftWalk d acc e }
 
 -- A definition is simplified knowing those before it.  A local loop --
 -- one calling itself, `for`'s and `while`'s -- comes before the
@@ -160,21 +107,14 @@ lk = { go = \d acc e -> liftGo lk d acc e }
 -- there (`for`'s `next`, the step of what it goes through), the step
 -- then put in it.  The others come after, as they were.
 
--- (whether one of `keys` is called in it)
-callsAny : List String -> IR.Def -> Bool
-callsAny keys ld = List.any (\g -> List.elem g keys) (IR.globalsIn ld.body)
-
--- (the keys of the local definitions that come first: a loop, and those
--- one calls; each is after what it calls, so the last first)
-earlyGo : List String -> List IR.Def -> List String
-earlyGo keys [] = keys
-earlyGo keys (ld :: rest) =
-  if List.elem ld.key keys || callsAny [ld.key] ld
-  then earlyGo (ld.key :: IR.appendI (IR.globalsIn ld.body) keys) rest
-  else earlyGo keys rest
-
-isEarly : List String -> IR.Def -> Bool
-isEarly keys ld = List.elem ld.key keys
+-- | the keys of the local definitions that come first: a loop, and those
+-- | one calls; each is after what it calls, so the last first
+earlyKeys : List String -> List IR.Def -> List String
+earlyKeys keys [] = keys
+earlyKeys keys (ld :: rest) =
+  if List.elem ld.key keys || List.elem ld.key (IR.globalsIn ld.body)
+  then earlyKeys (ld.key :: IR.globalsIn ld.body ++ keys) rest
+  else earlyKeys keys rest
 
 -- | the local definitions (the last first) and the definition, in the
 -- | order they are simplified: the loops and what they call, the
@@ -183,16 +123,16 @@ isEarly keys ld = List.elem ld.key keys
 -- | ["f.go$1", "f", "f.h$0"]
 ordered : List IR.Def -> IR.Def -> List IR.Def
 ordered out d =
-  IR.appendI
-    (List.reverse (List.keepIf (isEarly (earlyGo Nil out)) out))
-    (d
-     :: List.reverse
-       (List.keepIf (\ld -> not (isEarly (earlyGo Nil out) ld)) out))
+  let early = earlyKeys Nil out
+  in List.reverse (List.keepIf (\(ld : IR.Def) -> List.elem ld.key early) out)
+  ++ (d
+      :: List.reverse
+        (List.keepIf (\(ld : IR.Def) -> not (List.elem ld.key early)) out))
 
 -- | a definition, and the globals of its local definitions, in the order
 -- | they are simplified (`ordered`)
 liftDef : IR.Def -> List IR.Def
-liftDef d = case lk.go d { out = Nil, n = 0 } d.body of
+liftDef d = case liftWalk.expr d { out = Nil, n = 0 } d.body of
   MkPair b acc -> ordered acc.out (IR.mkDef d.key d.name b)
 
 -- | every local definition of the program a global of its own
@@ -201,97 +141,57 @@ liftDef d = case lk.go d { out = Nil, n = 0 } d.body of
 liftProgram : List IR.Def -> List IR.Def
 liftProgram defs = List.concatMap liftDef defs
 
--- Local functions only called
---------------------------------------------------------------------------------
-
 -- A function a `let` binds and that is only called, given what it takes
 -- -- `let byte = \j -> ... in ... byte 0 ... byte 3`, what the
 -- simplifier did not put where it is called -- is a global of its own
 -- too, taking the variables it mentions first: each call a call of the
 -- global given them, no closure built.
 
--- (how many calls of `x` given `k` arguments the worklist makes, onto
--- `n`)
-callsW : String -> Int -> Int -> List IR.Expr -> Int
-callsW x k n [] = n
-callsW x k n (EApp (EVar y) args :: rest) =
-  callsW
+callsInWorklist : String -> Int -> Int -> List IR.Expr -> Int
+callsInWorklist x k n [] = n
+callsInWorklist x k n (EApp (EVar y) args :: rest) =
+  callsInWorklist
     x
     k
     (if strEq y x && List.length args == k then n + 1 else n)
-    (IR.appendI args rest)
-callsW x k n (e :: rest) = callsW x k n (IR.partsOnto e rest)
+    (args ++ rest)
+callsInWorklist x k n (e :: rest) = callsInWorklist x k n (IR.partsOnto e rest)
 
--- | `x` is called in `b`, given `k` arguments, and used no other way
 onlyCalled : String -> Int -> IR.Expr -> Bool
-onlyCalled x k b = callsW x k 0 [b] > 0 && callsW x k 0 [b] == IR.countW x 0 [b]
+onlyCalled x k b =
+  callsInWorklist x k 0 [b] > 0
+  && callsInWorklist x k 0 [b] == IR.countW x 0 [b]
 
--- | each call of `x` a call of the global `g` given `fvs` first
 callsOf : String -> IR.Expr -> List IR.Expr -> IR.Expr -> IR.Expr
 callsOf x g fvs (EApp (EVar y) args) =
-  if strEq y x
-  then EApp g (IR.appendI fvs (List.map (callsOf x g fvs) args))
+  if strEq y x then EApp g (fvs ++ List.map (callsOf x g fvs) args)
   else EApp (EVar y) (List.map (callsOf x g fvs) args)
 callsOf x g fvs e = IR.mapParts (\_ p -> callsOf x g fvs p) e
 
--- (the global of `x`, of the definition `d`: its parameters `ys` after
--- the variables `fvs` its body mentions; what follows calling it)
-calledAt : LiftK
-         -> IR.Def
-         -> String
-         -> String
-         -> List String
-         -> IR.Expr
-         -> List String
-         -> IR.Expr
-         -> Acc
-         -> Pair IR.Expr Acc
-calledAt k d key x ys body fvs rest acc =
-  k.go
-    d
-    { out =
-        IR.mkDef
-          key
-          (d.name ^ "." ^ IR.baseOf x)
-          (ELam (IR.appendI fvs ys) body)
-        :: acc.out
-    , n = acc.n + 1
-    }
-    (callsOf x (EGlobal key) (List.map (\v -> EVar v) fvs) rest)
-
-calledWith : LiftK
-           -> IR.Def
-           -> String
-           -> List String
-           -> IR.Expr
-           -> Pair IR.Expr Acc
-           -> Pair IR.Expr Acc
-calledWith k d x ys rest (MkPair body acc) =
-  calledAt
-    k
-    d
-    (d.key ^ "." ^ IR.baseOf x ^ "$l" ^ debug acc.n)
-    x
-    ys
-    body
-    (freeVars ys body)
-    rest
-    acc
-
-calledGo : LiftK -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
-calledGo k d acc (ELet x (ELam ys body) rest) =
+liftCalledExpr : Walk -> IR.Def -> Acc -> IR.Expr -> Pair IR.Expr Acc
+liftCalledExpr walk d acc (ELet x (ELam ys body) rest) =
   if onlyCalled x (List.length ys) rest
-  then calledWith k d x ys rest (k.go d acc body)
-  else liftParts k d acc (ELet x (ELam ys body) rest)
-calledGo k d acc e = liftParts k d acc e
+  then case walk.expr d acc body of
+    MkPair body2 acc2 ->
+      let key = d.key ^ "." ^ IR.baseOf x ^ "$l" ^ debug acc2.n
+      in let fvs = freeVars ys body2
+      in walk.expr
+        d
+        { out =
+            IR.mkDef key (d.name ^ "." ^ IR.baseOf x) (ELam (fvs ++ ys) body2)
+            :: acc2.out
+        , n = acc2.n + 1
+        }
+        (callsOf x (EGlobal key) (List.map (\v -> EVar v) fvs) rest)
+  else liftParts walk d acc (ELet x (ELam ys body) rest)
+liftCalledExpr walk d acc e = liftParts walk d acc e
 
-ck : LiftK
-ck = { go = \d acc e -> calledGo ck d acc e }
+liftCalledWalk : Walk
+liftCalledWalk = { expr = \d acc e -> liftCalledExpr liftCalledWalk d acc e }
 
--- | a definition, after the globals of its local functions only called
 calledDef : IR.Def -> List IR.Def
-calledDef d = case ck.go d { out = Nil, n = 0 } d.body of
-  MkPair b acc -> IR.appendI (List.reverse acc.out) [IR.mkDef d.key d.name b]
+calledDef d = case liftCalledWalk.expr d { out = Nil, n = 0 } d.body of
+  MkPair b acc -> List.reverse acc.out ++ [IR.mkDef d.key d.name b]
 
 -- | every local function of the program only called a global of its own
 -- | >>> List.map (\(d : IR.Def) -> d.body) (liftCalled [IR.mkDef "m.f" "f" (ELam ["n"] (ELet "g" (ELam ["i"] (EVar "n")) (EApp (EVar "g") [EInt 0])))])

@@ -38,20 +38,10 @@ import heff.elab.primitive
 import heff.compile.supply
 import std.ordmap as OrdMap
 
--- | `setField d i v`: field `i` of the cell `d`, made here and seen by
--- | nothing else yet, set to `v`
-setFieldPrim : Prim
-setFieldPrim = SetField
-
 -- | what a field waits as, a primitive: what each backend writes as
 -- | nothing to drop (`undefined`; `0`, no object)
 hole : IR.Expr
 hole = EPrimCall Hole Nil
-
-initOf : {a : Type} -> List a -> List a
-initOf [] = Nil
-initOf [x] = Nil
-initOf (x :: xs) = x :: initOf xs
 
 -- | the function itself, called at its arity
 type Self = { key : String, arity : Int }
@@ -60,10 +50,14 @@ selfCall : Self -> IR.Expr -> Bool
 selfCall s (ECall g args) = strEq g s.key && List.length args == s.arity
 selfCall s _ = False
 
--- | the fields' types of a tag built with a hole last: the hole's a `V`
--- | (it is no number to be kept flat, #64)
-holeTys : List IR.FieldTy -> List IR.FieldTy
-holeTys ts = List.append (initOf ts) [FtAny]
+-- | the tag built with a hole last, the hole's field a `V` (it is no
+-- | number to be kept flat, #64)
+tagWithHole : String -> List IR.Expr -> List IR.FieldTy -> IR.Expr
+tagWithHole t args ts =
+  ETag
+    t
+    (fromMaybe Nil (List.init args) ++ [hole])
+    (fromMaybe Nil (List.init ts) ++ [FtAny])
 
 -- | a tag whose last field is a call of itself, or another such tag
 consEnds : Self -> IR.Expr -> Bool
@@ -78,24 +72,25 @@ appendEnds : Self -> IR.Expr -> Bool
 appendEnds s (EPrimCall StrAppend [a, r]) = selfCall s r || appendEnds s r
 appendEnds s _ = False
 
--- (at each place the function ends at, `f`)
-atTails : (IR.Expr -> S IR.Expr) -> IR.Expr -> S IR.Expr
-atTails f e = IR.waysM (mo := instanceMonadS) f e
-
--- Destinations
---------------------------------------------------------------------------------
-
 -- | the copy that fills a hole: its key, and the field it fills where
 -- | every cell it is given is filled at the same one (a `Cons`'s tail,
 -- | `1`), else a parameter of it
 type Dps = { key : String, at : Maybe Int }
 
--- (where the copy is given the hole it fills: the cell, and the field if
--- it is a parameter)
-dpsTail : Dps -> IR.Expr -> IR.Expr -> List IR.Expr
-dpsTail p d i = case p.at of
+holeArgs : Dps -> IR.Expr -> IR.Expr -> List IR.Expr
+holeArgs p d i = case p.at of
   Just _ -> [d]
   Nothing -> [d, i]
+
+holeParams : Dps -> String -> String -> List String
+holeParams p dv iv = case p.at of
+  Just _ -> [dv]
+  Nothing -> [dv, iv]
+
+holeField : Dps -> String -> IR.Expr
+holeField p iv = case p.at of
+  Just k -> EInt k
+  Nothing -> EVar iv
 
 -- | `e`, put in field `i` of the cell `d`: a call of itself goes round
 -- | with the hole; a tag ending in one is built with a hole, put there,
@@ -104,7 +99,7 @@ fill : Self -> Dps -> IR.Expr -> IR.Expr -> IR.Expr -> S IR.Expr
 fill s p d i e =
   if selfCall s e
   then case e of
-    ECall _ args -> pure (ECall p.key (List.append args (dpsTail p d i)))
+    ECall _ args -> pure (ECall p.key (args ++ holeArgs p d i))
     _ -> pure e
   else if consEnds s e
   then case e of
@@ -121,10 +116,10 @@ fill s p d i e =
       pure
           (ELet
              c
-             (ETag t (List.append (initOf args) [hole]) (holeTys ts))
-             (ELet u (EPrimCall setFieldPrim [d, i, EVar c]) rest))
+             (tagWithHole t args ts)
+             (ELet u (EPrimCall SetField [d, i, EVar c]) rest))
     _ -> pure e
-  else pure (EPrimCall setFieldPrim [d, i, e])
+  else pure (EPrimCall SetField [d, i, e])
 
 -- | where the function itself ends in such a tag: the tag built with a
 -- | hole, which the copy fills, and given
@@ -142,11 +137,7 @@ startCell s p e =
           (EVar c)
           (EInt (List.length args - 1))
           (fromMaybe e (List.last args))
-      pure
-          (ELet
-             c
-             (ETag t (List.append (initOf args) [hole]) (holeTys ts))
-             (ELet u rest (EVar c)))
+      pure (ELet c (tagWithHole t args ts) (ELet u rest (EVar c)))
     _ -> pure e
   else pure e
 
@@ -166,9 +157,6 @@ sameAt : List Int -> Maybe Int
 sameAt [] = Nothing
 sameAt (k :: ks) = if List.all (\j -> j == k) ks then Just k else Nothing
 
--- Accumulators
---------------------------------------------------------------------------------
-
 strAppend : IR.Expr -> IR.Expr -> IR.Expr
 strAppend a b = EPrimCall StrAppend [a, b]
 
@@ -185,7 +173,7 @@ gather : Self -> String -> IR.Expr -> IR.Expr -> S IR.Expr
 gather s ak acc e =
   if selfCall s e
   then case e of
-    ECall _ args -> pure (ECall ak (List.append args [acc]))
+    ECall _ args -> pure (ECall ak (args ++ [acc]))
     _ -> pure e
   else if appendEnds s e
   then case e of
@@ -208,9 +196,6 @@ startAcc s ak e =
       pure (ELet x a rest)
     _ -> pure e
   else pure e
-
--- Products
---------------------------------------------------------------------------------
 
 -- A function giving back a tag one field of which is built round what
 -- a call of itself gave in that field, the others given back as the call
@@ -244,15 +229,6 @@ type Prod =
   , ts : List IR.FieldTy
   }
 
-isJustP : {a : Type} -> Maybe a -> Bool
-isJustP (Just _) = True
-isJustP Nothing = False
-
-nthOr : {a : Type} -> a -> Int -> List a -> a
-nthOr d k [] = d
-nthOr d k (x :: xs) = if k == 0 then x else nthOr d (k - 1) xs
-
--- (the list, its element `k` replaced by `x`)
 replaceAt : {a : Type} -> Int -> a -> List a -> List a
 replaceAt k x ys =
   List.zipWith
@@ -260,15 +236,14 @@ replaceAt k x ys =
     (List.range 0 (List.length ys - 1))
     ys
 
-isTagE : IR.Expr -> Bool
-isTagE (ETag _ _ _) = True
-isTagE e = False
+isTag : IR.Expr -> Bool
+isTag (ETag _ _ _) = True
+isTag e = False
 
 isVarNamed : String -> IR.Expr -> Bool
 isVarNamed v (EVar w) = strEq v w
 isVarNamed v e = False
 
--- (a value naming none of `vs`)
 valueFree : List String -> IR.Expr -> Bool
 valueFree vs e =
   IR.isValue e && List.all (\x -> (IR.occurrences x e).count == 0) vs
@@ -277,7 +252,7 @@ valueFree vs e =
 -- | `v`, or another such tag
 chainTo : String -> List String -> IR.Expr -> Bool
 chainTo v vs (ETag t args _) =
-  List.all (valueFree vs) (initOf args)
+  List.all (valueFree vs) (fromMaybe Nil (List.init args))
   && maybe False (\l -> isVarNamed v l || chainTo v vs l) (List.last args)
 chainTo v vs e = False
 
@@ -286,16 +261,13 @@ chainHole : IR.Expr -> Int
 chainHole (ETag t args _) =
   maybe
     0
-    (\l -> if isTagE l then chainHole l else List.length args - 1)
+    (\l -> if isTag l then chainHole l else List.length args - 1)
     (List.last args)
 chainHole e = 0
 
--- (a field given back as the call gave it: the name the arm bound it to)
-passes : Pair String IR.Expr -> Bool
-passes (MkPair v e) = not (strEq v "_") && isVarNamed v e
+givenBackAsIs : Pair String IR.Expr -> Bool
+givenBackAsIs (MkPair v e) = not (strEq v "_") && isVarNamed v e
 
--- (the one field not given back so, if it is built round what the call
--- gave there)
 oneChain : List String -> List (Pair Int (Pair String IR.Expr)) -> Maybe Int
 oneChain vs [MkPair j (MkPair v e)] =
   if not (strEq v "_") && chainTo v vs e then Just j else Nothing
@@ -306,33 +278,22 @@ prodAt vs es =
   oneChain
     vs
     (List.keepIf
-       (\p -> not (passes (snd p)))
+       (\p -> not (givenBackAsIs (snd p)))
        (List.zip (List.range 0 (List.length vs - 1)) (List.zip vs es)))
 
-prodArm : Self -> List IR.Expr -> IR.Arm -> Maybe Prod
-prodArm s args (MkArm t vs (ETag t2 es ts)) =
-  if strEq t t2 && List.length vs == List.length es
+-- | a way out taking apart a call of itself so
+prodOf : Self -> IR.Expr -> Maybe Prod
+prodOf s (EMatch (ECall g args) [MkArm t vs (ETag t2 es ts)]) =
+  if strEq g s.key
+     && List.length args == s.arity
+     && strEq t t2
+     && List.length vs == List.length es
   then maybe
       Nothing
       (\j ->
          Just { tag = t, field = j, args = args, vs = vs, es = es, ts = ts })
       (prodAt vs es)
   else Nothing
-prodArm s args a = Nothing
-
-prodArms : Self -> List IR.Expr -> List IR.Arm -> Maybe Prod
-prodArms s args [a] = prodArm s args a
-prodArms s args arms = Nothing
-
-prodCall : Self -> IR.Expr -> List IR.Arm -> Maybe Prod
-prodCall s (ECall g args) arms =
-  if strEq g s.key && List.length args == s.arity then prodArms s args arms
-  else Nothing
-prodCall s c arms = Nothing
-
--- | a way out taking apart a call of itself so
-prodOf : Self -> IR.Expr -> Maybe Prod
-prodOf s (EMatch c arms) = prodCall s c arms
 prodOf s e = Nothing
 
 -- | the ways out of `e`, such a match one of them, `f` at each
@@ -343,9 +304,9 @@ prodTails s f (ELet x a b) = do
 prodTails s f (ESet xs a b) = do
   b2 <- prodTails s f b
   pure (ESet xs a b2)
-prodTails s f (EMatch c arms) =
-  if isJustP (prodOf s (EMatch c arms)) then f (EMatch c arms)
-  else do
+prodTails s f (EMatch c arms) = case prodOf s (EMatch c arms) of
+  Just _ -> f (EMatch c arms)
+  Nothing -> do
     arms2 <-
       traverseS
         (IR.traverseArmM (mo := instanceMonadS) (\_ b -> prodTails s f b))
@@ -357,17 +318,11 @@ prodTails s f e = f e
 prodWays : Self -> IR.Expr -> List IR.Expr
 prodWays s (ELet _ _ b) = prodWays s b
 prodWays s (ESet _ _ b) = prodWays s b
-prodWays s (EMatch c arms) =
-  if isJustP (prodOf s (EMatch c arms)) then [EMatch c arms]
-  else List.concatMap (\a -> prodWays s (IR.armBody a)) arms
+prodWays s (EMatch c arms) = case prodOf s (EMatch c arms) of
+  Just _ -> [EMatch c arms]
+  Nothing -> List.concatMap (\a -> prodWays s (IR.armBody a)) arms
 prodWays s e = [e]
 
-maybeList : {a : Type} -> Maybe a -> List a
-maybeList (Just x) = [x]
-maybeList Nothing = Nil
-
--- (a way out the copy may give: abandoned, the tag built, or a call of
--- itself taken apart as `q` is)
 wayFits : Self -> Prod -> IR.Expr -> Bool
 wayFits s q EAbandon = True
 wayFits s q (ETag t es _) = strEq t q.tag && List.length es == List.length q.es
@@ -383,7 +338,7 @@ wayFits s q e =
 prodsOf : Self -> IR.Expr -> List Prod
 prodsOf s b =
   let ways = prodWays s b
-  in let prods = List.concatMap (\w -> maybeList (prodOf s w)) ways
+  in let prods = List.mapMaybe (prodOf s) ways
   in case prods of
   q :: _ -> if List.all (wayFits s q) ways then prods else Nil
   [] -> Nil
@@ -407,12 +362,12 @@ cells d i (ETag t args ts) k = do
   pure
       (ELet
          c
-         (ETag t (List.append (initOf args) [hole]) (holeTys ts))
-         (ELet u (EPrimCall setFieldPrim [d, i, EVar c]) rest))
+         (tagWithHole t args ts)
+         (ELet u (EPrimCall SetField [d, i, EVar c]) rest))
 cells d i e k = k d i
 
--- (a field bound to a name first, unless it is a value: the fields
--- computed in their order, though one is put in a cell first)
+-- | a field bound to a name first, unless it is a value: the fields
+-- | computed in their order, though one is put in a cell first
 fieldBound : IR.Expr -> S (Pair (List (Pair String IR.Expr)) IR.Expr)
 fieldBound e =
   if IR.isValue e then pure (MkPair Nil e)
@@ -437,15 +392,15 @@ prodFill s p d i j (ETag t es ts) = do
          (List.concatMap fst bs)
          (ELet
             u
-            (EPrimCall setFieldPrim [d, i, nthOr EAbandon j es2])
+            (EPrimCall SetField [d, i, fromMaybe EAbandon (List.index es2 j)])
             (ETag t (replaceAt j hole es2) (replaceAt j FtAny ts))))
 prodFill s p d i j e = case prodOf s e of
   Just q ->
     cells
       d
       i
-      (nthOr EAbandon j q.es)
-      (\d2 i2 -> pure (ECall p.key (List.append q.args (dpsTail p d2 i2))))
+      (fromMaybe EAbandon (List.index q.es j))
+      (\d2 i2 -> pure (ECall p.key (q.args ++ holeArgs p d2 i2)))
   Nothing -> pure e
 
 -- | a way out of the function itself taking apart a call of itself so:
@@ -453,7 +408,7 @@ prodFill s p d i j e = case prodOf s e of
 -- | taken apart, the cell in that field
 prodStart : Self -> Dps -> Int -> IR.Expr -> S IR.Expr
 prodStart s p j e = case prodOf s e of
-  Just q -> case nthOr EAbandon j q.es of
+  Just q -> case fromMaybe EAbandon (List.index q.es j) of
     ETag t args ts -> do
       c <- freshS "cell"
       rest <-
@@ -464,19 +419,15 @@ prodStart s p j e = case prodOf s e of
           (\d2 i2 ->
              pure
                (EMatch
-                  (ECall p.key (List.append q.args (dpsTail p d2 i2)))
+                  (ECall p.key (q.args ++ holeArgs p d2 i2))
                   [ MkArm
                     q.tag
                     (replaceAt j "_" q.vs)
                     (ETag q.tag (replaceAt j (EVar c) q.es) q.ts)
                   ]))
-      pure
-          (ELet c (ETag t (List.append (initOf args) [hole]) (holeTys ts)) rest)
+      pure (ELet c (tagWithHole t args ts) rest)
     _ -> pure e
   Nothing -> pure e
-
--- Calls bound
---------------------------------------------------------------------------------
 
 -- What comes here is in monadic form (heff.compile.monadic): each
 -- operand that computes bound first, in the order it is computed, so a
@@ -487,9 +438,6 @@ prodStart s p j e = case prodOf s e of
 -- between the two, so the order is the same, and the forms above see it.
 -- What a way out computes after the call stays after it.
 
--- (`e` built round the name `r` alone: a tag whose last field is it, or
--- another such tag; an append whose right is it, or another such; a
--- match on it)
 around : String -> IR.Expr -> Bool
 around r (ETag _ args _) =
   maybe False (\l -> isVarNamed r l || around r l) (List.last args)
@@ -497,8 +445,6 @@ around r (EPrimCall StrAppend [_, b]) = isVarNamed r b || around r b
 around r (EMatch c _) = isVarNamed r c
 around r e = False
 
--- (`r` bound to `a` before `b`: the call put back where it is used, if
--- it is one of itself, used once, by what is built round it alone)
 rebound : Self -> String -> IR.Expr -> IR.Expr -> IR.Expr
 rebound s r a b =
   if selfCall s a && around r b && (IR.occurrences r b).count == 1
@@ -516,9 +462,6 @@ unbound s (EMatch c arms) =
   EMatch c (List.map (IR.mapArm (\_ b -> unbound s b)) arms)
 unbound s e = e
 
--- Definitions
---------------------------------------------------------------------------------
-
 -- | `d` and the copy of it that fills a hole
 destined : Self -> IR.Def -> List String -> IR.Expr -> S (List IR.Def)
 destined s d xs b = do
@@ -526,58 +469,39 @@ destined s d xs b = do
     { key = d.key ^ "$dps"
     , at = sameAt (List.concatMap (holesAt s) (IR.waysList b))
     }
-  b0 <- atTails (startCell s p) b
+  b0 <- IR.waysM (mo := instanceMonadS) (startCell s p) b
   copy <- \n -> IR.freshen n (ELam xs b)
   dv <- freshS "d"
   iv <- freshS "i"
   copyDef <- case copy of
     ELam ys cb -> do
       cb' <-
-        atTails
-          (fill s p (EVar dv) (case p.at of
-           Just k -> EInt k
-           Nothing -> EVar iv))
-          cb
+        IR.waysM (mo := instanceMonadS) (fill s p (EVar dv) (holeField p iv)) cb
       pure
           (IR.mkDef
              p.key
              (d.name ^ "$dps")
-             (ELam
-                (List.append ys (case p.at of
-                 Just _ -> [dv]
-                 Nothing -> [dv, iv]))
-                cb'))
+             (ELam (ys ++ holeParams p dv iv) cb'))
     _ -> pure (IR.mkDef p.key (d.name ^ "$dps") copy)
   pure [IR.mkDef d.key d.name (ELam xs b0), copyDef]
 
 -- | `d` and the copy of it given what is appended so far
 gathered : Self -> IR.Def -> List String -> IR.Expr -> S (List IR.Def)
 gathered s d xs b = do
-  b0 <- atTails (startAcc s (d.key ^ "$acc")) b
+  b0 <- IR.waysM (mo := instanceMonadS) (startAcc s (d.key ^ "$acc")) b
   copy <- \n -> IR.freshen n (ELam xs b)
   av <- freshS "acc"
   copyDef <- case copy of
     ELam ys cb -> do
-      cb' <- atTails (gather s (d.key ^ "$acc") (EVar av)) cb
+      cb' <-
+        IR.waysM (mo := instanceMonadS) (gather s (d.key ^ "$acc") (EVar av)) cb
       pure
           (IR.mkDef
              (d.key ^ "$acc")
              (d.name ^ "$acc")
-             (ELam (List.append ys [av]) cb'))
+             (ELam (ys ++ [av]) cb'))
     _ -> pure (IR.mkDef (d.key ^ "$acc") (d.name ^ "$acc") copy)
   pure [IR.mkDef d.key d.name (ELam xs b0), copyDef]
-
--- (where the copy is given the field it fills: the one every cell is
--- filled at, else its parameter `iv`)
-holeField : Dps -> String -> IR.Expr
-holeField p iv = case p.at of
-  Just k -> EInt k
-  Nothing -> EVar iv
-
-dpsParams : Dps -> String -> String -> List String
-dpsParams p dv iv = case p.at of
-  Just _ -> [dv]
-  Nothing -> [dv, iv]
 
 -- | `d` and the copy of it that fills field `j` of what it gives back,
 -- | `prods` its calls of itself taken apart
@@ -593,7 +517,9 @@ producted s d xs b prods j = do
     { key = d.key ^ "$dps"
     , at =
         sameAt
-          (List.map (\(q : Prod) -> chainHole (nthOr EAbandon j q.es)) prods)
+          (List.map
+             (\(q : Prod) -> chainHole (fromMaybe EAbandon (List.index q.es j)))
+             prods)
     }
   b0 <- prodTails s (prodStart s p j) b
   copy <- \n -> IR.freshen n (ELam xs b)
@@ -606,11 +532,10 @@ producted s d xs b prods j = do
           (IR.mkDef
              p.key
              (d.name ^ "$dps")
-             (ELam (List.append ys (dpsParams p dv iv)) cb'))
+             (ELam (ys ++ holeParams p dv iv) cb'))
     _ -> pure (IR.mkDef p.key (d.name ^ "$dps") copy)
   pure [IR.mkDef d.key d.name (ELam xs b0), copyDef]
 
--- (... where it has such calls of itself)
 productedOr : Self
             -> IR.Def
             -> List String
@@ -623,8 +548,8 @@ productedOr s d xs b [] = pure [d]
 -- | the definitions, and where fresh names go on from
 type Trmced = { defs : List IR.Def, supply : Int }
 
-defT : IR.Def -> S (List IR.Def)
-defT d = case d.body of
+trmcDef : IR.Def -> S (List IR.Def)
+trmcDef d = case d.body of
   ELam xs b0 ->
     let s : Self = { key = d.key, arity = List.length xs }
     in let b = unbound s b0
@@ -638,5 +563,5 @@ defT d = case d.body of
 -- | >>> (trmcProgram 0 [IR.mkDef "f" "f" (ELam ["x"] (ETag "Cons" [EVar "x", ECall "f" [EVar "x"]] [FtAny, FtOther]))]).defs
 -- | [{ key = "f", name = "f", body = ELam ["x"] (ELet "cell$0" (ETag "Cons" [EVar "x", EPrimCall Hole []] [FtAny, FtAny]) (ELet "u$1" (ECall "f$dps" [EVar "x", EVar "cell$0"]) (EVar "cell$0"))) }, { key = "f$dps", name = "f$dps", body = ELam ["x$2", "d$3"] (ELet "cell$5" (ETag "Cons" [EVar "x$2", EPrimCall Hole []] [FtAny, FtAny]) (ELet "u$6" (EPrimCall SetField [EVar "d$3", EInt 1, EVar "cell$5"]) (ECall "f$dps" [EVar "x$2", EVar "u$6"]))) }]
 trmcProgram : Int -> List IR.Def -> Trmced
-trmcProgram supply defs = case traverseS defT defs supply of
-  MkPair dss n -> { defs = List.concatMap (\ds -> ds) dss, supply = n }
+trmcProgram supply defs = case traverseS trmcDef defs supply of
+  MkPair dss n -> { defs = List.concat dss, supply = n }

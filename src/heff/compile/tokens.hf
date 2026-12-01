@@ -24,35 +24,30 @@ module heff.compile.tokens
 
 import heff.compile.facts as Facts
 import heff.compile.ir as IR
+import heff.compile.supply
 import std.ordmap as OrdMap
 
--- | how big a function may be to be copied for a cell
 cellMax : Int
 cellMax = 150
 
--- (whether the worklist builds a tag of `n` fields -- not a tuple, which
--- is no cell -- outside a lambda)
-buildsW : Int -> List IR.Expr -> Bool
-buildsW n [] = False
-buildsW n (ETag t argv _ :: rest) =
+buildsInWorklist : Int -> List IR.Expr -> Bool
+buildsInWorklist n [] = False
+buildsInWorklist n (ETag t argv _ :: rest) =
   (List.length argv == n && not (IR.isTupleTag t))
-  || buildsW n (IR.appendI argv rest)
-buildsW n (ELam _ _ :: rest) = buildsW n rest
-buildsW n (e :: rest) = buildsW n (IR.partsOnto e rest)
+  || buildsInWorklist n (argv ++ rest)
+buildsInWorklist n (ELam _ _ :: rest) = buildsInWorklist n rest
+buildsInWorklist n (e :: rest) = buildsInWorklist n (IR.partsOnto e rest)
 
 builds : Int -> IR.Expr -> Bool
-builds n e = buildsW n [e]
+builds n e = buildsInWorklist n [e]
 
--- (whether `b` only gives `x` back, or puts it where it is to go -- a
--- primitive of values, as a destination's field is set: heff.compile.trmc)
+-- a primitive of values puts `x` where it is to go, as a destination's
+-- field is set (heff.compile.trmc)
 givesBack : String -> IR.Expr -> Bool
 givesBack x (EVar y) = strEq x y
 givesBack x (EPrimCall _ argv) = List.all (\a -> IR.isValue a) argv
 givesBack x e = False
 
--- (the functions whose call is what a way through `e` that builds no tag
--- of `n` fields gives back: where a tag built in the cell would be what
--- the arm gives, as `balance`'s)
 bareCalls : Int -> IR.Expr -> List String
 bareCalls n (EMatch s arms) =
   if builds n s then Nil
@@ -69,29 +64,22 @@ bareCalls n e = Nil
 -- | a function called where a cell of its size could be given it
 type Site = Pair String Int
 
--- (whether `x` occurs in `e`)
 mentions : String -> IR.Expr -> Bool
 mentions x e = (IR.occurrences x e).count > 0
 
--- (an arm giving up the tag `x` it took apart: the functions called on
--- its ways building no tag of its size)
 armSites : String -> IR.Arm -> List Site
 armSites x (MkArm t vs b) =
   if IR.isTupleTag t || List.null vs || mentions x b then Nil
   else List.map (\g -> MkPair g (List.length vs)) (bareCalls (List.length vs) b)
 
--- (the sites of the worklist, onto `acc`)
-sitesW : List Site -> List IR.Expr -> List Site
-sitesW acc [] = acc
-sitesW acc (EMatch (EVar x) arms :: rest) =
-  sitesW
-    (List.foldl (\a arm -> IR.appendI (armSites x arm) a) acc arms)
+sitesInWorklist : List Site -> List IR.Expr -> List Site
+sitesInWorklist acc [] = acc
+sitesInWorklist acc (EMatch (EVar x) arms :: rest) =
+  sitesInWorklist
+    (List.foldl (\a arm -> armSites x arm ++ a) acc arms)
     (IR.pushArms arms rest)
-sitesW acc (e :: rest) = sitesW acc (IR.partsOnto e rest)
+sitesInWorklist acc (e :: rest) = sitesInWorklist acc (IR.partsOnto e rest)
 
--- (whether the definition may be copied for a cell of `n` fields: a
--- function, not calling itself, building a tag of the size, not too big,
--- not a worker giving back a tuple -- `tuples`, heff.compile.cpr's)
 copiable : OrdMap.OrdMap String Int -> Int -> IR.Def -> Bool
 copiable tuples n d@{ body = ELam _ b } =
   not (OrdMap.member tuples d.key)
@@ -100,7 +88,6 @@ copiable tuples n d@{ body = ELam _ b } =
   && not (IR.sizeAbove cellMax b)
 copiable tuples n d = False
 
--- (the sites, each once, whose functions may be copied)
 copies : OrdMap.OrdMap String Int
        -> OrdMap.OrdMap String IR.Def
        -> List Site
@@ -117,16 +104,14 @@ copies tuples byKey sites =
        OrdMap.empty
        sites)
 
--- (a function's copy given a cell of `n` fields, first, named afresh)
-copyOf : IR.Def -> Int -> IR.Supply -> Pair IR.Def IR.Supply
-copyOf d n s = case d.body of
-  ELam xs b -> case IR.fresh "tok" s of
-    MkPair tok s2 ->
-      MkPair (IR.mkDef (Facts.tokKey d.key n) d.name (ELam (tok :: xs) b)) s2
-  b -> MkPair d s
+copyGivenCell : Pair IR.Def Int -> S IR.Def
+copyGivenCell (MkPair d n) = case d.body of
+  ELam xs b -> do
+    tok <- freshS "tok"
+    pure (IR.mkDef (Facts.tokKey d.key n) d.name (ELam (tok :: xs) b))
+  b -> pure d
 
--- | the program, with its functions' copies given a cell; where fresh
--- | names go on from; the copies made
+-- | `supply`: where fresh names go on from
 type Tokened = { defs : List IR.Def, supply : IR.Supply, tokens : Facts.Tokens }
 
 tokensOf : List (Pair IR.Def Int) -> Facts.Tokens
@@ -148,21 +133,6 @@ tokensOf cs =
         cs
   }
 
-made : List IR.Def
-     -> List (Pair IR.Def Int)
-     -> Pair (List IR.Def) IR.Supply
-     -> Tokened
-made defs cs (MkPair copied s) =
-  { defs = IR.appendI defs copied, supply = s, tokens = tokensOf cs }
-
-consDef : IR.Def -> Pair (List IR.Def) IR.Supply -> Pair (List IR.Def) IR.Supply
-consDef d (MkPair ds s) = MkPair (d :: ds) s
-
-copiesOf : List (Pair IR.Def Int) -> IR.Supply -> Pair (List IR.Def) IR.Supply
-copiesOf [] s = MkPair Nil s
-copiesOf (MkPair d n :: cs) s = case copyOf d n s of
-  MkPair d2 s2 -> consDef d2 (copiesOf cs s2)
-
 -- | the program, each function called where it could be given a cell
 -- | copied to be given one (but the workers giving back tuples, `tuples`)
 tokensProgram : OrdMap.OrdMap String Int -> IR.Supply -> List IR.Def -> Tokened
@@ -174,5 +144,7 @@ tokensProgram tuples s defs =
          (\m (d : IR.Def) -> OrdMap.insert m d.key d)
          OrdMap.empty
          defs)
-      (sitesW Nil (List.map (\(d : IR.Def) -> d.body) defs))
-  in made defs cs (copiesOf cs s)
+      (sitesInWorklist Nil (List.map (\(d : IR.Def) -> d.body) defs))
+  in case traverseS copyGivenCell cs s of
+  MkPair copied s2 ->
+    { defs = defs ++ copied, supply = s2, tokens = tokensOf cs }

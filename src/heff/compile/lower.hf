@@ -99,111 +99,35 @@ type Lowered =
 -- | what could not be lowered
 type Rest = List String -> Int -> List IR.Def -> List String -> Lowered
 
--- (... each operand that computes bound first (heff.compile.monadic), a
--- call of itself built around made a loop (heff.compile.trmc))
-monadicTrmc : Pair (List IR.Def) Int -> TRMC.Trmced
-monadicTrmc (MkPair defs n) = TRMC.trmcProgram n defs
+asTrmced : Pair (List IR.Def) Int -> TRMC.Trmced
+asTrmced (MkPair defs n) = { defs = defs, supply = n }
 
--- (the arities, of the whole program, computed once)
-saturated : OrdMap.OrdMap String Int -> CallArity.Called -> TRMC.Trmced
-saturated ar c =
-  monadicTrmc
-    (Monadic.operandsBound
-       c.supply
-       (List.map (\d -> CallArity.saturate ar d) c.defs))
-
-calledShared : CallArity.Called -> TRMC.Trmced
-calledShared c = saturated (CallArity.arities c.defs) c
-
--- (the definitions, and where fresh names go on from, as each pass after
--- TRMC gives them on)
-trmced : Pair (List IR.Def) Int -> TRMC.Trmced
-trmced (MkPair defs n) = { defs = defs, supply = n }
-
--- (... the functions calling one another last round a cycle made one)
-cyclesShared : TRMC.Trmced -> TRMC.Trmced
-cyclesShared t = trmced (Cycles.cyclesProgram t.supply t.defs)
-
--- (... a loop's record parameters carried round as their fields)
-scalarsShared : TRMC.Trmced -> TRMC.Trmced
-scalarsShared t = trmced (Scalars.scalarsProgram t.supply t.defs)
-
--- (... a loop's tag parameters carried round as their fields)
-unboxShared : TRMC.Trmced -> TRMC.Trmced
-unboxShared t = trmced (Scalars.unboxProgram t.supply t.defs)
-
-shakenCprd : List String -> CPR.Cprd -> CPR.Cprd
-shakenCprd roots c =
-  { defs = Shake.shake roots c.defs, supply = c.supply, tuples = c.tuples }
-
-fueledWith : CPR.Cprd -> Pair (List IR.Def) Int -> CPR.Cprd
-fueledWith c (MkPair defs n) = { defs = defs, supply = n, tuples = c.tuples }
-
--- (... each function that may loop ticked at its entry, heff.compile.fuel,
--- where the program is built with fuel)
-fueled : Bool -> CPR.Cprd -> CPR.Cprd
-fueled False c = c
-fueled True c = fueledWith c (Fuel.fuelProgram c.supply c.defs)
-
--- (... each record of statics in a function a global, heff.compile.records)
-recordsCprd : CPR.Cprd -> CPR.Cprd
-recordsCprd c =
-  { defs = Records.recordsProgram c.defs, supply = c.supply, tuples = c.tuples }
-
--- (... a function giving back what it builds given a worker giving it
--- back taken apart, its records of statics globals, what is reached from
--- `roots` of that)
-cprShared : Bool -> List String -> TRMC.Trmced -> CPR.Cprd
-cprShared fuel roots t =
-  fueled
-    fuel
-    (shakenCprd roots (recordsCprd (CPR.cprProgram t.supply t.defs)))
-
--- (a copy's continuations made tags, heff.compile.defun; then each call
--- at the arity it is made at)
-defunCalled : Pair (List IR.Def) Int -> CallArity.Called
-defunCalled (MkPair defs n) = CallArity.callArity n defs
-
--- | what both backends are given: the lambdas a recursive copy is
--- | handed by its group made tags (heff.compile.defun), each call at the arity it is made at,
--- | and each at its function's (heff.compile.callarity), a call of itself
--- | built around made a loop (heff.compile.trmc), functions calling one
--- | another last round a cycle made one loop (heff.compile.cycles), a loop's record parameters carried round as
--- | their fields, and its tag parameters too (heff.compile.scalars), a
--- | function giving back a tag it builds given a worker giving back its
--- | fields (heff.compile.cpr), each record of statics in a function a
--- | global (heff.compile.records), each function that may loop ticked at its
--- | entry (heff.compile.fuel); where fresh
--- | names go on from, and the workers giving back tuples
+-- | what both backends are given, of the definitions kept: the stages
+-- | from Defun to Fuel above; where fresh names go on from, and the
+-- | workers giving back tuples
 shared : Bool -> List String -> Int -> List IR.Def -> CPR.Cprd
 shared fuel roots supply kept =
-  cprShared
-    fuel
-    roots
-    (unboxShared
-       (scalarsShared
-          (cyclesShared
-             (calledShared (defunCalled (Defun.defunProgram supply kept))))))
+  let called : CallArity.Called = case Defun.defunProgram supply kept of
+    MkPair defs n -> CallArity.callArity n defs
+  in let arities = CallArity.arities called.defs
+  in let looped : TRMC.Trmced = case Monadic.operandsBound
+      called.supply
+      (List.map (\d -> CallArity.saturate arities d) called.defs) of
+    MkPair defs n -> TRMC.trmcProgram n defs
+  in let cycled = asTrmced (Cycles.cyclesProgram looped.supply looped.defs)
+  in let scalared = asTrmced (Scalars.scalarsProgram cycled.supply cycled.defs)
+  in let unboxed = asTrmced (Scalars.unboxProgram scalared.supply scalared.defs)
+  in let cprd : CPR.Cprd = CPR.cprProgram unboxed.supply unboxed.defs
+  in let shaken : CPR.Cprd =
+    { cprd | defs = Shake.shake roots (Records.recordsProgram cprd.defs) }
+  in if fuel
+  then case Fuel.fuelProgram shaken.supply shaken.defs of
+    MkPair defs n -> { shaken | defs = defs, supply = n }
+  else shaken
 
--- (the definitions as both backends are given them, `shared`: the
--- JavaScript backend's, each made imperative apart, `jsDef`)
-sharedLowered : List String -> CPR.Cprd -> Lowered
-sharedLowered errors t =
-  { defs = t.defs
-  , facts = Facts.withTuples t.tuples (Facts.factsOf t.defs)
-  , errors = errors
-  , works = Nil
-  }
-
--- (a string's rune and its width read once, heff.compile.runes; where
--- fresh names go on from)
-runesRead : Pair (List IR.Def) Int -> Pair (List IR.Def) Int
-runesRead (MkPair defs n) = Runes.runesProgram n defs
-
--- (the definition made imperative: as it is in monadic form, if it is)
-jsImp : IR.Def -> Pair (List IR.Def) Int -> Imperative.Def
-jsImp d (MkPair (m :: _) n) = Imperative.impDef True n m
-jsImp d (MkPair [] n) = Imperative.impDef True n d
+monadicRunes : Int -> List IR.Def -> Pair (List IR.Def) Int
+monadicRunes n defs = case Monadic.monadicFrom n defs of
+  MkPair ms n2 -> Runes.runesProgram n2 ms
 
 -- | a definition as the JavaScript backend prints it, from its body named
 -- | again from 0 (`IR.freshen`: so that it is the same whatever is
@@ -213,44 +137,36 @@ jsImp d (MkPair [] n) = Imperative.impDef True n d
 -- | each name used once next computed there (`Imperative.onceInlined`)
 jsDef : IR.Def -> Pair IR.Expr Int -> Imperative.Def
 jsDef d (MkPair b0 n) =
-  Imperative.onceInlined
-    (jsImp
-       (IR.mkDef d.key d.name b0)
-       (runesRead
-          (Monadic.monadicFrom n [IR.mkDef d.key d.name b0])))
+  let def0 = IR.mkDef d.key d.name b0
+  in Imperative.onceInlined (case monadicRunes n [def0] of
+  MkPair (m :: _) n2 -> Imperative.impDef True n2 m
+  MkPair [] n2 -> Imperative.impDef True n2 def0)
 
-lowerKept : Bool -> Rest
-lowerKept fuel roots supply kept errors =
-  sharedLowered errors (shared fuel roots supply kept)
+lowerShared : Bool -> Rest
+lowerShared fuel roots supply kept errors =
+  let t = shared fuel roots supply kept
+  in { defs = t.defs
+     , facts = Facts.withTuples t.tuples (Facts.factsOf t.defs)
+     , errors = errors
+     , works = Nil
+     }
 
--- (... fused (heff.compile.fuse), and what is reached of that: what a
--- consumer was called on, made by a producer, gone)
-onceFused : Pair (List IR.Def) Int -> Fuse.Fused
-onceFused (MkPair defs n) = Fuse.fuseProgram n defs
-
--- (what is reached, each local function only called a global of its own
--- (heff.compile.lift), each function called once put where it is called
--- (heff.compile.once), fused)
-fusedOf : List String -> Simplify.Simplified -> Fuse.Fused
-fusedOf roots si =
-  onceFused
-    (Once.inlineOnce
-       roots
-       si.supply
-       (Shake.shake roots (Lift.liftCalled si.defs)))
-
-fusedWith : Rest -> List String -> List String -> Fuse.Fused -> Lowered
-fusedWith rest roots errors f =
-  rest roots f.supply (Shake.shake roots f.defs) errors
-
--- (... lowered on by the backend's `rest`)
+-- | what is reached, each local function only called a global of its own
+-- | (heff.compile.lift), each function called once put where it is called
+-- | (heff.compile.once), fused (heff.compile.fuse), and what is reached of
+-- | that; lowered on by the backend's `rest`
 simplifiedWith : Rest
                -> List String
                -> List String
                -> Simplify.Simplified
                -> Lowered
 simplifiedWith rest roots errors si =
-  fusedWith rest roots errors (fusedOf roots si)
+  let fused : Fuse.Fused = case Once.inlineOnce
+      roots
+      si.supply
+      (Shake.shake roots (Lift.liftCalled si.defs)) of
+    MkPair defs n -> Fuse.fuseProgram n defs
+  in rest roots fused.supply (Shake.shake roots fused.defs) errors
 
 erasedWith : Rest -> List String -> Erase.Erased -> Lowered
 erasedWith rest roots er =
@@ -266,7 +182,7 @@ erasedWith rest roots er =
 -- | >>> (lower Globals.emptyGlobals Nil).defs
 -- | []
 lower : Globals.Globals -> List String -> Lowered
-lower g roots = erasedWith (lowerKept False) roots (Erase.eraseProgram g)
+lower g roots = erasedWith (lowerShared False) roots (Erase.eraseProgram g)
 
 -- A program's entry: its computation (`key`) given the runtime's handler,
 -- as a definition of its own.  The handler's monad is the continuation
@@ -293,7 +209,6 @@ entryKey = "run$entry"
 -- | too.
 data EntryCustody = NoCustody | Reading
 
--- (names of its own: `$`-numbered from where erasure's ended)
 -- | what a program of the world whose effects are of these modules does
 -- | of custodians: where it has the custodian's effect, it reads the one
 -- | current and runs the releases due
@@ -305,7 +220,7 @@ dueWorld : List String -> EntryCustody
 dueWorld ms =
   if List.any (\m -> strEq m "custodian") ms then Reading else NoCustody
 
--- (a name of the entry's own, the `i`th after `n`)
+-- | a name of the entry's own, `$`-numbered from where erasure's ended
 entryName : String -> Int -> Int -> String
 entryName s n i = s ^ "$" ^ debug (n + i)
 
@@ -321,11 +236,9 @@ entryName s n i = s ^ "$" ^ debug (n + i)
 -- provider is called with the operation itself.  Where the world is not
 -- known, the runtime takes it apart (`Perform`).
 
--- (the name of the `i`th node's definition)
 dispatchKey : Int -> String
 dispatchKey i = "run$perform$" ^ debug i
 
--- (how many `<+>`s the world has, and leaves)
 plusCount : Effect.Effect -> Int
 plusCount (Leaf _) = 0
 plusCount (Plus a b) = 1 + plusCount a + plusCount b
@@ -334,14 +247,12 @@ leafCount : Effect.Effect -> Int
 leafCount (Leaf _) = 1
 leafCount (Plus a b) = leafCount a + leafCount b
 
--- (`p` at the part `w` of the world, its node numbered `node` and its
--- leaves from `leaf`, handed on, with what follows it, `k`)
+-- | `p` at the part `w` of the world, its node numbered `node` and its
+-- | leaves from `leaf`, handed on, with what follows it, `k`
 handedAt : Effect.Effect -> Int -> Int -> IR.Expr -> IR.Expr -> IR.Expr
 handedAt (Leaf _) node leaf p k = EPrimCall (PerformAt leaf) [p, k]
 handedAt (Plus _ _) node leaf p k = EApp (EGlobal (dispatchKey node)) [p, k]
 
--- (the definitions of the nodes of the part `w`, numbered from `node`,
--- its leaves from `leaf`)
 dispatchDefs : Effect.Effect -> Int -> Int -> List IR.Def
 dispatchDefs (Leaf _) node leaf = Nil
 dispatchDefs (Plus a b) node leaf =
@@ -362,28 +273,25 @@ dispatchDefs (Plus a b) node leaf =
           [ MkArm "InL" [x] (handedAt a na leaf (EVar x) (EVar k))
           , MkArm "InR" [y] (handedAt b nb lb (EVar y) (EVar k))
           ]))
-  :: List.append (dispatchDefs a na leaf) (dispatchDefs b nb lb)
+  :: dispatchDefs a na leaf ++ dispatchDefs b nb lb
 
--- (an operation handed to the world: to its sum's root where it is
--- known, else to the runtime)
 handedOn : Maybe Effect.Effect -> Int -> IR.Expr
 handedOn Nothing n =
   EPrimCall Perform [EVar (entryName "p" n 6), EVar (entryName "k" n 7)]
 handedOn (Just w) n =
   handedAt w 0 0 (EVar (entryName "p" n 6)) (EVar (entryName "k" n 7))
 
--- (a world's shape: its leaves and sums)
 shapeSaid : Effect.Effect -> String
 shapeSaid (Leaf k) = k
 shapeSaid (Plus a b) = "(" ^ shapeSaid a ^ " + " ^ shapeSaid b ^ ")"
 
--- (the world's shape, for the entry's version: its leaves and sums)
+-- | the world's shape, for the entry's version
 worldSaid : Maybe Effect.Effect -> String
 worldSaid Nothing = ""
 worldSaid (Just w) = shapeSaid w ^ "/"
 
--- (an operation performed where the world has custodians: what is due
--- on the thread run first, and the custodian current told the runtime)
+-- | an operation performed where the world has custodians: what is due
+-- | on the thread run first, and the custodian current told the runtime
 performed : Maybe Effect.Effect -> Int -> IR.Expr
 performed w n =
   ELet
@@ -394,8 +302,8 @@ performed w n =
        (EPrimCall CustodyIn [EVar (entryName "c" n 12)])
        (handedOn w n))
 
--- (the continuation monad's `ret`, `bind` and algebra, and the program's
--- computation run: given its handler, what follows it, and its end)
+-- | the continuation monad's `ret`, `bind` and algebra, and the program's
+-- | computation run: given its handler, what follows it, and its end
 entryCps : Maybe Effect.Effect -> String -> Int -> IR.Expr
 entryCps w key n =
   EApp
@@ -429,7 +337,7 @@ entryCps w key n =
     , ELam [entryName "x" n 10] (ETag "MkUnit" Nil Nil)
     ]
 
--- (... the monad reading the custodian current, `c$`: `Nothing` at first)
+-- | ... the monad reading the custodian current, `c$`: `Nothing` at first
 entryReading : Maybe Effect.Effect -> String -> Int -> IR.Expr
 entryReading w key n =
   EApp
@@ -478,8 +386,8 @@ entryBody : EntryCustody -> Maybe Effect.Effect -> String -> Int -> IR.Expr
 entryBody Reading w key n = entryReading w key n
 entryBody NoCustody w key n = entryCps w key n
 
--- (what each function is lent: not a copy's cell, which it is given,
--- heff.compile.tokens)
+-- | what each function is lent: not a copy's cell, which it is given
+-- | (heff.compile.tokens)
 lentOf : Facts.Tokens
        -> OrdMap.OrdMap String (List Int)
        -> OrdMap.OrdMap String (List Int)
@@ -492,129 +400,51 @@ lentOf tk bor =
           else p)
        (OrdMap.toList bor))
 
--- (... its workers and what each function is lent, worked out a
--- component at a time, heff.compile.components)
-cWorked : List String
-        -> Facts.Tokens
-        -> List IR.Def
-        -> Facts.Facts
-        -> Components.Walked
-        -> Lowered
-cWorked errors tk defs facts w =
-  { defs = defs
-  , facts = Facts.withWorkers w.sigs (Facts.withLent (lentOf tk w.lent) facts)
-  , errors = errors
-  , works = w.fresh
-  }
-
--- (... what is known but its workers and what each function is lent:
--- the tags' fields that may be flat, the definitions' hashes)
-cKnown : List String
-       -> OrdMap.OrdMap String Components.Kept
-       -> Facts.Tokens
-       -> List IR.Def
-       -> Facts.Facts
-       -> Lowered
-cKnown errors works tk defs facts =
-  cWorked errors tk defs facts (Components.worked works facts defs)
-
--- (the C backend's: what each function is lent, too, the tags' fields
--- that may be flat, and its worker -- what the cache keeps of its
--- components taken as it keeps it, `works`)
-cLowered : List String
-         -> OrdMap.OrdMap String Int
-         -> Facts.Tokens
-         -> OrdMap.OrdMap String Components.Kept
-         -> Ranges.Ranged
-         -> Lowered
-cLowered errors tuples tk works r =
-  cKnown
-    errors
-    works
-    tk
-    r.defs
-    (Facts.withSureRecs
-       (Facts.sureRecords r.defs)
-       (Facts.withFlat
-          (Facts.flatTags r.defs)
-          (Facts.sureTags r.defs)
-          (Facts.withWords
-             r.words
-             (Facts.withTuples
-                tuples
-                (Facts.withTokens
-                   tk
-                   (Facts.withHashes
-                      (Components.bodyHashes r.defs)
-                      (Facts.factsOf r.defs)))))))
-
--- (in monadic form, a rune and its width read once, its `Int`s known
--- words done on words: heff.compile.ranges)
-cTokened : List String
-         -> OrdMap.OrdMap String Int
-         -> OrdMap.OrdMap String Components.Kept
-         -> Tokens.Tokened
-         -> Lowered
-cTokened errors tuples works t =
-  cLowered
-    errors
-    tuples
-    t.tokens
-    works
-    (Ranges.rangeProgram
-       (fst (runesRead (Monadic.monadicFrom t.supply t.defs))))
-
--- (functions copied to be given a cell, heff.compile.tokens)
-cRematched : List String
-           -> OrdMap.OrdMap String Int
-           -> OrdMap.OrdMap String Components.Kept
-           -> Pair (List IR.Def) Int
-           -> Lowered
-cRematched errors tuples works (MkPair defs n) =
-  cTokened errors tuples works (Tokens.tokensProgram tuples n defs)
-
--- (a record read only field by field read where it is bound,
--- heff.compile.fields)
-fieldsRead : Pair (List IR.Def) Int -> Pair (List IR.Def) Int
-fieldsRead (MkPair defs n) = Fields.fieldsProgram n defs
-
--- (a tag matched again where its arms part, heff.compile.rematch)
-cShared : List String
-        -> OrdMap.OrdMap String Components.Kept
-        -> CPR.Cprd
-        -> Lowered
-cShared errors works t =
-  cRematched
-    errors
-    t.tuples
-    works
-    (fieldsRead (Rematch.rematchProgram t.supply t.defs))
-
--- (... each `generate` of a lambda worth a loop made one first,
--- heff.compile.arrayloops)
-cLooped : Bool
-        -> OrdMap.OrdMap String Components.Kept
-        -> List String
-        -> List String
-        -> Pair (List IR.Def) Int
-        -> Lowered
-cLooped fuel works roots errors (MkPair defs n) =
-  cShared errors works (shared fuel roots n defs)
-
--- (as both backends have it, in monadic form: names from where the
--- simplifier's ended; what the cache keeps of its components, `works`)
+-- | the C backend's, the stages from Array loops to Ranges above, and
+-- | what is known of them -- the workers and what each function is lent
+-- | worked out a component at a time, what the cache keeps of its
+-- | components taken as it keeps it (`works`)
 cKept : Bool -> List String -> OrdMap.OrdMap String Components.Kept -> Rest
 cKept fuel direct works roots supply kept errors =
-  cLooped
-    fuel
-    works
-    roots
-    errors
-    (Direct.directProgram direct (ArrayLoops.loopsProgram supply kept))
+  let t : CPR.Cprd = case Direct.directProgram
+      direct
+      (ArrayLoops.loopsProgram supply kept) of
+    MkPair defs n -> shared fuel roots n defs
+  in let tokened : Tokens.Tokened = case Rematch.rematchProgram
+      t.supply
+      t.defs of
+    MkPair defs n -> case Fields.fieldsProgram n defs of
+      MkPair defs2 n2 -> Tokens.tokensProgram t.tuples n2 defs2
+  in let r : Ranges.Ranged =
+    Ranges.rangeProgram (fst (monadicRunes tokened.supply tokened.defs))
+  in let facts =
+    Facts.withSureRecs
+      (Facts.sureRecords r.defs)
+      (Facts.withFlat
+         (Facts.flatTags r.defs)
+         (Facts.sureTags r.defs)
+         (Facts.withWords
+            r.words
+            (Facts.withTuples
+               t.tuples
+               (Facts.withTokens
+                  tokened.tokens
+                  (Facts.withHashes
+                     (Components.bodyHashes r.defs)
+                     (Facts.factsOf r.defs))))))
+  in let w : Components.Walked = Components.worked works facts r.defs
+  in { defs = r.defs
+     , facts =
+         Facts.withWorkers
+           w.sigs
+           (Facts.withLent (lentOf tokened.tokens w.lent) facts)
+     , errors = errors
+     , works = w.fresh
+     }
 
--- (the module of each leaf of the world -- boc's, whose behaviours the
--- program does at once, heff.compile.direct: none where the world is
--- not known, or the program is built with fuel)
+-- | the module of each leaf of the world -- boc's, whose behaviours the
+-- | program does at once, heff.compile.direct: none where the world is
+-- | not known, or the program is built with fuel
 directLeaves : Bool -> Maybe Effect.Effect -> List String
 directLeaves True w = Nil
 directLeaves False Nothing = Nil
@@ -627,15 +457,6 @@ lowerC : Globals.Globals -> List String -> Lowered
 lowerC g roots =
   erasedWith (cKept False Nil OrdMap.empty) roots (Erase.eraseProgram g)
 
--- (a definition made imperative, its variables kept unboxed where they
--- may be (heff.compile.repr), its references counted (heff.compile.refcount),
--- its lambdas' closures given up as late as they may be
--- (heff.compile.captures), its loops' arrays held alone where they may be (heff.compile.owned), and
--- read and set unchecked where their index is tested
--- (heff.compile.tested) or checked once, checked flat once where a loop
--- reads them (heff.compile.bounds), its arrays generated of numbers
--- built flat (heff.compile.generate), its value's constants laid out as
--- static data (heff.compile.statics))
 rcOf : Facts.Facts -> Imperative.Def -> RefCount.Def
 rcOf facts md =
   Statics.staticDef
@@ -661,9 +482,6 @@ rcOf facts md =
 cDef : Facts.Facts -> IR.Def -> Pair IR.Expr Int -> RefCount.Def
 cDef facts d (MkPair b0 n) =
   rcOf facts (Imperative.impDef True n (IR.mkDef d.key d.name b0))
-
--- The backend's cache (heff.build.backcache)
---------------------------------------------------------------------------------
 
 -- What a definition of the core is simplified to depends on what it is
 -- made of alone (heff.compile.simplify), so the cache keeps it, by its
@@ -743,10 +561,8 @@ cKeptOf fuel w works sk =
 -- | ... lowered on for the JavaScript backend
 sharedKeptOf : Bool -> SimplifiedKept -> Lowered
 sharedKeptOf fuel sk =
-  simplifiedWith (lowerKept fuel) [entryKey] sk.errors sk.simplified
+  simplifiedWith (lowerShared fuel) [entryKey] sk.errors sk.simplified
 
--- (what is to be simplified, from the definition of the core `owner`;
--- what it mentions)
 type Piece =
   { owner : String
   , key : String
@@ -755,14 +571,8 @@ type Piece =
   , refs : List String
   }
 
--- (a definition of the core, erased: its local definitions lifted, its
--- worlds of globals each a global of its own)
 liftedDefs : IR.Def -> List IR.Def
 liftedDefs d = Worlds.worldsProgram (Lift.liftDef d)
-
-findDef : String -> List IR.Def -> Maybe IR.Def
-findDef k [] = Nothing
-findDef k (d :: ds) = if strEq d.key k then Just d else findDef k ds
 
 redoErased : String
            -> String
@@ -770,7 +580,11 @@ redoErased : String
            -> Either String (Pair IR.Expr Int)
            -> Pair (Maybe IR.Def) Int
 redoErased k uk n (Right (MkPair body n2)) =
-  MkPair (findDef uk (liftedDefs (IR.mkDef k k body))) n2
+  MkPair
+    (List.find
+       (\(d : IR.Def) -> strEq d.key uk)
+       (liftedDefs (IR.mkDef k k body)))
+    n2
 redoErased k uk n (Left _) = MkPair Nothing n
 
 keptPiece : Globals.Globals -> String -> Globals.Entry -> KeptUnit -> Piece
@@ -794,11 +608,6 @@ freshPiece k d =
 
 type PieceAcc = { pieces : List Piece, errors : List String, supply : Int }
 
-revOnto : {a : Type} -> List a -> List a -> List a
-revOnto [] acc = acc
-revOnto (x :: xs) acc = revOnto xs (x :: acc)
-
--- (the units the cache keeps for `k`, if at the version it has)
 keptFor : OrdMap.OrdMap String String
         -> Keeps
         -> String
@@ -816,18 +625,14 @@ erasedPieces : String
              -> Either String (Pair IR.Expr Int)
              -> PieceAcc
 erasedPieces k acc (Right (MkPair body n)) =
-  { pieces =
-      revOnto
-        (List.map (freshPiece k) (liftedDefs (IR.mkDef k k body)))
-        acc.pieces
-  , errors = acc.errors
+  { acc
+  | pieces =
+      List.reverse (List.map (freshPiece k) (liftedDefs (IR.mkDef k k body)))
+      ++ acc.pieces
   , supply = n
   }
 erasedPieces k acc (Left err) =
-  { pieces = acc.pieces
-  , errors = (k ^ ": " ^ err) :: acc.errors
-  , supply = acc.supply
-  }
+  { acc | errors = (k ^ ": " ^ err) :: acc.errors }
 
 pieceStep : Globals.Globals
           -> OrdMap.OrdMap String String
@@ -839,14 +644,11 @@ pieceStep g vers ks acc (MkPair k e) =
   if Erase.isType 0 e.type_ then acc
   else case keptFor vers ks k of
     Just us ->
-      { pieces = revOnto (List.map (keptPiece g k e) us) acc.pieces
-      , errors = acc.errors
-      , supply = acc.supply
+      { acc
+      | pieces = List.reverse (List.map (keptPiece g k e) us) ++ acc.pieces
       }
     Nothing -> erasedPieces k acc (Erase.definition g k e acc.supply)
 
--- (the entry's version: its computation's, if it has one)
--- (the entry's version's prefix, by what it does of custodians)
 entryPrefix : EntryCustody -> String
 entryPrefix NoCustody = "entry/"
 entryPrefix Reading = "entry-due/"
@@ -887,16 +689,13 @@ entryPieces due w vers ks key n = case keptFor vers ks entryKey of
   Nothing ->
     [freshPiece entryKey (IR.mkDef entryKey entryKey (entryBody due w key n))]
 
--- (the definitions of the world's sum's nodes, where it is known: first
--- of all, so that every definition simplified after is simplified
--- knowing them)
+-- | first of all, so that every definition simplified after is simplified
+-- | knowing them
 dispatchPieces : Maybe Effect.Effect -> List Piece
 dispatchPieces (Just w) =
   List.map (\(d : IR.Def) -> freshPiece d.key d) (dispatchDefs w 0 0)
 dispatchPieces Nothing = Nil
 
--- (each definition's version: of the definition of the core it is lifted
--- from, and of its key)
 unitVers : OrdMap.OrdMap String String
          -> List Piece
          -> OrdMap.OrdMap String String
@@ -932,24 +731,22 @@ unitOut sg dm p = case OrdMap.lookup dm p.key of
       }
   Nothing -> Nothing
 
--- (one simplified here: the copies it asked for each with a version)
 storable : Maybe UnitOut -> Bool
 storable (Just u) = Simplify.allVersKnown u.done.touched
 storable Nothing = True
 
--- (the pieces of each definition of the core, which are together)
 groupCons : Piece -> List (List Piece) -> List (List Piece)
 groupCons p ((q :: qs) :: rest) =
   if strEq p.owner q.owner then (p :: q :: qs) :: rest
   else [p] :: (q :: qs) :: rest
 groupCons p gs = [p] :: gs
 
-groupGo : List Piece -> List (List Piece)
-groupGo [] = Nil
-groupGo (p :: ps) = groupCons p (groupGo ps)
+byOwner : List Piece -> List (List Piece)
+byOwner [] = Nil
+byOwner (p :: ps) = groupCons p (byOwner ps)
 
--- (a definition of the core, to be kept anew: one with a version, of
--- which something was simplified here, each storable)
+-- | a definition of the core, to be kept anew: one with a version, of
+-- | which something was simplified here, each storable
 groupOut : OrdMap.OrdMap String String
          -> Simplify.SG
          -> OrdMap.OrdMap String Simplify.Done
@@ -969,41 +766,6 @@ groupOut vers sg dm (p :: ps) =
           List.map (\(q : Piece) -> MkPair q.key (unitOut sg dm q)) (p :: ps)
       }
 
-keptLowered : List String
-            -> OrdMap.OrdMap String String
-            -> Simplify.SG
-            -> List Piece
-            -> Simplify.Simplified
-            -> SimplifiedKept
-keptLowered errors vers sg ps si =
-  { simplified = si
-  , errors = errors
-  , groups =
-      Simplify.catMaybesS
-        (List.map (groupOut vers sg (doneMap si.done)) (groupGo ps))
-  , copies = si.copies
-  }
-
-simplifyWith : List String
-             -> OrdMap.OrdMap String String
-             -> Keeps
-             -> Int
-             -> List Piece
-             -> Simplify.SG
-             -> SimplifiedKept
-simplifyWith errors vers ks n ps sg =
-  keptLowered
-    errors
-    vers
-    sg
-    ps
-    (Simplify.simplifyItems
-       n
-       sg
-       (unitVers vers ps)
-       ks.copies
-       (List.map (\(p : Piece) -> p.item) ps))
-
 simplifyPieces : List String
                -> OrdMap.OrdMap String String
                -> Keeps
@@ -1011,46 +773,15 @@ simplifyPieces : List String
                -> List Piece
                -> SimplifiedKept
 simplifyPieces errors vers ks n ps =
-  simplifyWith
-    errors
-    vers
-    ks
-    n
-    ps
-    (Simplify.safeItems (List.map (\(p : Piece) -> p.item) ps))
-
-refsMap : List Piece -> OrdMap.OrdMap String (List String)
-refsMap ps =
-  List.foldl
-    (\m (q : Piece) -> OrdMap.insert m q.key q.refs)
-    OrdMap.empty
-    ps
-
-reachedIn : OrdMap.OrdMap String Unit -> List Piece -> List Piece
-reachedIn r ps = List.keepIf (\(p : Piece) -> OrdMap.member r p.key) ps
-
--- (what is reached from the entry)
-reachedPieces : List Piece -> List Piece
-reachedPieces ps = reachedIn (Shake.reached [entryKey] (refsMap ps)) ps
-
-piecesWith : EntryCustody
-           -> Maybe Effect.Effect
-           -> OrdMap.OrdMap String String
-           -> Keeps
-           -> String
-           -> PieceAcc
-           -> SimplifiedKept
-piecesWith due w vers ks key acc =
-  simplifyPieces
-    (List.reverse acc.errors)
-    vers
-    ks
-    (acc.supply + 16)
-    (reachedPieces
-       (List.append
-          (dispatchPieces w)
-          (List.reverse
-             (revOnto (entryPieces due w vers ks key acc.supply) acc.pieces))))
+  let items = List.map (\(p : Piece) -> p.item) ps
+  in let sg = Simplify.safeItems items
+  in let si : Simplify.Simplified =
+    Simplify.simplifyItems n sg (unitVers vers ps) ks.copies items
+  in { simplified = si
+     , errors = errors
+     , groups = List.mapMaybe (groupOut vers sg (doneMap si.done)) (byOwner ps)
+     , copies = si.copies
+     }
 
 -- | a program running the computation `key`, its entry (`entryKey`) and
 -- | what it reaches, simplified -- each definition of the core the cache keeps at its version (`vers`)
@@ -1063,13 +794,26 @@ lowerProgramKept : EntryCustody
                  -> Keeps
                  -> SimplifiedKept
 lowerProgramKept due w g key vers ks =
-  piecesWith
-    due
-    w
-    (OrdMap.insert vers entryKey (entryVer due w vers key))
+  let acc : PieceAcc =
+    List.foldl
+      (pieceStep g vers ks)
+      { pieces = Nil, errors = Nil, supply = 0 }
+      (Globals.globalsList g)
+  in let entryVers = OrdMap.insert vers entryKey (entryVer due w vers key)
+  in let pieces =
+    dispatchPieces w
+    ++ List.reverse
+      (List.reverse (entryPieces due w entryVers ks key acc.supply)
+       ++ acc.pieces)
+  in let refs =
+    List.foldl
+      (\m (q : Piece) -> OrdMap.insert m q.key q.refs)
+      OrdMap.empty
+      pieces
+  in let reached = Shake.reached [entryKey] refs
+  in simplifyPieces
+    (List.reverse acc.errors)
+    entryVers
     ks
-    key
-    (List.foldl
-       (pieceStep g vers ks)
-       { pieces = Nil, errors = Nil, supply = 0 }
-       (Globals.globalsList g))
+    (acc.supply + 16)
+    (List.keepIf (\(p : Piece) -> OrdMap.member reached p.key) pieces)

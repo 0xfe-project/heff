@@ -31,11 +31,6 @@ import heff.compile.irtext as IRText
 import heff.compile.lift as Lift
 import std.ordmap as OrdMap
 
--- What is static
---------------------------------------------------------------------------------
-
--- | what a record of statics may hold: a global, a lambda mentioning no
--- | variable, a constant, a tag of such (not a lazy value's box)
 -- | >>> staticPart (ELam ["x"] (EApp (EGlobal "m.f") [EVar "x"]))
 -- | True
 -- | >>> staticPart (ELam ["x"] (EApp (EVar "k") [EVar "x"]))
@@ -53,39 +48,34 @@ staticPart (EFixed _ _) = True
 staticPart (EFloat32 _) = True
 staticPart _ = False
 
--- (a lambda, or a global, in it: what is worth a global)
-heldPart : IR.Expr -> Bool
-heldPart (EGlobal _) = True
-heldPart (ELam _ _) = True
-heldPart (ETag _ args _) = List.any (\a -> heldPart a) args
-heldPart _ = False
+hasLambdaOrGlobal : IR.Expr -> Bool
+hasLambdaOrGlobal (EGlobal _) = True
+hasLambdaOrGlobal (ELam _ _) = True
+hasLambdaOrGlobal (ETag _ args _) = List.any (\a -> hasLambdaOrGlobal a) args
+hasLambdaOrGlobal _ = False
 
--- | a record of statics, a lambda or a global among them
 -- | >>> ofStatics [MkPair "ret" (ELam ["x", "k"] (EApp (EVar "k") [EVar "x"])), MkPair "n" (EInt 1)]
 -- | True
 -- | >>> ofStatics [MkPair "n" (EInt 1)]
 -- | False
 ofStatics : List (Pair String IR.Expr) -> Bool
 ofStatics fs =
-  List.all (\p -> staticPart (snd p)) fs && List.any (\p -> heldPart (snd p)) fs
+  List.all (\p -> staticPart (snd p)) fs
+  && List.any (\p -> hasLambdaOrGlobal (snd p)) fs
 
--- Each a global
---------------------------------------------------------------------------------
+-- | `made`: the globals made of the definition gone through, the last
+-- | first
+type St =
+  { globalOfText : OrdMap.OrdMap String String
+  , made : List IR.Def
+  , count : Int
+  }
 
--- | the globals made so far, each by its text (the names it binds named
--- | afresh); those made of the definition gone through (the last first),
--- | and how many
-type St = { keys : OrdMap.OrdMap String String, out : List IR.Def, k : Int }
-
--- | computations making globals
 type S a = St -> Pair a St
 
-bindTake : {a b : Type} -> (a -> S b) -> Pair a St -> Pair b St
-bindTake f (MkPair x s) = f x s
-
--- `do` is this
 bind : {a b : Type} -> S a -> (a -> S b) -> S b
-bind m f = \s -> bindTake f (m s)
+bind m f = \s -> case m s of
+  MkPair x s2 -> f x s2
 
 pure : {a : Type} -> a -> S a
 pure x = \s -> MkPair x s
@@ -93,64 +83,49 @@ pure x = \s -> MkPair x s
 instance instanceMonadS : Monad S
 instanceMonadS = { pure = pure, bind = bind }
 
--- (what tells two records apart: the record, the names it binds named
--- from 0)
-textOf : IR.Expr -> String
-textOf e = IRText.encodeExpr (fst (IR.freshen 0 e))
+canonicalText : IR.Expr -> String
+canonicalText e = IRText.encodeExpr (fst (IR.freshen 0 e))
 
--- (the record a global of `owner`'s, the `k`th, its text `t`)
-madeAs : String -> String -> IR.Expr -> St -> Pair IR.Expr St
-madeAs owner t e s =
-  MkPair
-    (EGlobal (owner ^ "$rec" ^ debug s.k))
-    { keys = OrdMap.insert s.keys t (owner ^ "$rec" ^ debug s.k)
-    , out = IR.mkDef (owner ^ "$rec" ^ debug s.k) (owner ^ "$rec") e :: s.out
-    , k = s.k + 1
-    }
-
--- | the record as a global: one made already of one alike, else one of
--- | `owner`'s
 globalOf : String -> IR.Expr -> S IR.Expr
-globalOf owner e = \s -> case OrdMap.lookup s.keys (textOf e) of
-  Just g -> MkPair (EGlobal g) s
-  Nothing -> madeAs owner (textOf e) e s
+globalOf owner e = \s ->
+    let text = canonicalText e
+    in case OrdMap.lookup s.globalOfText text of
+    Just g -> MkPair (EGlobal g) s
+    Nothing ->
+      let key = owner ^ "$rec" ^ debug s.count
+      in MkPair
+        (EGlobal key)
+        { globalOfText = OrdMap.insert s.globalOfText text key
+        , made = IR.mkDef key (owner ^ "$rec") e :: s.made
+        , count = s.count + 1
+        }
 
--- (a node, its parts gone through already: a record of statics in a
--- function a global)
-nodeOf : String -> Bool -> IR.Expr -> S IR.Expr
-nodeOf owner True (ERecord fs ts) =
+globalIfStatics : String -> Bool -> IR.Expr -> S IR.Expr
+globalIfStatics owner True (ERecord fs ts) =
   if ofStatics fs then globalOf owner (ERecord fs ts) else pure (ERecord fs ts)
-nodeOf owner inFun e = pure e
+globalIfStatics owner inFun e = pure e
 
--- (a node's parts, by `go`: a lambda's body in a function)
-partsOf : (Bool -> IR.Expr -> S IR.Expr) -> Bool -> IR.Expr -> S IR.Expr
-partsOf go inFun (ELam xs b) = bind (go True b) (\b2 -> pure (ELam xs b2))
-partsOf go inFun e =
-  IR.traversePartsM (mo := instanceMonadS) (\_ p -> go inFun p) e
+recordsIn : String -> Bool -> IR.Expr -> S IR.Expr
+recordsIn owner inFun (ELam xs b) =
+  bind (recordsIn owner True b) (\b2 -> pure (ELam xs b2))
+recordsIn owner inFun e =
+  bind
+    (IR.traversePartsM
+       (mo := instanceMonadS)
+       (\_ p -> recordsIn owner inFun p)
+       e)
+    (globalIfStatics owner inFun)
 
--- | an expression of `owner`'s, each record of statics in a function in
--- | it a global, inner ones first
-go : String -> Bool -> IR.Expr -> S IR.Expr
-go owner inFun e =
-  bind (partsOf (\b p -> go owner b p) inFun e) (nodeOf owner inFun)
-
--- (the definition, its records globals given before it; the globals made)
-withRecords : IR.Def -> Pair IR.Expr St -> Pair (List IR.Def) St
-withRecords d (MkPair b s) =
-  MkPair
-    (IR.appendI (List.reverse s.out) [IR.mkDef d.key d.name b])
-    s
-
-defOf : St -> IR.Def -> Pair (List IR.Def) St
-defOf s d =
-  withRecords d (go d.key False d.body { keys = s.keys, out = Nil, k = 0 })
-
--- (... in front of those gone through already)
 defsOnto : Pair (List (List IR.Def)) St
          -> IR.Def
          -> Pair (List (List IR.Def)) St
-defsOnto (MkPair acc s) d = case defOf s d of
-  MkPair ds s2 -> MkPair (ds :: acc) s2
+defsOnto (MkPair acc s) d = case recordsIn
+    d.key
+    False
+    d.body
+    { globalOfText = s.globalOfText, made = Nil, count = 0 } of
+  MkPair b s2 ->
+    MkPair ((List.reverse s2.made ++ [IR.mkDef d.key d.name b]) :: acc) s2
 
 -- | the program, each record of statics in a function a global, given
 -- | before the first definition it is in
@@ -163,6 +138,6 @@ defsOnto (MkPair acc s) d = case defOf s d of
 recordsProgram : List IR.Def -> List IR.Def
 recordsProgram defs = case List.foldl
     defsOnto
-    (MkPair Nil { keys = OrdMap.empty, out = Nil, k = 0 })
+    (MkPair Nil { globalOfText = OrdMap.empty, made = Nil, count = 0 })
     defs of
-  MkPair acc s -> List.concatMap (\ds -> ds) (List.reverse acc)
+  MkPair acc s -> List.concat (List.reverse acc)

@@ -45,57 +45,49 @@ import heff.compile.ir as IR
 import heff.elab.primitive
 import heff.compile.ranges as Ranges
 import heff.compile.repr as Repr
+import heff.compile.shake as Shake
 import std.ordmap as OrdMap
+import std.set as Set
 
--- What may have a worker
---------------------------------------------------------------------------------
-
--- (what a body is weighed knowing: the workers `sg`, the tags' fields
--- that may be flat)
 knowIn : Facts.Facts -> Repr.Sigs -> Repr.Know
 knowIn facts sg = { sigs = sg, flat = facts.flat }
 
--- (a field's type, kept flat where it is read: see `Repr.flatOf`)
 flatTy : IR.FieldTy -> Bool
 flatTy FtFloat = True
 flatTy (FtFixed _) = True
 flatTy t = False
 
-shaped : Maybe Repr.Shape -> Bool
-shaped (Just _) = True
-shaped Nothing = False
-
--- (a primitive done unboxed: not one on words (heff.compile.ranges, #79),
--- which no worker is given unboxed, its parameters' words being known
--- where the function is entered)
+-- | a primitive done unboxed: not one on words (heff.compile.ranges, #79),
+-- | which no worker is given unboxed, its parameters' words being known
+-- | where the function is entered
 numericPrim : Prim -> Bool
-numericPrim p = shaped (Repr.primShape p) && not (Ranges.isWordPrim p)
+numericPrim p = case Repr.primShape p of
+  Just _ -> not (Ranges.isWordPrim p)
+  Nothing -> False
 
--- (whether the worklist has evidence of a number: a literal, a primitive
--- done unboxed, a field kept flat)
-numericW : List IR.Expr -> Bool
-numericW [] = False
-numericW (EFixed _ _ :: _) = True
-numericW (EFloat _ :: _) = True
-numericW (EFloat32 _ :: _) = True
-numericW (EPrimCall p args :: rest) =
-  numericPrim p || numericW (IR.appendI args rest)
-numericW (EProj e _ _ t :: rest) = flatTy t || numericW (e :: rest)
-numericW (EBool c :: rest) =
-  List.any numericPrim (IR.condRels c) || numericW (IR.condOnto c rest)
-numericW (e :: rest) = numericW (IR.partsOnto e rest)
+numericInWorklist : List IR.Expr -> Bool
+numericInWorklist [] = False
+numericInWorklist (EFixed _ _ :: _) = True
+numericInWorklist (EFloat _ :: _) = True
+numericInWorklist (EFloat32 _ :: _) = True
+numericInWorklist (EPrimCall p args :: rest) =
+  numericPrim p || numericInWorklist (args ++ rest)
+numericInWorklist (EProj e _ _ t :: rest) =
+  flatTy t || numericInWorklist (e :: rest)
+numericInWorklist (EBool c :: rest) =
+  List.any numericPrim (IR.condRels c)
+  || numericInWorklist (IR.condOnto c rest)
+numericInWorklist (e :: rest) = numericInWorklist (IR.partsOnto e rest)
 
 -- | whether a function's body has evidence of a number of its own: those
 -- | that have none have a worker only where one they call has
 numeric : IR.Def -> Bool
-numeric d = numericW [d.body]
+numeric d = numericInWorklist [d.body]
 
 isFunction : IR.Def -> Bool
 isFunction { body = ELam _ _ } = True
 isFunction d = False
 
--- (each function, by the definitions that mention it: those weighed
--- again where it has a new worker)
 callersOne : OrdMap.OrdMap String (List String)
            -> IR.Def
            -> OrdMap.OrdMap String (List String)
@@ -112,42 +104,25 @@ callersOne m d =
 callersOf : List IR.Def -> OrdMap.OrdMap String (List String)
 callersOf defs = List.foldl callersOne OrdMap.empty defs
 
--- (each once, in order)
 sortedOnce : List String -> List String
-sortedOnce xs =
-  List.map
-    fst
-    (OrdMap.toList
-       (List.foldl
-          (\m x -> OrdMap.insert m x (MkUnit : Unit))
-          OrdMap.empty
-          xs))
-
--- The fixpoint
---------------------------------------------------------------------------------
+sortedOnce xs = Set.toList (Set.fromList xs)
 
 -- | what the rounds go on with: the workers so far, and the functions'
 -- | imperative forms made so far (each made once, when first weighed)
 type Round = { sigs : Repr.Sigs, imps : OrdMap.OrdMap String Imperative.Def }
 
--- (a function's imperative form, its names drawn afresh, as the C
--- backend makes it: heff.compile.lower's `cDef`)
 impOf : IR.Def -> Imperative.Def
 impOf d = case IR.freshen 0 d.body of
   MkPair b n -> Imperative.impDef True n (IR.mkDef d.key d.name b)
 
--- (the one made before, if it was: made only if it was not)
-impFrom : IR.Def -> Maybe Imperative.Def -> Imperative.Def
-impFrom d (Just md) = md
-impFrom d Nothing = impOf d
-
 impIn : OrdMap.OrdMap String Imperative.Def -> IR.Def -> Imperative.Def
-impIn imps d = impFrom d (OrdMap.lookup imps d.key)
+impIn imps d = case OrdMap.lookup imps d.key of
+  Just md -> md
+  Nothing -> impOf d
 
 plainSig : Int -> Repr.Sig
 plainSig n = { params = List.replicate n RepV, result = RepV }
 
--- (as it was, unboxed where it was, else as proposed)
 grownRepr : Repr.Repr -> Repr.Repr -> Repr.Repr
 grownRepr RepV r = r
 grownRepr old r = old
@@ -180,7 +155,6 @@ weighedWith acc k md old new =
   , imps = OrdMap.insert acc.imps k md
   }
 
--- (a function weighed against the workers `sg`, its form `md`)
 weighImp : Facts.Facts
          -> Repr.Sigs
          -> Weighed
@@ -188,13 +162,14 @@ weighImp : Facts.Facts
          -> Imperative.Def
          -> Weighed
 weighImp facts sg acc k md@(MkDef _ _ (DefFun xs (MkBlock t))) =
-  weighedWith
+  let old = sigOr sg k (List.length xs)
+  in weighedWith
     acc
     k
     md
-    (sigOr sg k (List.length xs))
+    old
     (grown
-       (sigOr sg k (List.length xs))
+       old
        (Repr.proposeSig
           (knowIn facts sg)
           (OrdMap.member facts.bounce k)
@@ -216,16 +191,12 @@ weighOne facts defs sg acc k = case OrdMap.lookup defs k of
 withChanges : Repr.Sigs -> List (Pair String Repr.Sig) -> Repr.Sigs
 withChanges sg cs = List.foldl (\m p -> OrdMap.insert m (fst p) (snd p)) sg cs
 
--- Cycles of jumps
---------------------------------------------------------------------------------
-
--- (the call a way out makes: its callee, and how many operands)
 tailCalls : IR.Expr -> List (Pair String Int)
 tailCalls (ECall g args) = [MkPair g (List.length args)]
 tailCalls e = Nil
 
--- (a call last of another function, of as many parameters as `n`, with
--- as many: a jump, heff.compile.refcount's `agrees`)
+-- | a call last of another function, of as many parameters as `n`, with
+-- | as many: a jump, heff.compile.refcount's `agrees`
 jumpTo : OrdMap.OrdMap String Int -> String -> Int -> Pair String Int -> Bool
 jumpTo ar k n (MkPair g m) =
   not (strEq g k) && m == n && Facts.arityIs n (OrdMap.lookup ar g)
@@ -249,24 +220,11 @@ jumpsAll ar defs =
     OrdMap.empty
     defs
 
--- (what the worklist reaches by jumps, `seen` so far)
-reachGo : OrdMap.OrdMap String (List String)
-        -> OrdMap.OrdMap String Unit
-        -> List String
-        -> OrdMap.OrdMap String Unit
-reachGo js seen [] = seen
-reachGo js seen (k :: rest) =
-  if OrdMap.member seen k then reachGo js seen rest
-  else reachGo
-      js
-      (OrdMap.insert seen k MkUnit)
-      (List.append (fromMaybe Nil (OrdMap.lookup js k)) rest)
-
 -- | what a function's jumps reach, and theirs, and so on
 reach : OrdMap.OrdMap String (List String)
       -> String
       -> OrdMap.OrdMap String Unit
-reach js k = reachGo js OrdMap.empty (fromMaybe Nil (OrdMap.lookup js k))
+reach js k = Shake.reached (fromMaybe Nil (OrdMap.lookup js k)) js
 
 -- | the functions on a cycle of jumps with `k`, itself among them if it
 -- | is on one
@@ -274,9 +232,8 @@ cycleOf : OrdMap.OrdMap String (List String) -> String -> List String
 cycleOf js k =
   List.keepIf
     (\h -> OrdMap.member (reach js h) k)
-    (List.map fst (OrdMap.toList (reach js k)))
+    (OrdMap.keys (reach js k))
 
--- (unboxed where both are, as the same)
 meetRepr : Repr.Repr -> Repr.Repr -> Repr.Repr
 meetRepr a b = if Repr.reprEq a b then a else RepV
 
@@ -286,14 +243,13 @@ meetSig a b =
   , result = meetRepr a.result b.result
   }
 
--- (a function given the signature: a worker, if it has one)
 withSig : Repr.Sigs -> String -> Repr.Sig -> Repr.Sigs
 withSig sg k s =
   if Repr.hasWorker s then OrdMap.insert sg k s
   else OrdMap.delete sg k
 
--- (the functions on a cycle of jumps given one signature: unboxed where
--- all of theirs are)
+-- | the functions on a cycle of jumps given one signature: unboxed where
+-- | all of theirs are
 meetIn : Repr.Sigs -> Repr.Sig -> List String -> Repr.Sigs
 meetIn sg s ks =
   List.foldl
@@ -313,14 +269,12 @@ meetAt : OrdMap.OrdMap String (List String)
        -> Pair String Repr.Sig
        -> Repr.Sigs
 meetAt js sg (MkPair k s) =
-  if List.length (cycleOf js k) >= 2 then meetIn sg s (cycleOf js k) else sg
+  let cycle = cycleOf js k
+  in if List.length cycle >= 2 then meetIn sg s cycle else sg
 
 -- | each cycle of jumps with a worker on it given one signature
 meetCycles : OrdMap.OrdMap String (List String) -> Repr.Sigs -> Repr.Sigs
 meetCycles js sg = List.foldl (meetAt js) sg (OrdMap.toList sg)
-
--- Hopes on cycles of calls
---------------------------------------------------------------------------------
 
 -- The rounds start from no workers and only unboxing, so functions
 -- calling one another round a cycle, each giving back what the other
@@ -333,11 +287,9 @@ meetCycles js sg = List.foldl (meetAt js) sg (OrdMap.toList sg)
 -- the rounds gave it.  What is left of a hope is a type its body says,
 -- as a worker's always is, so a worker is never wrong of what it takes.
 
--- (whether a call of it may give back a bounce)
 bouncesIn : Facts.Facts -> String -> Bool
 bouncesIn facts k = OrdMap.member facts.bounce k
 
--- (a hope, where it is more than it has)
 hopedTo : Repr.Sigs -> String -> Repr.Sig -> Repr.Sig -> Repr.Sigs
 hopedTo acc k old new =
   if Repr.sigEq old new then acc else OrdMap.insert acc k new
@@ -348,13 +300,12 @@ hopeOne : Facts.Facts
         -> Pair String Imperative.Def
         -> Repr.Sigs
 hopeOne facts sg acc (MkPair k (MkDef _ _ (DefFun xs (MkBlock t)))) =
-  hopedTo
+  let old = sigOr sg k (List.length xs)
+  in hopedTo
     acc
     k
-    (sigOr sg k (List.length xs))
-    (grown
-       (sigOr sg k (List.length xs))
-       (Repr.hopeSig (knowIn facts sg) (bouncesIn facts k) xs t))
+    old
+    (grown old (Repr.hopeSig (knowIn facts sg) (bouncesIn facts k) xs t))
 hopeOne facts sg acc p = acc
 
 -- | the functions weighed, each its hope where that is more than the
@@ -363,7 +314,6 @@ hopesOf : Facts.Facts -> Round -> Repr.Sigs
 hopesOf facts r =
   List.foldl (hopeOne facts r.sigs) OrdMap.empty (OrdMap.toList r.imps)
 
--- (a new signature, where it changed)
 fellTo : List (Pair String Repr.Sig)
        -> String
        -> Repr.Sig
@@ -371,8 +321,8 @@ fellTo : List (Pair String Repr.Sig)
        -> List (Pair String Repr.Sig)
 fellTo acc k old new = if Repr.sigEq old new then acc else MkPair k new :: acc
 
--- (a hope weighed against the signatures `sg`: kept where the body,
--- given them, says so too, never below what the rounds gave it, `base`)
+-- | a hope weighed against the signatures `sg`: kept where the body,
+-- | given them, says so too, never below what the rounds gave it, `base`
 fallImp : Facts.Facts
         -> Repr.Sigs
         -> Repr.Sigs
@@ -381,14 +331,15 @@ fallImp : Facts.Facts
         -> Imperative.Def
         -> List (Pair String Repr.Sig)
 fallImp facts base sg acc k (MkDef _ _ (DefFun xs (MkBlock t))) =
-  fellTo
+  let hope = sigOr sg k (List.length xs)
+  in fellTo
     acc
     k
-    (sigOr sg k (List.length xs))
+    hope
     (grown
        (sigOr base k (List.length xs))
        (meetSig
-          (sigOr sg k (List.length xs))
+          hope
           (Repr.proposeSig (knowIn facts sg) (bouncesIn facts k) xs t)))
 fallImp facts base sg acc k md = acc
 
@@ -403,13 +354,9 @@ fallOne facts base imps sg acc k = case OrdMap.lookup imps k of
   Just md -> fallImp facts base sg acc k md
   Nothing -> acc
 
--- (only those with a worker)
 workersOnly : Repr.Sigs -> Repr.Sigs
 workersOnly sg =
   List.foldl (\m p -> withSig m (fst p) (snd p)) sg (OrdMap.toList sg)
-
--- Workers, a component at a time
---------------------------------------------------------------------------------
 
 -- The fixpoint is the whole program's: rounds from no workers, the first
 -- weighing the functions with evidence of a number of their own, each
@@ -449,12 +396,10 @@ withMaybe : Repr.Sigs -> String -> Maybe Repr.Sig -> Repr.Sigs
 withMaybe sg k (Just s) = OrdMap.insert sg k s
 withMaybe sg k Nothing = sg
 
-isSig : Maybe Repr.Sig -> Bool
-isSig (Just _) = True
-isSig Nothing = False
-
 hoped : Pair String Track -> Bool
-hoped p = isSig (snd p).hope
+hoped p = case (snd p).hope of
+  Just _ -> True
+  Nothing -> False
 
 -- | the changes made round by round: in order of the rounds, each
 -- | round's
@@ -467,7 +412,6 @@ eventOne : OrdMap.OrdMap Int (List (Pair String Repr.Sig))
 eventOne m k (MkPair i s) =
   OrdMap.insert m i (MkPair k s :: fromMaybe Nil (OrdMap.lookup m i))
 
--- (the changes `part` says of the tracks, by round)
 eventsOf : (Track -> List (Pair Int Repr.Sig))
          -> List (Pair String Track)
          -> Events
@@ -487,7 +431,7 @@ type Comp =
   , callers : OrdMap.OrdMap String (List String)
   }
 
--- (of its definitions, those changed and those that mention one changed)
+-- | of its definitions, those changed and those that mention one changed
 touched : Comp -> List String -> List String
 touched c ks =
   List.keepIf
@@ -506,12 +450,11 @@ type Sim =
   , log : List (Pair String (Pair Int Repr.Sig))
   }
 
--- (the changes of what it mentions, made)
 simWith : Sim -> List (Pair String Repr.Sig) -> Sim
-simWith s cs = { sigs = withChanges s.sigs cs, imps = s.imps, log = s.log }
+simWith s cs = { s | sigs = withChanges s.sigs cs }
 
--- (the round `i`'s changes, the component's `own` and those of what it
--- mentions, made)
+-- | the round `i`'s changes, the component's `own` and those of what it
+-- | mentions, made
 simAt : Sim
       -> Int
       -> OrdMap.OrdMap String Imperative.Def
@@ -529,53 +472,36 @@ simAt s i imps own cs =
         own
   }
 
--- (the round `i`'s changes of what it mentions, and the later ones)
+-- | the round `i`'s changes of what it mentions, and the later ones
 eventsAt : Int -> Events -> Pair (List (Pair String Repr.Sig)) Events
 eventsAt i (MkPair j cs :: rest) =
   if i == j then MkPair cs rest else MkPair Nil (MkPair j cs :: rest)
 eventsAt i [] = MkPair Nil Nil
 
--- | how a phase goes on: from the round, the changes of what the
--- | component mentions from it on, those it weighs in it
-type Go c = c -> Int -> Events -> List String -> Sim -> Sim
-
-roundsStep : Comp
-           -> Go Comp
-           -> Int
-           -> Sim
-           -> Weighed
-           -> Pair (List (Pair String Repr.Sig)) Events
-           -> Sim
-roundsStep c go i s w (MkPair cs rest) =
-  go
-    c
-    (i + 1)
-    rest
-    (touched c (List.append (List.map fst w.changed) (List.map fst cs)))
-    (simAt s i w.imps w.changed cs)
-
--- (none of it weighed: on to the next round that changes what it
--- mentions)
-roundsIdle : Comp -> Go Comp -> Events -> Sim -> Sim
-roundsIdle c go [] s = s
-roundsIdle c go (MkPair j cs :: rest) s =
-  go c (j + 1) rest (touched c (List.map fst cs)) (simWith s cs)
-
--- (the rounds from the `i`th on, `dirty` weighed in it, to the 64th)
+-- | the rounds from the `i`th on, `dirty` weighed in it, to the 64th;
+-- | where none of it is weighed, on to the next round that changes what
+-- | it mentions
 roundsIn : Comp -> Int -> Events -> List String -> Sim -> Sim
 roundsIn c i evs dirty s =
   if i > 64 then simWith s (List.concatMap snd evs)
-  else if List.null dirty then roundsIdle c roundsIn evs s
-  else roundsStep
-      c
-      roundsIn
-      i
-      s
-      (List.foldl
-         (weighOne c.facts c.defs s.sigs)
-         { changed = Nil, imps = s.imps }
-         dirty)
-      (eventsAt i evs)
+  else if List.null dirty
+  then case evs of
+    [] -> s
+    MkPair j cs :: rest ->
+      roundsIn c (j + 1) rest (touched c (List.map fst cs)) (simWith s cs)
+  else let w : Weighed =
+         List.foldl
+           (weighOne c.facts c.defs s.sigs)
+           { changed = Nil, imps = s.imps }
+           dirty
+       in case eventsAt i evs of
+       MkPair cs rest ->
+         roundsIn
+           c
+           (i + 1)
+           rest
+           (touched c (List.map fst w.changed ++ List.map fst cs))
+           (simAt s i w.imps w.changed cs)
 
 -- | the falls of a component: it, the rounds' workers, its hopes
 type FallC = { comp : Comp, base : Repr.Sigs, hoped : Repr.Sigs }
@@ -583,48 +509,32 @@ type FallC = { comp : Comp, base : Repr.Sigs, hoped : Repr.Sigs }
 hopedIn : FallC -> List String -> List String
 hopedIn fc ks = List.keepIf (\k -> OrdMap.member fc.hoped k) ks
 
-fallsStep : FallC
-          -> Go FallC
-          -> Int
-          -> Sim
-          -> List (Pair String Repr.Sig)
-          -> Pair (List (Pair String Repr.Sig)) Events
-          -> Sim
-fallsStep fc go j s own (MkPair cs rest) =
-  go
-    fc
-    (j + 1)
-    rest
-    (hopedIn
-       fc
-       (touched fc.comp (List.append (List.map fst own) (List.map fst cs))))
-    (simAt s j s.imps own cs)
-
-fallsIdle : FallC -> Go FallC -> Events -> Sim -> Sim
-fallsIdle fc go [] s = s
-fallsIdle fc go (MkPair j cs :: rest) s =
-  go
-    fc
-    (j + 1)
-    rest
-    (hopedIn fc (touched fc.comp (List.map fst cs)))
-    (simWith s cs)
-
--- (the falls from the `j`th on, `dirty` weighed in it: the 0th to the
--- 63rd, the 0th weighing all those hoped for)
+-- | the falls from the `j`th on, `dirty` weighed in it: the 0th to the
+-- | 63rd, the 0th weighing all those hoped for
 fallsIn : FallC -> Int -> Events -> List String -> Sim -> Sim
 fallsIn fc j evs dirty s =
   if j > 63 then simWith s (List.concatMap snd evs)
-  else if List.null dirty then fallsIdle fc fallsIn evs s
-  else fallsStep
-      fc
+  else if List.null dirty
+  then case evs of
+    [] -> s
+    MkPair k cs :: rest ->
       fallsIn
-      j
-      s
-      (List.foldl (fallOne fc.comp.facts fc.base s.imps s.sigs) Nil dirty)
-      (eventsAt j evs)
+        fc
+        (k + 1)
+        rest
+        (hopedIn fc (touched fc.comp (List.map fst cs)))
+        (simWith s cs)
+  else let own =
+         List.foldl (fallOne fc.comp.facts fc.base s.imps s.sigs) Nil dirty
+       in case eventsAt j evs of
+       MkPair cs rest ->
+         fallsIn
+           fc
+           (j + 1)
+           rest
+           (hopedIn fc (touched fc.comp (List.map fst own ++ List.map fst cs)))
+           (simAt s j s.imps own cs)
 
--- (each change of the log, by function, in order)
 logged : List (Pair String (Pair Int Repr.Sig))
        -> OrdMap.OrdMap String (List (Pair Int Repr.Sig))
 logged log =
@@ -646,7 +556,6 @@ loggedOf m k = fromMaybe Nil (OrdMap.lookup m k)
 -- | workers
 type Worked = { tracks : List (Pair String Track), sigs : Repr.Sigs }
 
--- (only the component's)
 ownSigs : List IR.Def -> Repr.Sigs -> Repr.Sigs
 ownSigs defs sg =
   List.foldl
@@ -667,83 +576,13 @@ trackOf l1 hs l2 l3 k =
   , again = loggedOf l3 k
   }
 
--- (... after the rounds again, `s3`: each cycle of jumps one signature)
-workedAgain : Comp -> List IR.Def -> Repr.Sigs -> Sim -> Sim -> Sim -> Worked
-workedAgain c defs hs s1 s2 s3 =
-  { tracks =
-      List.map
-        (\(d : IR.Def) ->
-           MkPair
-             d.key
-             (trackOf (logged s1.log) hs (logged s2.log) (logged s3.log) d.key))
-        defs
-  , sigs = meetCycles (jumpsAll c.facts.arity defs) (ownSigs defs s3.sigs)
-  }
-
--- (... after the falls, `s2`: the rounds again, from the workers among
--- what fell, of those hoped for and those that mention one)
-workedFallen : Comp
-             -> List IR.Def
-             -> List (Pair String Track)
-             -> Repr.Sigs
-             -> Sim
-             -> Sim
-             -> Worked
-workedFallen c defs known hs s1 s2 =
-  workedAgain
-    c
-    defs
-    hs
-    s1
-    s2
-    (roundsIn
-       c
-       1
-       (eventsOf (\(tr : Track) -> tr.again) known)
-       (touched
-          c
-          (List.append
-             (List.map fst (OrdMap.toList hs))
-             (List.map fst (List.keepIf hoped known))))
-       { sigs = workersOnly s2.sigs, imps = s2.imps, log = Nil })
-
--- (the falls' start: the rounds' workers, the hopes over them)
+-- | the falls' start: the rounds' workers, the hopes over them
 hopedSigs : Repr.Sigs -> Repr.Sigs -> List (Pair String Track) -> Repr.Sigs
 hopedSigs base hs known =
   List.foldl
     (\m (p : Pair String Track) -> withMaybe m (fst p) (snd p).hope)
     (withChanges base (OrdMap.toList hs))
     known
-
--- (... after the rounds, `s1`: its functions hoped for (`hs`), fallen)
-workedHoped : Comp
-            -> List IR.Def
-            -> List (Pair String Track)
-            -> Sim
-            -> Repr.Sigs
-            -> Worked
-workedHoped c defs known s1 hs =
-  workedFallen
-    c
-    defs
-    known
-    hs
-    s1
-    (fallsIn
-       { comp = c, base = s1.sigs, hoped = hs }
-       0
-       (eventsOf (\(tr : Track) -> tr.falls) known)
-       (List.map fst (OrdMap.toList hs))
-       { sigs = hopedSigs s1.sigs hs known, imps = s1.imps, log = Nil })
-
-workedFrom : Comp -> List IR.Def -> List (Pair String Track) -> Sim -> Worked
-workedFrom c defs known s1 =
-  workedHoped
-    c
-    defs
-    known
-    s1
-    (hopesOf c.facts { sigs = s1.sigs, imps = s1.imps })
 
 compOf : Facts.Facts -> List IR.Def -> Comp
 compOf facts defs =
@@ -760,16 +599,43 @@ componentWorkers : Facts.Facts
                  -> List IR.Def
                  -> Worked
 componentWorkers facts known defs =
-  workedFrom
-    (compOf facts defs)
-    defs
-    known
-    (roundsIn
-       (compOf facts defs)
-       1
-       (eventsOf (\(tr : Track) -> tr.first) known)
-       (sortedOnce
-          (List.map
-             (\(d : IR.Def) -> d.key)
-             (List.keepIf (\(d : IR.Def) -> isFunction d && numeric d) defs)))
-       { sigs = OrdMap.empty, imps = OrdMap.empty, log = Nil })
+  let c = compOf facts defs
+  in let rounds : Sim =
+    roundsIn
+      c
+      1
+      (eventsOf (\(tr : Track) -> tr.first) known)
+      (sortedOnce
+         (List.map
+            (\(d : IR.Def) -> d.key)
+            (List.keepIf (\(d : IR.Def) -> isFunction d && numeric d) defs)))
+      { sigs = OrdMap.empty, imps = OrdMap.empty, log = Nil }
+  in let hs = hopesOf c.facts { sigs = rounds.sigs, imps = rounds.imps }
+  in let falls : Sim =
+    fallsIn
+      { comp = c, base = rounds.sigs, hoped = hs }
+      0
+      (eventsOf (\(tr : Track) -> tr.falls) known)
+      (OrdMap.keys hs)
+      { sigs = hopedSigs rounds.sigs hs known, imps = rounds.imps, log = Nil }
+  in let again : Sim =
+    roundsIn
+      c
+      1
+      (eventsOf (\(tr : Track) -> tr.again) known)
+      (touched c (OrdMap.keys hs ++ List.map fst (List.keepIf hoped known)))
+      { sigs = workersOnly falls.sigs, imps = falls.imps, log = Nil }
+  in { tracks =
+         List.map
+           (\(d : IR.Def) ->
+              MkPair
+                d.key
+                (trackOf
+                   (logged rounds.log)
+                   hs
+                   (logged falls.log)
+                   (logged again.log)
+                   d.key))
+           defs
+     , sigs = meetCycles (jumpsAll c.facts.arity defs) (ownSigs defs again.sigs)
+     }
