@@ -158,21 +158,21 @@ postponeU cs l r =
          c)
 
 -- | `depth` deep; a record type's fields are not looked into
-type MetasK =
-  { mel : Int -> Int -> Value.V -> List Int
-  , mty : Int -> Int -> Value.Ty -> List Int
-  , msp : Int -> Int -> Value.Spine Value.V -> List Int
+type MetasWalker =
+  { inTerm : Int -> Int -> Value.V -> List Int
+  , inType : Int -> Int -> Value.Ty -> List Int
+  , inSpine : Int -> Int -> Value.Spine Value.V -> List Int
   }
 
-metasTermF : MetasK -> Value.MetaCtx -> Int -> Int -> Value.V -> List Int
-metasTermF r mc depth len v0 =
+metasInTerm : MetasWalker -> Value.MetaCtx -> Int -> Int -> Value.V -> List Int
+metasInTerm r mc depth len v0 =
   if depth <= 0 then Nil
   else case Value.forceEl mc v0 of
-    VNeu (HMeta m) sp ty expansion desc -> m :: r.msp depth len sp
-    VNeu h sp ty expansion desc -> r.msp depth len sp
-    VCode t -> r.mty (depth - 1) len t
+    VNeu (HMeta m) sp ty expansion desc -> m :: r.inSpine depth len sp
+    VNeu h sp ty expansion desc -> r.inSpine depth len sp
+    VCode t -> r.inType (depth - 1) len t
     VLam d c ->
-      r.mel
+      r.inTerm
         (depth - 1)
         (len + 1)
         (Value.nom
@@ -181,47 +181,47 @@ metasTermF r mc depth len v0 =
               (\u -> Value.local len (Value.lamDom (Params.forceTh d)))))
     VCons d ->
       List.concatMap
-        (\x -> r.mel (depth - 1) len (Value.nom x))
+        (\x -> r.inTerm (depth - 1) len (Value.nom x))
         (Array.toList d.values)
     VOpaque -> Nil
 
-metasTypeF : MetasK -> Value.MetaCtx -> Int -> Int -> Value.Ty -> List Int
-metasTypeF r mc depth len t0 =
+metasInType : MetasWalker -> Value.MetaCtx -> Int -> Int -> Value.Ty -> List Int
+metasInType r mc depth len t0 =
   if depth <= 0 then Nil
   else case Value.forceTy mc t0 of
-    VDecode h sp u described el -> r.mel depth len (Params.forceTh el)
+    VDecode h sp u described el -> r.inTerm depth len (Params.forceTh el)
     VFunction level dom cod implicit dflt _ ->
       List.append
-        (r.mty (depth - 1) len dom)
-        (r.mty
+        (r.inType (depth - 1) len dom)
+        (r.inType
            (depth - 1)
            (len + 1)
            (Value.nom (Value.appClo cod (\u -> Value.local len dom))))
-    VPrimArray a -> r.mty (depth - 1) len a
+    VPrimArray a -> r.inType (depth - 1) len a
     _ -> Nil
 
-metasSpF : MetasK
-         -> Value.MetaCtx
-         -> Int
-         -> Int
-         -> Value.Spine Value.V
-         -> List Int
-metasSpF r mc depth len SpId = Nil
-metasSpF r mc depth len (SpApp sp a) =
-  List.append (r.msp depth len sp) (r.mel (depth - 1) len a)
-metasSpF r mc depth len (SpProj sp _) = r.msp depth len sp
-metasSpF r mc depth len (SpSpec sp _ a) =
-  List.append (r.msp depth len sp) (r.mel (depth - 1) len a)
+metasInSpine : MetasWalker
+             -> Value.MetaCtx
+             -> Int
+             -> Int
+             -> Value.Spine Value.V
+             -> List Int
+metasInSpine r mc depth len SpId = Nil
+metasInSpine r mc depth len (SpApp sp a) =
+  List.append (r.inSpine depth len sp) (r.inTerm (depth - 1) len a)
+metasInSpine r mc depth len (SpProj sp _) = r.inSpine depth len sp
+metasInSpine r mc depth len (SpSpec sp _ a) =
+  List.append (r.inSpine depth len sp) (r.inTerm (depth - 1) len a)
 
-metasK : Value.MetaCtx -> MetasK
-metasK mc =
-  { mel = \depth len v -> metasTermF (metasK mc) mc depth len v
-  , mty = \depth len t -> metasTypeF (metasK mc) mc depth len t
-  , msp = \depth len sp -> metasSpF (metasK mc) mc depth len sp
+metasWalker : Value.MetaCtx -> MetasWalker
+metasWalker mc =
+  { inTerm = \depth len v -> metasInTerm (metasWalker mc) mc depth len v
+  , inType = \depth len t -> metasInType (metasWalker mc) mc depth len t
+  , inSpine = \depth len sp -> metasInSpine (metasWalker mc) mc depth len sp
   }
 
 metasTy : Value.MetaCtx -> Int -> Int -> Value.Ty -> List Int
-metasTy mc depth len t = (metasK mc).mty depth len t
+metasTy mc depth len t = (metasWalker mc).inType depth len t
 
 poisonMany : {w : HFunctor}
            -> {{ms : State.state Environment.StCore <: w}}
@@ -242,7 +242,9 @@ poisonTy : {w : HFunctor}
          -> Value.Ty
          -> Co w Unit
 poisonTy len t =
-  bind (uGets (\c -> c.metas)) (\mc -> poisonMany ((metasK mc).mty 20 len t))
+  bind
+    (uGets (\c -> c.metas))
+    (\mc -> poisonMany ((metasWalker mc).inType 20 len t))
 
 poisonEl : {w : HFunctor}
          -> {{ms : State.state Environment.StCore <: w}}
@@ -251,7 +253,9 @@ poisonEl : {w : HFunctor}
          -> Value.V
          -> Co w Unit
 poisonEl len v =
-  bind (uGets (\c -> c.metas)) (\mc -> poisonMany ((metasK mc).mel 20 len v))
+  bind
+    (uGets (\c -> c.metas))
+    (\mc -> poisonMany ((metasWalker mc).inTerm 20 len v))
 
 absMap : {a : Type} -> (a -> a) -> Syntax.Abs a -> Syntax.Abs a
 absMap f (MkAbs x b) = MkAbs x (f b)
@@ -486,9 +490,10 @@ renameHead r (HGlobal x) = val (SGlobal x)
 renameHead r (HMeta m) = scopeError
 renameHead r HError = throwU MentionsError
 
-lamsU : Int -> Syntax.Tm -> Syntax.Tm
-lamsU k body =
-  if k <= 0 then body else lamsU (k - 1) (SLam (SU SmallU) (MkAbs "x" body))
+lambdasAround : Int -> Syntax.Tm -> Syntax.Tm
+lambdasAround k body =
+  if k <= 0 then body
+  else lambdasAround (k - 1) (SLam (SU SmallU) (MkAbs "x" body))
 
 cloBinderName : {v a : Type} -> Value.Clo v a -> String
 cloBinderName c = case Value.cloName c of
@@ -705,7 +710,7 @@ solveWithPruned r g occursM storeM entry n kept =
             (Value.nom (Eval.evalTy g N tyStx LNil)))
          (\new ->
             let stx =
-              lamsU
+              lambdasAround
                 n
                 (SMetaApp
                    new
@@ -738,7 +743,7 @@ solveRhs r g cs m args rhs =
          _ -> throwU e)) (\(renamed : Maybe Syntax.Tm) -> case renamed of
       Nothing -> val MkUnit
       Just body ->
-        let stx = lamsU (List.length args) body
+        let stx = lambdasAround (List.length args) body
         in let sol = Value.nom (Eval.eval g N stx LNil)
         in bind
           (storeSol m sol stx)
