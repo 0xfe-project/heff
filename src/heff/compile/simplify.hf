@@ -85,11 +85,9 @@ noKeep =
   , madeFresh = OrdMap.empty
   }
 
--- (`safe`: the globals that cannot fail when used -- `safeGlobals`'s,
--- then each definition and copy found so once simplified; `base`: the
--- same but for the definitions simplified -- see `markCopySafe`;
--- `inlined`: how many inlinings tried were kept, and `shallow`, whether
--- none is tried now -- see `attemptHeld`)
+-- `safe`: the globals that cannot fail when used; `base`: the same, but
+-- not those found so once simplified (`markCopySafe`); `inlined`: the
+-- inlinings kept; `shallow`: whether none is tried now (`attemptHeld`)
 type St =
   { supply : Int
   , fuel : Int
@@ -249,7 +247,6 @@ withUnrolled u s =
   , shallow = s.shallow
   }
 
--- (an inlining tried kept, or none tried from now on: `attemptHeld`)
 withTried : Int -> Bool -> St -> St
 withTried n sh s =
   { supply = s.supply
@@ -312,8 +309,6 @@ letsOf : List (Pair String IR.Expr) -> IR.Expr -> IR.Expr
 letsOf [] body = body
 letsOf (MkPair x a :: rest) body = ELet x a (letsOf rest body)
 
--- (an attempt undone: the names drawn and the fuel burnt kept, and
--- what was learnt of the copies asked for in it)
 restore : St -> St -> St
 restore saved st =
   { supply = st.supply
@@ -336,9 +331,8 @@ copyTake s (MkPair e' n) = MkPair e' (withSupply n s)
 copy : IR.Expr -> M IR.Expr
 copy e = \s -> copyTake s (IR.freshen s.supply e)
 
--- (a body to inline: a copy of it, if the fuel lasts)
-fueled : Maybe IR.Expr -> M (Maybe IR.Expr)
-fueled (Just b) = do
+copyIfFueled : Maybe IR.Expr -> M (Maybe IR.Expr)
+copyIfFueled (Just b) = do
   s <- get
   if s.fuel > 0
   then do
@@ -346,21 +340,17 @@ fueled (Just b) = do
     e <- copy b
     pure (Just e)
   else pure Nothing
-fueled Nothing = pure Nothing
+copyIfFueled Nothing = pure Nothing
 
 -- | a definition's body, to inline (a copy), if it may be
 known : String -> M (Maybe IR.Expr)
 known g = do
   s <- get
-  fueled (OrdMap.lookup s.defs g)
+  copyIfFueled (OrdMap.lookup s.defs g)
 
--- (`e`, what was tried, kept if it comes to no more than `orig` and
--- `more`: one more inlining kept, and those tried in it kept with it;
--- else undone, as `restore` has it -- the names drawn stay drawn: no
--- name is ever given out twice.  And the fuel burnt stays burnt: a
--- speculation that did not pay is not free to try again inside every
--- caller -- refunding it made the simplifier exponential on a file of
--- record-tied definitions)
+-- an attempt undone keeps its names drawn, none given out twice, and its
+-- fuel burnt: refunding it made the simplifier exponential on a file of
+-- record-tied definitions
 keptIfSmall : St -> Int -> IR.Expr -> IR.Expr -> M IR.Expr
 keptIfSmall saved more orig e = do
   st <- get
@@ -372,8 +362,6 @@ keptIfSmall saved more orig e = do
     u <- put (restore saved st)
     pure orig
 
--- (`m` tried again, no inlining tried in it: neither `attemptBy`'s, nor
--- a call found plain, `plainCall`)
 shallowly : Int -> IR.Expr -> M IR.Expr -> M IR.Expr
 shallowly more orig m = do
   saved <- get
@@ -471,8 +459,8 @@ pureIn safe total (ECall g argv) = case OrdMap.lookup total g of
   Nothing -> False
 pureIn safe total (EPrimCall p argv) =
   not (primFails p) && List.all (\a -> pureIn safe total a) argv
--- (a match has an arm of every tag its scrutinee may have: the
--- elaborator asks for one)
+-- a match has an arm of every tag its scrutinee may have: the elaborator
+-- asks for one
 pureIn safe total (EMatch sc arms) =
   pureIn safe total sc
   && not (List.null arms)
@@ -488,10 +476,9 @@ flatCons : List String
          -> Pair (List String) IR.Expr
 flatCons xs (MkPair ys b) = MkPair (List.append xs ys) b
 
--- (lambdas in lambdas, one parameter list)
-flat : IR.Expr -> Pair (List String) IR.Expr
-flat (ELam xs b) = flatCons xs (flat b)
-flat b = MkPair Nil b
+flattenLambdas : IR.Expr -> Pair (List String) IR.Expr
+flattenLambdas (ELam xs b) = flatCons xs (flattenLambdas b)
+flattenLambdas b = MkPair Nil b
 
 sgFlat : SG -> String -> Pair (List String) IR.Expr -> SG
 sgFlat acc key (MkPair xs b) =
@@ -519,7 +506,7 @@ sgFlat acc key (MkPair xs b) =
 safeGlobals : List IR.Def -> SG
 safeGlobals defs =
   List.foldl
-    (\acc (d : IR.Def) -> sgFlat acc d.key (flat d.body))
+    (\acc (d : IR.Def) -> sgFlat acc d.key (flattenLambdas d.body))
     { safe = OrdMap.empty, total = OrdMap.empty }
     defs
 
@@ -539,9 +526,6 @@ partialIn : St -> IR.Expr -> Bool
 partialIn s (EApp f argv) = partialHead s argv f
 partialIn s _ = False
 
--- (... or a match, a binding or a tag of such: `if c then tell x else
--- pure MkUnit`, an operation's copy given the operation; `Catch c h` of
--- it)
 pureOrPartial : St -> IR.Expr -> Bool
 pureOrPartial s (EMatch sc arms) =
   pureIn s.safe s.total sc
@@ -676,18 +660,12 @@ type SK =
 occCountOf : String -> IR.Expr -> Int
 occCountOf x b = (IR.occurrences x b).count
 
--- A match's value bound and taken apart at once, every way out of the
--- match building the tag taken apart: `let p = (if c then MkPair a1 b1
--- else MkPair a2 b2) in case p of MkPair x y -> ...` -- what `run do`'s
--- `if` and `case` of statements give their variables back as
--- (heff.syntax.presyntax), and any code of that shape.  Where what
--- follows is too big to be given to each way out (`sumTakenApart`), the
--- names are set by each way out instead, `ESet [x, y]`, its ways the
--- values they give (`EValues`): no tag built, no join point.  A last
--- field taken apart at once again is the same, more names set (`MkPair
--- a (MkPair b c)`, three variables).  Decided by the shape alone: no tag
--- is special, but a `Lazy`'s box and a worker's tuple, never taken apart
--- so.
+-- Taken apart at once: `let p = (if c then MkPair a1 b1 else MkPair a2 b2)
+-- in case p of MkPair x y -> ...`, what `run do`'s `if` and `case` give
+-- back (heff.syntax.presyntax), where what follows is too big for each way
+-- out (`sumTakenApart`), has each way out set the names (`ESet`,
+-- `EValues`): no tag built, no join point.  Decided by the shape alone; a
+-- `Lazy`'s box and a worker's tuple are never taken apart so.
 
 -- | what a match takes apart: each tag, level by level (each one's last
 -- | field the next one's), and how many fields it has; the names bound,
@@ -704,17 +682,15 @@ apartMore t vs b (Just ap) =
 apartMore t vs b Nothing =
   { tags = [MkPair t (List.length vs)], names = vs, body = b }
 
--- (a tag a value of which may be taken for its fields)
-apartTag : String -> Bool
-apartTag t = not (strEq t "MkLazy") && not (IR.isTupleTag t)
+mayTakeApart : String -> Bool
+mayTakeApart t = not (strEq t "MkLazy") && not (IR.isTupleTag t)
 
--- (how `b` takes `x` apart at once, if it does, `x` named nowhere else)
 apartOf : String -> IR.Expr -> Maybe Apart
 apartOf x (EMatch (EVar z) [MkArm t vs b]) =
   if strEq x z
      && not (strEq x "_")
      && not (List.null vs)
-     && apartTag t
+     && mayTakeApart t
      && occCountOf x b == 0
   then Just
       (apartMore t vs b (maybe Nothing (\w -> apartOf w b) (List.last vs)))
@@ -725,8 +701,6 @@ appendValues : List IR.Expr -> Maybe (List IR.Expr) -> Maybe (List IR.Expr)
 appendValues vs (Just ws) = Just (List.append vs ws)
 appendValues vs Nothing = Nothing
 
--- (the values a way out gives: of the tags, level by level, as many
--- fields each)
 valuesOf : List (Pair String Int) -> IR.Expr -> Maybe (List IR.Expr)
 valuesOf [MkPair t n] (ETag u args _) =
   if strEq t u && List.length args == n then Just args else Nothing
@@ -738,14 +712,11 @@ valuesOf (MkPair t n :: rest) (ETag u args _) =
   else Nothing
 valuesOf tags e = Nothing
 
--- (a way out, the values it gives, if it builds the tags; one abandoned
--- gives none)
 valuesAt : List (Pair String Int) -> IR.Expr -> Maybe IR.Expr
 valuesAt ts EAbandon = Just EAbandon
 valuesAt ts e = maybe Nothing (\vs -> Just (EValues vs)) (valuesOf ts e)
 
--- (the names set: a field bound to none, `_`, a name of its own, of
--- `x`'s, which is the program's alone)
+-- `x$_i` names a field bound to `_`: `x` is the program's alone
 setNames : String -> List String -> List String
 setNames x ys =
   List.zipWith
@@ -765,11 +736,9 @@ givenSet x a b = case apartOf x b of
       (IR.waysM (mo := instanceMonadMaybe) (valuesAt ap.tags) a)
   Nothing -> Nothing
 
--- (a binding, `b` simplified: the names set, where it is one of those)
 bindOrSet : String -> IR.Expr -> IR.Expr -> IR.Expr
 bindOrSet x a b = fromMaybe (ELet x a b) (givenSet x a b)
 
--- (the names set by `a`'s ways out, then what follows, simplified)
 setGiven : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 setGiven r x a b = case givenSet x a b of
   Just (ESet ys a2 body) -> do
@@ -798,8 +767,8 @@ closedKnown (ERecord fs ts) =
   && Spec.closedIn Nil (ERecord fs ts)
 closedKnown _ = False
 
--- (a binding a dictionary held by a global may be known without: small,
--- closed, and built alike wherever it is put)
+-- a binding a dictionary may be known without: small, closed, and built
+-- alike wherever it is put
 sharedIn : St -> IR.Expr -> Bool
 sharedIn s a =
   not (IR.sizeAbove specArgSize a)
@@ -832,16 +801,15 @@ handlerLike (ERecord fs ts) =
   && not (IR.sizeAbove specArgSize (ERecord fs ts))
 handlerLike _ = False
 
--- (a function whose body is a record of functions, taking `n`
--- parameters -- not one that builds itself again in them, a knot of
--- judgments, `substOf idxs`)
-builds : String -> Int -> Maybe IR.Expr -> Bool
-builds g n (Just (ELam xs (ERecord fs ts))) =
+-- not one that builds itself again in them, a knot of judgments
+-- (`substOf idxs`)
+buildsRecordOfFns : String -> Int -> Maybe IR.Expr -> Bool
+buildsRecordOfFns g n (Just (ELam xs (ERecord fs ts))) =
   List.length xs == n
   && not (List.null fs)
   && List.all lamField fs
   && not (List.elem g (IR.globalsIn (ERecord fs ts)))
-builds g n _ = False
+buildsRecordOfFns g n _ = False
 
 -- | a handler built by a global, `feeding m`: a function whose body is a
 -- | record of functions, given all its parameters, each a variable or a
@@ -852,7 +820,7 @@ builds g n _ = False
 builtBy : OrdMap.OrdMap String IR.Expr -> IR.Expr -> Bool
 builtBy all (EApp (EGlobal g) argv) =
   List.all atomic argv
-  && builds g (List.length argv) (OrdMap.lookup all g)
+  && buildsRecordOfFns g (List.length argv) (OrdMap.lookup all g)
 builtBy all _ = False
 
 recordOfFns : Maybe IR.Expr -> Bool
@@ -873,8 +841,6 @@ isVar : String -> IR.Expr -> Bool
 isVar x (EVar y) = strEq x y
 isVar x _ = False
 
--- (an argument that is a handler, or an effect's signature: a global
--- record, or a record of functions)
 handlerArg : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
 handlerArg kinds (EGlobal g) = OrdMap.member kinds g
 handlerArg kinds e = handlerLike e
@@ -939,13 +905,10 @@ closedUses = 4
 handlerUses : Int
 handlerUses = 8
 
--- A computation used once is put where it is used, but not past a last
--- use of a variable it reads.  That use may give the value away -- an
--- array set, a map's key deleted, in place where nothing else holds it,
--- else a copy -- and the computation put after it would hold the value
--- on, so each change copies: `let n = Array.length a`, then a loop
--- setting `a`'s elements, `n` used after it.  A value built (a tag, a
--- closure) holds what it is built of wherever it is, and is moved.
+-- A computation used once is not moved past the last use of a variable it
+-- reads: that use may change the value in place (an array set), and the
+-- computation moved would hold it on, so each change would copy.  A value
+-- built holds what it is built of wherever it is, and is moved.
 
 varsInWorklist : List String -> List IR.Expr -> List String
 varsInWorklist acc [] = acc
@@ -960,8 +923,6 @@ armWith x [] = Nothing
 armWith x (b :: bs) =
   if occursIn x (IR.armBody b) then Just (IR.armBody b) else armWith x bs
 
--- (a match's arms in front of `rest`: the one the way goes through, if
--- it is known, else all)
 armsOnto : Maybe IR.Expr -> List IR.Arm -> List IR.Expr -> List IR.Expr
 armsOnto (Just e) arms rest = e :: rest
 armsOnto Nothing arms rest = IR.pushArms arms rest
@@ -989,7 +950,6 @@ pastLastUse x a b =
   then List.any (\y -> occursIn y b) (varsInWorklist Nil [a])
   else lastUseInWorklist (varsInWorklist Nil [a]) x Nil [b]
 
--- (moved there, a computation of `a`: not a value, nor a closure built)
 heldPast : St -> String -> IR.Expr -> IR.Expr -> Bool
 heldPast s x a b = not (IR.isValue a || partialIn s a) && pastLastUse x a b
 
@@ -1005,13 +965,6 @@ calledFew x (ELam ys body) b o =
      == o
 calledFew x a b o = False
 
--- (a value bound and used more than once is put where it is used, a
--- copy each time, if it is small -- or, used a few times, if it is
--- closed and a copy may be made for it: a handler, `{ ret = ..., bind =
--- ..., malg = ... }`, bound once and handed to two calls -- Co's `bind`
--- hands its `hd` on twice -- is known to both, which a variable would
--- hide from them.  So is a record of functions, whatever it captures,
--- and a function called twice, each time given a handler)
 letPure : SK -> String -> IR.Expr -> IR.Expr -> Int -> M IR.Expr
 letPure r x a b o = do
   s <- get
@@ -1064,8 +1017,6 @@ consBound (MkPair (Just bd) a) (MkPair bds argv) =
   MkPair (bd :: bds) (a :: argv)
 consBound (MkPair Nothing a) (MkPair bds argv) = MkPair bds (a :: argv)
 
--- (the arguments that are not atomic bound to names of their own, in
--- order)
 bindArgs : List IR.Expr -> M Bound
 bindArgs [] = pure (MkPair Nil Nil)
 bindArgs (a :: argv) = do
@@ -1081,7 +1032,6 @@ partialApp : St -> IR.Expr -> Bool
 partialApp s (EApp (EGlobal g) argv) = fewerThan argv (OrdMap.lookup s.sp.all g)
 partialApp s _ = False
 
--- (a partial application, its arguments that compute bound before it)
 letSplit : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 letSplit r x (EApp f argv) b = do
   sp <- splitArgs argv
@@ -1092,15 +1042,11 @@ letSplit r x a b = do
   pure (ELet x a b')
 
 -- Sums built to be taken apart: `let e = (if c then Left y else Right f)
--- in ... case e of ...` -- a tag chosen by a match, then only matched on
--- -- is what follows given each tag where it is built, `if c then (...
--- case Left y of ...) else (... case Right f of ...)`: each match then
--- chooses at once, and no tag is built.  What follows is copied into
--- each way out, so only when that is small -- but where what follows
--- is the match itself, each arm goes to the ways out that choose its
--- tag, and where each tag is chosen by one way out nothing is copied,
--- however big the arms: an iteration's step, `Just (MkPair a rest)` or
--- `Nothing`, with the loop's body and what follows the loop as the arms.
+-- in ... case e of ...` gives what follows to each way out, where each
+-- match chooses at once and no tag is built.  What follows is copied, so
+-- only when small -- but where it is the match itself, each arm goes to
+-- the ways out choosing its tag, nothing copied where each tag is chosen
+-- once: an iteration's step, `Just (MkPair a rest)` or `Nothing`.
 
 -- | how big what is copied may be, times the copies
 sumBudget : Int
@@ -1115,8 +1061,6 @@ anyTag (MkPair ts n) = List.length ts > 0
 countTag : String -> List String -> Int
 countTag t ts = List.length (List.keepIf (\u -> strEq u t) ts)
 
--- (how many of the tags come to the arm: its tag, or for the default,
--- each tag no arm of `arms` names)
 countArm : List IR.Arm -> IR.Arm -> List String -> Int
 countArm arms a ts =
   if IR.isDefault a
@@ -1140,7 +1084,6 @@ armsPushable budget a arms =
   anyTag (IR.waysOut a)
   && not (List.any (armOver budget (IR.waysOut a) arms) arms)
 
--- (how many times a condition looks at the `Bool` `x`: a match on it)
 testsOf : String -> IR.Cond -> Int
 testsOf x (CTest (EVar y)) = if strEq x y then 1 else 0
 testsOf x (CNot c) = testsOf x c
@@ -1158,15 +1101,11 @@ matchesInWorklist x n (EBool c :: rest) =
   matchesInWorklist x (n + testsOf x c) (IR.condOnto c rest)
 matchesInWorklist x n (e :: rest) = matchesInWorklist x n (IR.partsOnto e rest)
 
--- (what follows, copied whole to every way out but the first: more
--- than the budget allows)
 followOver : IR.Expr -> IR.Expr -> Bool
 followOver a b =
   waysCount (IR.waysOut a) > 1
   && IR.sizeAbove (sumBudget / (waysCount (IR.waysOut a) - 1)) b
 
--- (... or, the match on `x` itself, its arms each to the ways out that
--- choose it)
 sumOver : String -> IR.Expr -> IR.Expr -> Bool
 sumOver x a (EMatch (EVar y) arms) =
   if strEq x y then not (armsPushable sumBudget a arms)
@@ -1183,9 +1122,8 @@ sumTakenApart x (EMatch s arms) b =
   && not (sumOver x (EMatch s arms) b)
 sumTakenApart x a b = False
 
--- (a way out given what follows, `x` bound to its tag there: the tag's
--- fields bound first, so that it is a value put where it is matched on
--- -- or, a way out that comes to no tag, bound to that)
+-- the tag's fields bound first: the tag a value, put where it is matched
+-- on
 sumPushed : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 sumPushed r x b (ETag t es ts) = do
   bound <- bindArgs es
@@ -1197,11 +1135,9 @@ sumPushed r x b e = do
   b2 <- copy b
   r.simp (ELet x e b2)
 
--- Tags taken apart, their fields computing: `let p = InR (InR (Catch
--- (nt c) h)) in case p of ...` (an operation, its evidence applied,
--- given a handler's `malg`) -- the fields that compute bound first, in
--- order, and the tags in it kept: the tag is a value then, put where it
--- is matched on, which chooses at once.
+-- Tags taken apart, their fields computing (`let p = InR (InR (Catch (nt
+-- c) h)) in case p of ...`): the fields that compute bound first, in
+-- order, the tag is a value, put where it is matched on.
 
 type Fielded = Pair (List (Pair String IR.Expr)) IR.Expr
 
@@ -1211,8 +1147,6 @@ consFielded : Fielded
 consFielded (MkPair bs e) (MkPair rest es) =
   MkPair (List.append bs rest) (e :: es)
 
--- (a field: a value as it is; a tag, its fields so; a binding, bound
--- first; anything else bound to a name of its own)
 fieldBound : (IR.Expr -> M Fielded) -> IR.Expr -> M Fielded
 fieldBound tag (ETag t argv ts) = tag (ETag t argv ts)
 fieldBound tag (ELet y e c) = do
@@ -1239,17 +1173,15 @@ tagBound (ETag t argv ts) = do
   pure (MkPair (fst fs) (ETag t (snd fs) ts))
 tagBound e = pure (MkPair Nil e)
 
--- (a tag not a value, matched on)
 tagApart : String -> IR.Expr -> IR.Expr -> Bool
 tagApart x (ETag t argv ts) b =
   not (IR.isValue (ETag t argv ts)) && matchesInWorklist x 0 [b] > 0
 tagApart x a b = False
 
 -- Records built to be taken apart: `let r = { rune = strRuneAt s i, width
--- = strRuneWidth s i } in ... r.rune ... r.width` -- a record whose
--- fields compute, then only projected -- has its fields bound first, in
--- order, and the record of them is a value put where each field is
--- taken: `r.rune` is the field's variable, and no record is built.
+-- = strRuneWidth s i } in ... r.rune ... r.width` has its fields bound
+-- first, in order, the record of them a value put where each field is
+-- taken: no record is built.
 
 fieldsTakenInWorklist : String -> Int -> List IR.Expr -> Int
 fieldsTakenInWorklist x n [] = n
@@ -1268,8 +1200,6 @@ recordTakenApart x (ERecord fs ts) b =
   && fieldsTakenInWorklist x 0 [b] == occCountOf x b
 recordTakenApart x a b = False
 
--- (the record's fields bound to names of their own, in order, and `x`
--- bound to the record of them, a value)
 recordSplit : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 recordSplit r x (ERecord fs ts) b = do
   bound <- bindArgs (List.map (\(f : Pair String IR.Expr) -> snd f) fs)
@@ -1289,16 +1219,11 @@ recordSplit r x a b = do
   b' <- r.simp b
   pure (ELet x a b')
 
--- A computation whose value is a function, bound and called at once
--- given a handler -- `c = explore n z`, then `c hd k s`, only values
--- built between -- is put where it is called: the computation and the
--- call computed in the same order, and the call seen whole, a
--- definition given more than it takes, a handler past its parameters
--- (Calls handed a handler, below).
+-- A computation whose value is a function, bound and called at once given
+-- a handler (`c = explore n z`, then `c hd k s`), is put where it is
+-- called: computed in the same order, and the call seen whole (Calls
+-- handed a handler, below).
 
--- (`b`'s first computation is `x` called given a handler, every
--- argument a value: past values bound, in a value bound, or in what is
--- matched on)
 calledFirst : OrdMap.OrdMap String IR.Expr -> String -> IR.Expr -> Bool
 calledFirst all x (EApp (EVar y) argv) =
   strEq x y
@@ -1309,7 +1234,6 @@ calledFirst all x (ELet _ a b) =
 calledFirst all x (EMatch sc _) = calledFirst all x sc
 calledFirst all x _ = False
 
--- (... given any values: past what cannot fail bound -- `hd.ret`, say)
 calledFirstAny : (IR.Expr -> Bool) -> String -> IR.Expr -> Bool
 calledFirstAny pure x (EApp (EVar y) argv) =
   strEq x y && List.all IR.isValue argv
@@ -1345,14 +1269,13 @@ letIn r x a b = do
     e <- letIn r x (snd bound) b
     pure (letsOf (fst bound) e)
   else if recordTakenApart x a b then recordSplit r x a b
-  -- (a handler built by a global, bound and used a few times: put where
-  -- it is used, known to each use, as a record of functions is)
+  -- a handler built by a global is put at each use, known to it
   else if builtBy s.sp.all a && occCountOf x b <= handlerUses
   then do
     b' <- substCopies x a b
     r.simp b'
-  -- (a tag whose fields compute, used once past a last use of what they
-  -- read: the fields computed here, the tag, a value then, put there)
+  -- a tag whose fields compute, used once past a last use of what they
+  -- read: the fields computed here, the tag a value put there
   else if p && isTag a && occCountOf x b == 1 && heldPast s x a b
   then do
     bound <- tagBound a
@@ -1362,11 +1285,9 @@ letIn r x a b = do
   else if partialApp s a then letSplit r x a b
   else if calledFirst s.sp.all x b && occCountOf x b == 1
   then r.simp (IR.subst (OrdMap.singleton x a) b)
-  -- (a computation a global comes to, bound and called at once, every
-  -- argument a value -- `c = ping a b (n - 1)`, then `c hd k`, in a body
-  -- handed to an operation, its handler a variable there -- is the call
-  -- of the global given them all: computed in the same order, and a
-  -- call of itself that hands its handler on, seen to (`Spec.statics`))
+  -- `c = ping a b (n - 1)`, then `c hd k`: the global's call given them
+  -- all, computed in the same order (`Spec.statics` sees the handler
+  -- handed on)
   else if globalCall a
           && calledFirstAny (pureIn s.safe s.total) x b
           && occCountOf x b == 1
@@ -1387,9 +1308,8 @@ paramsAre [] [] = True
 paramsAre (x :: xs) (EVar y :: es) = strEq x y && paramsAre xs es
 paramsAre _ _ = False
 
--- (a function that is a value already, and none of the parameters: a
--- variable, or a definition made already -- not the one being made,
--- `f x = f x`, which as `f = f` would be a value defined by itself)
+-- `kinds` holds the definitions made already: `f x = f x`, as `f = f`,
+-- would be a value defined by itself
 etaHead : OrdMap.OrdMap String Unit -> List String -> IR.Expr -> Bool
 etaHead kinds xs (EVar y) = not (List.elem y xs)
 etaHead kinds xs (EGlobal g) = OrdMap.member kinds g
@@ -1428,11 +1348,8 @@ wordLiteral (EFixed _ _) = True
 wordLiteral (EInt i) = i < 4611686018427387904 && i >= 0 - 4611686018427387904
 wordLiteral e = False
 
--- (a global that is such a number, the number: a loop's bound, `pi`,
--- read where it is used, not asked of the global each round.  And one
--- that is another name for a global, that global: `W3 = state Int
--- <+> exception Int`, a copy of `<+>` for them, a record a copy may be
--- made for)
+-- a number read where it is used, not asked of the global each round;
+-- another name for a global, that global, which a copy may be made for
 globalLiteral : String -> Maybe IR.Expr -> IR.Expr
 globalLiteral g (Just (EGlobal h)) = EGlobal h
 globalLiteral g (Just b) = if wordLiteral b then b else EGlobal g
@@ -1443,9 +1360,8 @@ simplifyExpr r (ELam xs b) = do
   b' <- r.simp b
   s <- get
   pure (eta s.sp.kinds (lam xs b'))
--- (a call given its arguments a few at a time, `(g a) b`, is `g a b`
--- where `g a` only builds a closure: the same computed in the same
--- order, and the call seen whole)
+-- `(g a) b` is `g a b` where `g a` only builds a closure: computed in the
+-- same order, the call seen whole
 simplifyExpr r (EApp (EApp (EGlobal g) bs) argv) = do
   s <- get
   if takesMore s g (List.length bs)
@@ -1454,7 +1370,7 @@ simplifyExpr r (EApp (EApp (EGlobal g) bs) argv) = do
     f' <- r.simp (EApp (EGlobal g) bs)
     argv' <- traverseS (\a -> r.simp a) argv
     r.applyTo f' argv'
--- (a global called is no number: not looked for among them)
+-- a global called is no number: not looked for among them
 simplifyExpr r (EApp (EGlobal g) argv) = do
   argv' <- traverseS (\a -> r.simp a) argv
   r.applyTo (EGlobal g) argv'
@@ -1478,7 +1394,6 @@ simplifyExpr r (EPrimCall p argv) = do
 simplifyExpr r (EBool c) = do
   c' <- IR.condTraverse (mo := instanceMonadM) (\a -> r.simp a) c
   pure (IR.boolOf (foldCond c'))
--- (the values set, where there is but one way: each bound)
 simplifyExpr r (ESet xs a b) = do
   a' <- r.simp a
   case a' of
@@ -1489,8 +1404,7 @@ simplifyExpr r (ESet xs a b) = do
 simplifyExpr r (EGlobal g) = do
   s <- get
   pure (globalLiteral g (OrdMap.lookup s.defs g))
--- (a variable, the leaf met most, not given to the walk: half what the
--- walk costs here)
+-- a variable, the leaf met most, skips the walk: half what it costs here
 simplifyExpr r e@(EVar _) = pure e
 simplifyExpr r e = IR.traversePartsM (mo := instanceMonadM) (\_ a -> r.simp a) e
 
@@ -1528,9 +1442,6 @@ tagged : IR.Expr -> Bool
 tagged (ETag _ _ _) = True
 tagged _ = False
 
--- (a copy given, past its parameters, a handler: what it comes to is a
--- computation, `\hd k -> ...`, run by that handler at once -- an
--- operation's copy that computes before it is given it, `handle hd c`)
 handedPast : OrdMap.OrdMap String Unit -> IR.Expr -> List IR.Expr -> Bool
 handedPast kinds (ELam xs _) argv =
   List.length argv > List.length xs
@@ -1540,18 +1451,15 @@ handedPast kinds b argv = False
 copyMax : OrdMap.OrdMap String Unit -> IR.Expr -> List IR.Expr -> Int
 copyMax kinds b argv = if handedPast kinds b argv then handedSize else inlineMax
 
--- (how much bigger a handler's clause, given an operation, may make the
--- code: the clause chosen is all that is left of it)
+-- given an operation, the clause it chooses is all that is left
 clauseBudget : List IR.Expr -> Int
 clauseBudget argv = if List.any tagged argv then handedSize else budget
 
--- (how much bigger inlining it may make the code)
 copyBudget : OrdMap.OrdMap String Unit -> Maybe IR.Expr -> List IR.Expr -> Int
 copyBudget kinds (Just b) argv =
   if handedPast kinds b argv then handedSize else budget
 copyBudget kinds Nothing argv = budget
 
--- (the parameters given a tag, each known by it)
 tagsGiven : List String
           -> List IR.Expr
           -> OrdMap.OrdMap String IR.Expr
@@ -1564,7 +1472,6 @@ tagKnown : OrdMap.OrdMap String IR.Expr -> IR.Expr -> Maybe IR.Expr
 tagKnown known (EVar x) = OrdMap.lookup known x
 tagKnown known _ = Nothing
 
--- (the arm a tag known chooses, what it holds known by the arm's names)
 armChosen : OrdMap.OrdMap String IR.Expr
           -> List IR.Arm
           -> Maybe IR.Expr
@@ -1580,19 +1487,19 @@ matchChosen : OrdMap.OrdMap String IR.Expr
 matchChosen known (EMatch sc arms) = armChosen known arms (tagKnown known sc)
 matchChosen known _ = Nothing
 
--- (as `IR.sizeAbove`'s count, a match on a tag known counting the arm
--- it chooses alone)
-prunedB : Int -> OrdMap.OrdMap String IR.Expr -> Int -> List IR.Expr -> Int
-prunedB lim known n [] = n
-prunedB lim known n (e :: rest) =
+prunedSizeInWorklist : Int
+                     -> OrdMap.OrdMap String IR.Expr
+                     -> Int
+                     -> List IR.Expr
+                     -> Int
+prunedSizeInWorklist lim known n [] = n
+prunedSizeInWorklist lim known n (e :: rest) =
   if n > lim then n
   else case matchChosen known e of
-    Just (MkPair b known2) -> prunedB lim known2 (n + 1) (b :: rest)
-    Nothing -> prunedB lim known (n + 1) (IR.partsOnto e rest)
+    Just (MkPair b known2) ->
+      prunedSizeInWorklist lim known2 (n + 1) (b :: rest)
+    Nothing -> prunedSizeInWorklist lim known (n + 1) (IR.partsOnto e rest)
 
--- (an arm of a match on a tag known: the arm it chooses, pruned in turn;
--- any other, nothing)
--- (the default chooses a tag no other arm names)
 prunedArm : (OrdMap.OrdMap String IR.Expr -> IR.Expr -> IR.Expr)
           -> OrdMap.OrdMap String IR.Expr
           -> List IR.Arm
@@ -1606,7 +1513,6 @@ prunedArm go known arms (Just (ETag t argv _)) (MkArm t2 vs b) =
   else MkArm t2 vs EAbandon
 prunedArm go known arms _ (MkArm t2 vs b) = MkArm t2 vs (go known b)
 
--- (an expression, a match on a tag known in it left the arm it chooses)
 prunedFor : OrdMap.OrdMap String IR.Expr -> IR.Expr -> IR.Expr
 prunedFor known (ELam xs b) = ELam xs (prunedFor known b)
 prunedFor known (ELet x a b) = ELet x (prunedFor known a) (prunedFor known b)
@@ -1634,16 +1540,13 @@ prunedCopy (ELam xs b) argv =
   else ELam xs b
 prunedCopy b argv = b
 
--- (whether a copy is bigger than `lim` where it is called, counting the
--- arms a tag given chooses alone)
 prunedAbove : Int -> IR.Expr -> List IR.Expr -> Bool
 prunedAbove lim (ELam xs b) argv =
-  prunedB lim (tagsGiven xs argv OrdMap.empty) 0 [ELam xs b] > lim
+  prunedSizeInWorklist lim (tagsGiven xs argv OrdMap.empty) 0 [ELam xs b] > lim
 prunedAbove lim b argv = True
 
--- (how big such a copy may be: as a copy may, and no bigger than the call
--- with what inlining may add to it, which `attemptBy` holds it to -- a
--- copy of the arms chosen bigger than that seldom comes to less)
+-- no bigger than the call and the budget, as `attemptBy` holds it: a copy
+-- of the arms chosen bigger than that seldom comes to less
 prunedMax : OrdMap.OrdMap String Unit
           -> String
           -> IR.Expr
@@ -1760,8 +1663,6 @@ telling (ETag _ _ _) = True
 telling (ERecord _ _) = True
 telling _ = False
 
--- (whether the variable is taken apart in the worklist: matched on,
--- called, a field of it taken)
 apartInWorklist : String -> List IR.Expr -> Bool
 apartInWorklist x [] = False
 apartInWorklist x (EMatch sc arms :: rest) =
@@ -1774,7 +1675,6 @@ apartInWorklist x (EBool c :: rest) =
   testsOf x c > 0 || apartInWorklist x (IR.condOnto c rest)
 apartInWorklist x (e :: rest) = apartInWorklist x (IR.partsOnto e rest)
 
--- (an argument that tells, its parameter taken apart in the body)
 toldTo : IR.Expr -> List String -> List IR.Expr -> Bool
 toldTo b (x :: xs) (a :: argv) =
   (telling a && apartInWorklist x [b]) || toldTo b xs argv
@@ -1802,19 +1702,15 @@ copyInlined r more f argv Nothing = pure (mkApp f argv)
 copyCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
 copyCall r f g argv = do
   s <- get
-  mb <- fueled (worthIt s.sp.kinds argv (knownCopy s g argv))
+  mb <- copyIfFueled (worthIt s.sp.kinds argv (knownCopy s g argv))
   copyInlined r (copyBudget s.sp.kinds mb argv) f argv mb
 
--- Unrolling: a definition calling itself is not inlined -- but called
--- with a tag for a parameter it matches on, one round of it is: the arm
--- the tag chooses (`prunedCopy`), its calls of itself left calls, each
--- unrolled in turn if it is given a tag too.  A stream's `bind` given
--- the stream a handler's clause has just built, `bind (More v rest) k`,
--- comes to `More v (\u -> bind (rest u) k)`, `rest` known: the tag built
--- to be taken apart at once is not built.  How big the round may be,
--- and how many times one definition is unrolled in what is simplified
--- (a definition, a copy), are held small: a round of a bigger loop
--- copied seldom pays.
+-- Unrolling: a definition calling itself is not inlined, but given a tag
+-- for a parameter it matches on, one round of it is: the arm the tag
+-- chooses (`prunedCopy`), its calls of itself left calls.  A stream's
+-- `bind (More v rest) k` comes to `More v (\u -> bind (rest u) k)`, no
+-- tag built to be taken apart.  Rounds are held small: a round of a
+-- bigger loop copied seldom pays.
 
 -- | the most a definition's round may be, counting the arms the tags
 -- | given choose alone; and the most times one definition is unrolled
@@ -1825,13 +1721,11 @@ unrollMax = 40
 unrollsEach : Int
 unrollsEach = 8
 
--- (the body's first computation is a match on `x`, past bindings)
 matchesFirst : String -> IR.Expr -> Bool
 matchesFirst x (EMatch sc _) = isVar x sc
 matchesFirst x (ELet _ _ b) = matchesFirst x b
 matchesFirst x _ = False
 
--- (a parameter given a tag, the body a match on it)
 tagMatched : IR.Expr -> List String -> List IR.Expr -> Bool
 tagMatched b (x :: xs) (a :: argv) =
   (tagged a && matchesFirst x b) || tagMatched b xs argv
@@ -1840,8 +1734,6 @@ tagMatched b _ _ = False
 unrollsOf : St -> String -> Int
 unrollsOf s g = fromMaybe 0 (OrdMap.lookup s.unrolled g)
 
--- (`g`, `b`, to unroll where it is called so: it calls itself, and is
--- given all it takes, a tag for a parameter it matches on)
 unrollOf : St -> String -> List IR.Expr -> Maybe IR.Expr -> Maybe IR.Expr
 unrollOf s g argv (Just (ELam xs b)) =
   if List.length argv >= List.length xs
@@ -1859,7 +1751,6 @@ unrolledOne g = \s ->
       MkUnit
       (withUnrolled (OrdMap.insert s.unrolled g (unrollsOf s g + 1)) s)
 
--- (a round unrolled, if no bigger than a little; or a copy called)
 unrolled : SK -> IR.Expr -> String -> List IR.Expr -> Maybe IR.Expr -> M IR.Expr
 unrolled r f g argv (Just b) = do
   u <- unrolledOne g
@@ -1871,7 +1762,7 @@ unrolled r f g argv Nothing = copyCall r f g argv
 unrollCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
 unrollCall r f g argv = do
   s <- get
-  mb <- fueled (unrollOf s g argv (OrdMap.lookup s.sp.all g))
+  mb <- copyIfFueled (unrollOf s g argv (OrdMap.lookup s.sp.all g))
   unrolled r f g argv mb
 
 -- | a known definition called: inlined if it may be -- or unrolled, or
@@ -1905,27 +1796,15 @@ varsAre [] [] = True
 varsAre (x :: xs) (EVar y :: es) = strEq x y && varsAre xs es
 varsAre _ _ = False
 
--- A known definition that is not inlined -- it calls itself, or is too
--- big -- given arguments known where it is called (a definition that is
--- a function or a record, a closed lambda or record; to a loop, a small
--- lambda that calls nothing, whatever it captures) is called as a copy
--- of it made for them: their parameters gone, the arguments in their
--- place, the copy simplified with them (`e.hmap`, `hd.bind`, `r.simp`
--- known now: inlined, or calls of known definitions in turn).  For a
--- definition that calls itself, only the parameters every call of
--- itself hands on unchanged (`Spec.statics`): its calls are of the copy
--- then.
+-- Specialisation: a known definition not inlined (it calls itself, or is
+-- too big), given arguments known where it is called, is called as a copy
+-- made for them, simplified with them; for one calling itself, only for
+-- the parameters its calls hand on unchanged (`Spec.statics`).
 --
--- A copy is the same whoever asks for it, and wherever: it is named by
--- what it is made for (`Spec.copyName`, of its key, the known arguments
--- shaped: `Spec.shapeOf`), and asked for by that name, which is all a
--- call of it needs.  What is known of it (`knowing`) is what it is as
--- asked for, simplified with no copy asked for in it: the same whoever
--- asks.  (What making it comes to would be known, or not, by who asked
--- first -- and not at all by a copy asked for while it is made.)  Each
--- is made once in the program, after the definition that first calls
--- it, as a definition is: with fuel of its own, the copies it calls for
--- made in turn, each before what calls it.
+-- A copy is named by what it is made for (`Spec.copyName`, `Spec.shapeOf`)
+-- and known by what it is as asked for, simplified with no copy asked for
+-- in it (`knowing`): the same whoever asks first.  Each is made once,
+-- after the definition first calling it, with fuel of its own.
 
 -- | the most that is made: the size of a definition copied, copies
 -- | asked for by one definition (or copy) as it is simplified, copies of
@@ -1956,18 +1835,12 @@ capturing _ = False
 loops : String -> IR.Expr -> Bool
 loops g b = List.elem g (IR.globalsIn b)
 
--- Continuations back into a loop: `loop i acc = do r <- step i; loop
--- (i + 1) (acc + r)` hands `step` a continuation calling `loop`, through
--- which alone `loop` calls itself, so that what `loop` hands on
--- unchanged -- a handler, given it as an argument -- is not seen to be
--- (`Spec.statics`).  `step`'s copy made for that continuation calls
--- `loop` itself, given what the continuation captures: the two are one
--- loop then, and a copy of `loop` for a handler a copy of `step` for it,
--- which calls that copy of `loop` again -- each layer of handlers, peeled
--- off by a copy of its own, an argument of that loop.
+-- Continuations back into a loop: `loop i acc = do r <- step i; loop (i +
+-- 1) (acc + r)` calls itself only through `step`'s continuation, so what
+-- it hands on unchanged is not seen to be (`Spec.statics`).  `step`'s copy
+-- for that continuation calls `loop` itself: the two are one loop, and
+-- each layer of handlers is peeled off by a copy of its own.
 
--- (a global whose known body calls `g`, or a copy of what `g` is a copy
--- of)
 callsBack : OrdMap.OrdMap String IR.Expr -> String -> String -> Bool
 callsBack all g h = case OrdMap.lookup all h of
   Just b ->
@@ -1986,7 +1859,6 @@ loopBack all g (ELam xs (EApp (EGlobal h) argv)) =
   && callsBack all g h
 loopBack all g _ = False
 
--- (... where `g` is given a handler too: a copy for both)
 backFor : St -> List IR.Expr -> String -> IR.Expr -> Bool
 backFor s argv g =
   if List.any (handlerArg s.sp.kinds) argv then loopBack s.sp.all g
@@ -1999,17 +1871,17 @@ knownIn : Bool
         -> Bool
 knownIn loop kinds back e = knownArg kinds e || (loop && capturing e) || back e
 
-markGo : Bool
-       -> OrdMap.OrdMap String Unit
-       -> (IR.Expr -> Bool)
-       -> List IR.Expr
-       -> List Bool
-       -> Int
-       -> List Bool
-markGo loop all back argv [] i = Nil
-markGo loop all back argv (st :: rest) i =
-  (st && maybe False (\a -> knownIn loop all back a) (List.index argv i))
-  :: markGo loop all back argv rest (i + 1)
+knownStaticMarks : Bool
+                 -> OrdMap.OrdMap String Unit
+                 -> (IR.Expr -> Bool)
+                 -> List IR.Expr
+                 -> List Bool
+                 -> Int
+                 -> List Bool
+knownStaticMarks loop kinds back argv [] i = Nil
+knownStaticMarks loop kinds back argv (st :: rest) i =
+  (st && maybe False (\a -> knownIn loop kinds back a) (List.index argv i))
+  :: knownStaticMarks loop kinds back argv rest (i + 1)
 
 marksIn : Bool
         -> OrdMap.OrdMap String Unit
@@ -2019,10 +1891,10 @@ marksIn : Bool
         -> IR.Expr
         -> List IR.Expr
         -> List Bool
-marksIn loop all back g xs b argv =
-  markGo
+marksIn loop kinds back g xs b argv =
+  knownStaticMarks
     loop
-    all
+    kinds
     back
     argv
     (if loop then Spec.statics g xs b else List.map (\x -> True) xs)
@@ -2037,7 +1909,7 @@ marksOf : OrdMap.OrdMap String Unit
         -> IR.Expr
         -> List IR.Expr
         -> List Bool
-marksOf all back g xs b argv = marksIn (loops g b) all back g xs b argv
+marksOf kinds back g xs b argv = marksIn (loops g b) kinds back g xs b argv
 
 -- | whether a copy may be made for any of the arguments
 anyKnown : OrdMap.OrdMap String Unit
@@ -2153,9 +2025,9 @@ askedFor h b0 d = \s ->
          }
          s)
 
--- (its calls of `g` as calls of the copy `h`, if they are of what it is
--- a copy of -- not of a definition given more than it takes, whose
--- calls of itself are given fewer: Calls handed a handler, below)
+-- not the calls of a definition given more than it takes: given fewer,
+-- they are found again where the handler is handed (Calls handed a
+-- handler, below)
 selfOf : Bool
        -> String
        -> String
@@ -2188,21 +2060,11 @@ specBody own g h marks sh (ELam xs1 b1) = do
 specBody own g h marks sh lam1 = pure lam1
 
 -- A function whose every way out is a lambda, `\n -> if n <= 0 then (\hd
--- k -> a) else (\hd k -> b)` -- a computation (`Co`), made of a few
--- arguments -- takes those lambdas' parameters as its own: `\n hd k ->
--- if n <= 0 then a else b`.  A call given them all is one call, and a
--- copy may be made for them (the handler: `hd.bind`, known).  Only what
--- is cheap is crossed -- a value bound, a test of what is at hand: it is
--- computed again each time the function is given its first arguments
--- and applied -- and nothing that may fail.
-
--- A way out may also be a known function given fewer arguments than it
--- takes, `\n -> if n <= 0 then get else (\hd k -> b)` (`get` a copy
--- for the evidence, taking `hd k`): it only builds a closure, and
--- given the parameters it is a call.  And a match of what is at hand
--- whose every arm is cheap is cheap too (an arm of every tag is there:
--- the elaborator asks for one), `let c = if ... then op (Throw e) else
--- (\hd k -> ...)` crossed as a binding.
+-- k -> a) else (\hd k -> b)`, takes their parameters as its own: a call
+-- given them all is one call, and a copy may be made for the handler.
+-- Only what is cheap is crossed (computed again at each call), nothing
+-- that may fail; a way out may also be a known function given fewer
+-- arguments than it takes, which only builds a closure.
 
 -- | how many parameters a known definition takes (0: not known)
 arityIn : OrdMap.OrdMap String IR.Expr -> String -> Int
@@ -2224,8 +2086,8 @@ cheap : OrdMap.OrdMap String Unit
       -> Bool
 cheap safe all (EGlobal g) = OrdMap.member safe g
 cheap safe all (ELam _ _) = True
--- (a `Lazy`'s box is no such: a lambda raised past it would make it
--- again at each call, and compute its value again)
+-- a `Lazy`'s box is no such: a lambda raised past it would build it again
+-- at each call, and compute its value again
 cheap safe all (ETag t argv ts) =
   not (IR.keepsValue (ETag t argv ts))
   && List.all (cheap safe all) argv
@@ -2243,8 +2105,6 @@ cheap safe all EAbandon = False
 cheap safe all (EFix _ _) = False
 cheap safe all e = List.all (cheap safe all) (IR.partsOnto e Nil)
 
--- (a known function given fewer arguments than it takes, each cheap:
--- how many more it takes)
 partialMore : OrdMap.OrdMap String Unit
             -> OrdMap.OrdMap String IR.Expr
             -> String
@@ -2280,7 +2140,6 @@ stripLams zs (ELam ys b) =
     (if List.length ys > List.length zs
      then ELam (List.drop (List.length zs) ys) b
      else b)
--- (a known function given fewer arguments: given the parameters too)
 stripLams zs (EApp (EGlobal g) argv) =
   EApp (EGlobal g) (List.append argv (List.map (\z -> EVar z) zs))
 stripLams zs e = e
@@ -2323,14 +2182,10 @@ depthOf ds g args =
     0
     (g :: List.concatMap IR.globalsIn args)
 
--- What a definition is simplified with is its own: its fuel, the calls
--- found plain (`plain`), how many copies it may ask for and how many
--- times it may unroll each definition are made anew for each definition
--- and each copy -- so that what it comes to depends
--- on what it uses, not on what was simplified before it.
+-- A definition or a copy is simplified with its own fuel, calls found
+-- plain, copies asked for and unrollings, so what it comes to depends on
+-- what it uses, not on what was simplified before it.
 
--- (a definition's own: fuel, no call found plain for another, and no
--- copy asked for yet)
 ownSt : M Unit
 ownSt = \s ->
     MkPair
@@ -2372,9 +2227,6 @@ setOff o = \s ->
          }
          s)
 
--- (back to what `saved` was simplifying: its fuel, the calls it found
--- plain, how many copies it asked for and whether it asks for more, what
--- it unrolled -- the rest learnt kept)
 backTo : St -> M Unit
 backTo saved = \s ->
     MkPair
@@ -2401,17 +2253,11 @@ backTo saved = \s ->
       , shallow = saved.shallow
       }
 
--- What a definition or a copy is simplified to depends on what it is
--- made of alone (see `ownSt`), so the backend's cache keeps it, by its
--- version (heff.build.backcache): a definition's is given, what it is
--- made of in the core, hashed; a copy's (`copyVer`) is its name and the
--- versions of the definition copied and of the globals in the arguments
--- it is made for.  A copy is asked for as the cache keeps it, if it
--- keeps it at that version -- what it is known by not found again --
--- and made as the cache keeps it, if it keeps that too, the copies it
--- asked for as it was made asked for.
+-- So the backend's cache keeps what each is simplified to, by version
+-- (heff.build.backcache): a definition's is given; a copy's (`copyVer`)
+-- is its name and the versions of the definition copied and of the
+-- globals in its arguments.
 
--- (the cache's knowledge, changed by `f`)
 keepWith : (Keep -> Keep) -> M Unit
 keepWith f = \s -> MkPair MkUnit (withKp (f s.kp) s)
 
@@ -2503,7 +2349,6 @@ markSafeAs : Bool -> String -> M Unit
 markSafeAs True h = \s -> MkPair MkUnit (withSafe h (withBase h s))
 markSafeAs False h = pure MkUnit
 
--- (the copies asked for, each by what it is known by, changed by `f`)
 recipesWith : (OrdMap.OrdMap String IR.Expr -> OrdMap.OrdMap String IR.Expr)
             -> M Unit
 recipesWith f = \s ->
@@ -2530,11 +2375,8 @@ askedAs h kc b False = do
   u <- recipesWith (\m -> OrdMap.delete m h)
   pure False
 
--- (the copies its recipe calls asked for first, by `more`: a recipe
--- calls copies asked for before it, maybe as another definition was
--- made, which the cache may no longer keep.  Meanwhile `h` is held as
--- asked for, so that none of them asks for it again; then asked for,
--- or not if they could not be)
+-- `h` is held as asked for meanwhile, so that none of the copies its
+-- recipe calls asks for it again
 askKept : (List (Pair String String) -> M Bool)
         -> String
         -> KeptCopy
@@ -2643,7 +2485,6 @@ ask r own g xs b marks sh h d = do
       u2 <- keepWith (freshTo h)
       markCopySafe h b1
 
--- (... named `h`, `d` deep in copies of copies)
 specNamed : SK
           -> Bool
           -> String
@@ -2659,13 +2500,10 @@ specNamed r own g xs b argv marks sh h d =
   if d > specDepth then pure (mkApp (EGlobal g) argv)
   else do
     u <- ask r own g xs b marks sh h d
-    -- (the copy called, and a copy of it asked for if it may be, for
-    -- what it takes now)
     r.applyTo (EGlobal h) (List.append sh.holes (Spec.dropAt marks argv))
 
--- (a copy that would take nothing but the literals of what it is made
--- for is not made: what it computes, once, would be computed at each
--- call)
+-- a copy taking only the literals of what it is made for is not made:
+-- what it computes once would be computed at each call
 specShaped : SK
            -> Bool
            -> String
@@ -2701,9 +2539,8 @@ specMarked : SK
            -> M IR.Expr
 specMarked r own g xs b argv marks =
   if not (List.any (\m -> m) marks)
-     -- (a copy taking nothing is a value: calling itself, only where that
-     -- is under a lambda -- a knot of judgments, `uk w ms uf` -- not one
-     -- computed by itself)
+     -- a copy taking nothing is a value: calling itself only under a lambda
+     -- (a knot of judgments, `uk w ms uf`), never computed by itself
      || (List.null (keepParams marks xs)
          && List.elem g (IR.globalsIn b)
          && not (IR.isValue b))
@@ -2712,29 +2549,18 @@ specMarked r own g xs b argv marks =
     sh <- shapesOf marks argv
     specShaped r own g xs b argv marks sh
 
--- (the marks, and those of the arguments made lambdas, as many as the
--- marks)
 orMarks : List Bool -> List Bool -> List Bool
 orMarks (m :: ms) (n :: ns) = (m || n) :: orMarks ms ns
 orMarks ms _ = ms
 
--- (an argument known besides `knownArg`'s: a continuation back into a
--- loop (`backFor`), a handler built by a global (`builtBy`))
 knownMore : St -> List IR.Expr -> String -> IR.Expr -> Bool
 knownMore s argv g e = builtBy s.sp.all e || backFor s argv g e
 
 -- Calls given a tag: a definition not inlined, given a tag built of
--- values -- `MkSlice s i j`, a view of a key built where it is looked up
--- -- at a parameter it takes apart, is called as a copy made for the
--- tag (`Spec.shapeOf`): the values its parameters, each match on the
--- tag in it the arm the tag chooses, no tag built.  To take it apart is
--- to match on it, take a field of it, or hand it as it is to what takes
--- it apart in turn -- a definition, a known argument (`matching k
--- query`, `matching` known), itself at the same place -- and to do
--- nothing else with it: a tag used as a value in the copy would be
--- built again there, at each use.  Only of a definition no bigger than
--- `tagSpecSize`, followed into others as big, `tagDepth` deep; for a
--- loop, only at a parameter it hands on unchanged, as any copy.
+-- values (`MkSlice s i j`) at a parameter it only takes apart, is called
+-- as a copy made for the tag, each match on it the arm it chooses, no tag
+-- built.  Taking apart is matching, taking a field, or handing it to what
+-- takes it apart; a tag used as a value would be built again at each use.
 
 -- | the most a definition may be that a copy is made of for a tag, or
 -- | that a tag handed on is followed into; and how deep
@@ -2744,7 +2570,6 @@ tagSpecSize = 400
 tagDepth : Int
 tagDepth = 3
 
--- (a field of a tag of values: a variable, a literal, a tag of values)
 fieldValue : IR.Expr -> Bool
 fieldValue (EVar _) = True
 fieldValue (EInt _) = True
@@ -2761,8 +2586,6 @@ valueTag (ETag t argv ts) =
   && not (IR.sizeAbove specArgSize (ETag t argv ts))
 valueTag _ = False
 
--- (what an argument is known as where a tag is followed: a global, a
--- closed lambda, a parameter known so)
 knownBy : OrdMap.OrdMap String IR.Expr -> IR.Expr -> Maybe IR.Expr
 knownBy env (EVar p) = OrdMap.lookup env p
 knownBy env (EGlobal h) = Just (EGlobal h)
@@ -2803,8 +2626,6 @@ othersOf x (a :: argv) =
 nameAt : Int -> List String -> String
 nameAt k ys = fromMaybe "" (List.index ys k)
 
--- (a body whose parameter at `k` is given the tag, taking it apart, as
--- `go` finds)
 bodyTakes : (Follow -> String -> List IR.Expr -> Int)
           -> Follow
           -> String
@@ -2812,18 +2633,17 @@ bodyTakes : (Follow -> String -> List IR.Expr -> Int)
           -> Int
           -> Maybe IR.Expr
           -> Bool
-bodyTakes go fo h argv k (Just (ELam ys hb)) =
+bodyTakes countTakenApart fo h argv k (Just (ELam ys hb)) =
   fo.deeper > 0
   && List.length ys > k
   && not (IR.sizeAbove tagSpecSize hb)
-  && go
+  && countTakenApart
        { deeper = fo.deeper - 1, env = envOf fo.env ys argv, self = h, at = k }
        (nameAt k ys)
        [hb]
      > 0
-bodyTakes go fo h argv k _ = False
+bodyTakes countTakenApart fo h argv k _ = False
 
--- (... a known argument's, called)
 calledTakes : (Follow -> String -> List IR.Expr -> Int)
             -> St
             -> Follow
@@ -2831,14 +2651,12 @@ calledTakes : (Follow -> String -> List IR.Expr -> Int)
             -> Int
             -> Maybe IR.Expr
             -> Bool
-calledTakes go s fo argv k (Just (EGlobal h)) =
-  bodyTakes go fo h argv k (OrdMap.lookup s.sp.all h)
-calledTakes go s fo argv k (Just (ELam ys b)) =
-  bodyTakes go fo "" argv k (Just (ELam ys b))
-calledTakes go s fo argv k _ = False
+calledTakes countTakenApart s fo argv k (Just (EGlobal h)) =
+  bodyTakes countTakenApart fo h argv k (OrdMap.lookup s.sp.all h)
+calledTakes countTakenApart s fo argv k (Just (ELam ys b)) =
+  bodyTakes countTakenApart fo "" argv k (Just (ELam ys b))
+calledTakes countTakenApart s fo argv k _ = False
 
--- (the tag handed, at `k`, to what takes it apart: itself, at the
--- same place, or another)
 handedTo : (Follow -> String -> List IR.Expr -> Int)
          -> St
          -> Follow
@@ -2846,12 +2664,12 @@ handedTo : (Follow -> String -> List IR.Expr -> Int)
          -> List IR.Expr
          -> Int
          -> Bool
-handedTo go s fo (EGlobal h) argv k =
+handedTo countTakenApart s fo (EGlobal h) argv k =
   if strEq h fo.self then k == fo.at
-  else bodyTakes go fo h argv k (OrdMap.lookup s.sp.all h)
-handedTo go s fo (EVar p) argv k =
-  calledTakes go s fo argv k (OrdMap.lookup fo.env p)
-handedTo go s fo f argv k = False
+  else bodyTakes countTakenApart fo h argv k (OrdMap.lookup s.sp.all h)
+handedTo countTakenApart s fo (EVar p) argv k =
+  calledTakes countTakenApart s fo argv k (OrdMap.lookup fo.env p)
+handedTo countTakenApart s fo f argv k = False
 
 -- | how many times `x`, the tag, is taken apart in the worklist (`n` so
 -- | far) -- or -1, where it is used as a value
@@ -2886,18 +2704,16 @@ takenApartInWorklist s fo x n (EApp f argv :: rest) =
 takenApartInWorklist s fo x n (e :: rest) =
   takenApartInWorklist s fo x n (IR.partsOnto e rest)
 
--- (each parameter given a tag of values it takes apart, and may be made
--- a copy for -- `sts`)
-tagGo : St
-      -> String
-      -> OrdMap.OrdMap String IR.Expr
-      -> IR.Expr
-      -> List Bool
-      -> List String
-      -> List IR.Expr
-      -> Int
-      -> List Bool
-tagGo s g env b (st :: sts) (x :: xs) (a :: argv) i =
+takenApartTagMarks : St
+                   -> String
+                   -> OrdMap.OrdMap String IR.Expr
+                   -> IR.Expr
+                   -> List Bool
+                   -> List String
+                   -> List IR.Expr
+                   -> Int
+                   -> List Bool
+takenApartTagMarks s g env b (st :: sts) (x :: xs) (a :: argv) i =
   (st
    && valueTag a
    && takenApartInWorklist
@@ -2907,14 +2723,14 @@ tagGo s g env b (st :: sts) (x :: xs) (a :: argv) i =
         0
         [b]
       > 0)
-  :: tagGo s g env b sts xs argv (i + 1)
-tagGo s g env b _ _ _ i = Nil
+  :: takenApartTagMarks s g env b sts xs argv (i + 1)
+takenApartTagMarks s g env b _ _ _ i = Nil
 
 -- | the parameters a copy is made for, given a tag
 tagMarks : St -> String -> List String -> IR.Expr -> List IR.Expr -> List Bool
 tagMarks s g xs b argv =
   if List.any valueTag argv && not (IR.sizeAbove tagSpecSize b)
-  then tagGo
+  then takenApartTagMarks
       s
       g
       (envOf OrdMap.empty xs argv)
@@ -2925,7 +2741,6 @@ tagMarks s g xs b argv =
       0
   else Nil
 
--- (... the parameters given a tag of values they take apart, `tags`)
 specTagged : SK
            -> String
            -> List String
@@ -2952,7 +2767,6 @@ specTagged r g xs b argv made tags = do
          (orMarks (marksOf s.sp.kinds (knownMore s argv g) g xs b argv) made)
          tags)
 
--- (... the arguments `made` lambdas of partial applications known too)
 specKnown : SK
           -> String
           -> List String
@@ -2964,15 +2778,11 @@ specKnown r g xs b argv made = do
   s <- get
   specTagged r g xs b argv made (tagMarks s g xs b argv)
 
--- Partial applications given to a loop: a known function given fewer
--- arguments than it takes, `scale f`, handed to a loop at a parameter it
--- hands on unchanged, `List.map (scale (factor p)) ss`, is the lambda it
--- comes to, `\x -> scale t x` with `scale` inlined, its arguments that
--- compute bound first (`t = factor p`): a lambda capturing `t` that the
--- loop may be given a copy for (`capturing`), which computes it at each
--- round, no closure called.  Only where every argument before those
--- bound first cannot fail, so that what is bound first is computed as it
--- was.
+-- Partial applications given to a loop: `scale f`, handed to a loop at a
+-- parameter it hands on unchanged, is made the lambda it comes to, its
+-- arguments that compute bound first (`\x -> scale t x`, `t = factor
+-- p`), which the loop may be given a copy for (`capturing`).  Only where
+-- every argument before those cannot fail, so it computes as it did.
 
 -- | how many more arguments than it is given a known function takes,
 -- | where it is one not inlined because it is given too few
@@ -2992,7 +2802,6 @@ etaCapturing (ELam xs b) =
   || (not (IR.sizeAbove specArgSize (ELam xs b)) && Spec.callsOnce (ELam xs b))
 etaCapturing _ = False
 
--- (... kept if it comes to a lambda a copy may be made for)
 etaKept : St -> Bound -> IR.Expr -> M Eta
 etaKept saved (MkPair bds _) lam1 = do
   st <- get
@@ -3001,8 +2810,6 @@ etaKept saved (MkPair bds _) lam1 = do
     u <- put (restore saved st)
     pure Nothing
 
--- (a partial application, missing `k` arguments, as the lambda it comes
--- to)
 etaOne : SK -> IR.Expr -> Int -> M Eta
 etaOne r (EApp h bs) k = do
   saved <- get
@@ -3021,11 +2828,6 @@ etaAt : SK -> Bool -> IR.Expr -> Int -> M Eta
 etaAt r True a k = if k > 0 then etaOne r a k else pure Nothing
 etaAt r False a k = pure Nothing
 
--- (each argument at a parameter handed on unchanged that is a partial
--- application, made a lambda if it may be)
--- (an argument's bindings, `let t = factor p in \x -> ...` as the
--- inliner leaves a partial application it inlined: bound first, and what
--- is left)
 consLet : String
         -> IR.Expr
         -> Pair (List (Pair String IR.Expr)) IR.Expr
@@ -3062,7 +2864,6 @@ etaArgs r (st :: sts) (a :: argv) = do
   etaLets r st (letsOut a) rest
 etaArgs r _ argv = pure (MkPair Nil argv)
 
--- (an argument that cannot fail, its bindings too)
 argPure : IR.Expr -> M Bool
 argPure (ELet x a e) = do
   p <- isPure a
@@ -3075,15 +2876,11 @@ allPure (a :: argv) = do
   p <- argPure a
   if p then allPure argv else pure False
 
--- (a partial application, or a lambda a copy may be made for under
--- bindings, `let t = ... in \x -> ...`: what is made a lambda, its
--- bindings first)
 etaWanted : St -> IR.Expr -> Bool
 etaWanted s (ELet x a e) =
   capturing (snd (letsOut e)) || missingOf s (snd (letsOut e)) > 0
 etaWanted s a = missingOf s a > 0
 
--- (... where `g` is a loop, every argument cannot fail)
 etaLoop : SK
         -> String
         -> List String
@@ -3096,13 +2893,10 @@ etaLoop r g xs b argv True =
   else pure (MkPair Nil argv)
 etaLoop r g xs b argv False = pure (MkPair Nil argv)
 
--- (an argument whose bindings may be computed first)
 movesFirst : St -> IR.Expr -> Bool
 movesFirst s (ELet _ _ _) = True
 movesFirst s a = etaWanted s a
 
--- (the arguments before the last whose bindings may be computed first:
--- those they are put before)
 beforeMoved : St -> List IR.Expr -> List IR.Expr
 beforeMoved s [] = Nil
 beforeMoved s (a :: argv) =
@@ -3121,8 +2915,6 @@ isLambda : IR.Expr -> Bool
 isLambda (ELam _ _) = True
 isLambda _ = False
 
--- (an argument made a lambda (`etaFor`): it was not one, under its
--- bindings)
 etaMade : IR.Expr -> IR.Expr -> Bool
 etaMade a (ELam _ _) = not (isLambda (snd (letsOut a)))
 etaMade a e = False
@@ -3151,36 +2943,20 @@ stillCall : String -> IR.Expr -> Bool
 stillCall g (EApp (EGlobal h) _) = strEq g h
 stillCall g _ = False
 
--- A definition not inlined -- it calls itself, or is too big -- given
--- more arguments than it takes, a handler among those past its
--- parameters: `explore n z hd k s`, the computation `explore n z` built
--- and run at once by the handler outside, `hd`.  A copy of `explore`
--- for what it takes knows nothing of `hd`: what it comes to is a
--- closure, run by `hd`'s clauses called as closures in turn.  Called
--- instead is a copy of `\xs ys -> b ys`, made for the known arguments
--- as any copy is, the handler among them: it is given what the body
--- comes to where that is built, its clauses known there.  It computes
--- what the call did, in the same order.
+-- Calls handed a handler: a definition not inlined, given a handler past
+-- its parameters (`explore n z hd k s`), is called as a copy of `\xs ys ->
+-- b ys` made for the known arguments, the handler among them, its
+-- clauses known where the body's computation is built; it computes what
+-- the call did, in the same order.  So a handler outside is fused through
+-- one whose clause calls its continuation more than once (#112).
 --
--- So a handler outside is fused through one inside it whose clause
--- calls its continuation more than once (#112): each call of the
--- continuation builds the rest of the computation, run by the handler
--- outside -- in the copy, a call of the definition handed the handler,
--- which is a call of the same copy.  (The copy's calls of the
--- definition are given fewer arguments than the copy takes: not of the
--- copy, `selfOf`, but each found again where the handler is handed to
--- it.)
---
--- Only where no copy is made for what the definition takes: one that
--- is, and takes the handler (`raise`), is asked for a copy of its own
--- for it -- a second copy for both would copy the definition, and all
--- it calls, twice over.  And only of a definition no bigger than one
--- put where a handler is handed it (`handedSize`): every bigger one, a
--- judgment of a knot, copied for each handler, was the elaborator
--- copied whole, for no speed.
+-- Only where no copy is made for what the definition takes (a second copy
+-- would copy it, and all it calls, twice over), and only of one no bigger
+-- than `handedSize`: bigger ones, copied for each handler, copied the
+-- elaborator whole, for no speed.
 
--- (... made for the marked arguments: not for every one, a copy taking
--- nothing being a value, the computation run once where it is defined)
+-- not for every argument: a copy taking nothing is a value, its
+-- computation run once where it is defined
 pastMarked : SK
            -> String
            -> List String
@@ -3192,8 +2968,6 @@ pastMarked r g xs b argv marks =
   if List.all (\m -> m) marks then pure (mkApp (EGlobal g) argv)
   else specMarked r False g xs b argv marks
 
--- (a copy for the handler past the parameters, the parameters marked as
--- a copy's are; or the call as it was)
 specPast : SK -> String -> List String -> IR.Expr -> List IR.Expr -> M IR.Expr
 specPast r g xs b argv = do
   s <- get
@@ -3210,8 +2984,6 @@ specPast r g xs b argv = do
            (marksOf s.sp.kinds (knownMore s argv g) g xs b argv)
            (List.map (handlerOf s.sp.all) (List.drop (List.length xs) argv)))
 
--- (... handed a handler: a copy for what it takes, as for any call;
--- where none is made, a copy taking the handler too)
 specHanded : SK -> String -> List String -> IR.Expr -> List IR.Expr -> M IR.Expr
 specHanded r g xs b argv = do
   e <- specLam r g xs b argv
@@ -3256,7 +3028,6 @@ knownField g l = do
       Nothing -> pure Nothing
     _ -> pure Nothing
 
--- (an argument that may go into every arm of a match it is given to)
 pushable : IR.Expr -> Bool
 pushable a = atomic a || (IR.isValue a && (closedKnown a || handlerLike a))
 
@@ -3264,27 +3035,20 @@ pushable a = atomic a || (IR.isValue a && (closedKnown a || handlerLike a))
 pushBudget : Int
 pushBudget = 120
 
--- (the size of what is not atomic among them)
 copiedSize : List IR.Expr -> Int
 copiedSize argv =
   List.foldl (\n a -> if atomic a then n else n + IR.size a) 0 argv
 
--- (the arguments may go into every arm: atomic, or closed values whose
--- copies, one for each arm but the first, are not too big)
 pushInto : List IR.Arm -> List IR.Expr -> Bool
 pushInto arms argv =
   List.all pushable argv
   && copiedSize argv * (List.length arms - 1) <= pushBudget
 
--- (an arm given the arguments: a copy of each that is not atomic)
 applyArm : SK -> IR.Expr -> List IR.Expr -> M IR.Expr
 applyArm r b argv = do
   as2 <- traverseS (\a -> if atomic a then pure a else copy a) argv
   r.applyTo b as2
 
--- (a handler among values given to a match -- an operation or `pure`,
--- `if c then tell x else pure MkUnit`, given its handler and what
--- follows -- that may go into every arm, the others bound first)
 handlerPushed : List IR.Arm -> List IR.Expr -> Bool
 handlerPushed arms argv =
   List.all IR.isValue argv
@@ -3298,31 +3062,25 @@ bindPushable (a :: argv) = do
   rest <- bindPushable argv
   pure (consBound one rest)
 
--- (... the values that may not go into every arm bound before it: values,
--- so computed as they were)
+-- what is bound before the match are values: computed as they were
 pushBound : SK -> IR.Expr -> List IR.Arm -> List IR.Expr -> M IR.Expr
 pushBound r s arms argv = do
   bound <- bindPushable argv
   arms' <- armsS (\b -> applyArm r b (snd bound)) arms
   pure (letsOf (fst bound) (EMatch s arms'))
 
--- What follows a choice of computations: `if c then tell x else pure
--- MkUnit`, then more, given a known handler -- the match given the
--- handler and what follows, `\x -> ...`, a function no arm may have a
--- copy of.  Each arm is given the handler and a name for what follows,
--- `k`; where each way out then comes to `k` called with as many values,
--- and `k` is nowhere else, those values are set, and what follows is
--- called once after the match, with them.  No function is bound for the
--- arms to call.  Otherwise the application is as it was.
+-- What follows a choice of computations (`if c then tell x else pure
+-- MkUnit`, then more, given a known handler): each arm is given the
+-- handler and `k` for what follows; where every way out then calls `k`
+-- with as many values, and `k` is nowhere else, those values are set and
+-- what follows is called once after the match, no function bound.
 
--- (a way out a call of `k` given `n` values: those values)
 valuesCalled : String -> Int -> IR.Expr -> Maybe IR.Expr
 valuesCalled k n EAbandon = Just EAbandon
 valuesCalled k n (EApp (EVar k2) argv) =
   if strEq k k2 && List.length argv == n then Just (EValues argv) else Nothing
 valuesCalled k n e = Nothing
 
--- (how many values the first way out gives `k`)
 firstCalled : String -> IR.Expr -> Int
 firstCalled k (ELet _ _ b) = firstCalled k b
 firstCalled k (ESet _ _ b) = firstCalled k b
@@ -3336,8 +3094,6 @@ consFollowed : IR.Expr
 consFollowed a (Just (MkPair argv f)) = Just (MkPair (a :: argv) f)
 consFollowed a Nothing = Nothing
 
--- (the arguments, what follows among them -- the one that may not go
--- into every arm, a function -- named `k`; and what follows)
 followerNamed : String
               -> List IR.Expr
               -> Maybe (Pair (List IR.Expr) IR.Expr)
@@ -3358,26 +3114,17 @@ freshNames base n =
     xs <- freshNames base (n - 1)
     pure (x :: xs)
 
--- What follows is simplified already, as an argument of the match, and
--- each way out it is given the values that way gives.  It is
--- simplified again only where one of them tells it more than a
--- variable or a literal does, for a parameter it uses (a tag, a record,
--- a function, a global, what computes); otherwise each parameter is
--- the value -- put in its place, or, not used, left out (bound, if it
--- computes) -- and what follows is what it already is.  (Each copy
--- simplified again simplified again the copies within it, of what
--- followed every statement after it: a `do` of a few statements run by
--- a known handler took time exponential in them to compile, and the
--- fuel it burnt was not left for what came after.)
+-- What follows is simplified already: given a way's values, it is
+-- simplified again only where one tells it more than a variable or a
+-- literal does.  Simplifying each copy again simplified again the copies
+-- within it: a `do` run by a known handler took time exponential in its
+-- statements to compile.
 
--- (the parameters given atomic values: those put in their place)
 atomsGiven : List String -> List IR.Expr -> OrdMap.OrdMap String IR.Expr
 atomsGiven (y :: ys) (v :: vs) =
   if atomic v then OrdMap.insert (atomsGiven ys vs) y v else atomsGiven ys vs
 atomsGiven _ _ = OrdMap.empty
 
--- (the others bound to their values: those not used left out, but
--- what computes)
 valuesGiven : IR.Expr
             -> List String
             -> List IR.Expr
@@ -3388,14 +3135,11 @@ valuesGiven b (y :: ys) (v :: vs) =
   else MkPair y v :: valuesGiven b ys vs
 valuesGiven b _ _ = Nil
 
--- (a value that tells more than a variable or a literal, for a parameter
--- used)
 givenTelling : IR.Expr -> List String -> List IR.Expr -> Bool
 givenTelling b (x :: xs) (v :: vs) =
   (not (opaque v) && occCountOf x b > 0) || givenTelling b xs vs
 givenTelling b _ _ = False
 
--- (what follows, simplified already, given a way's values)
 followerGiven : SK -> IR.Expr -> List IR.Expr -> M IR.Expr
 followerGiven r (ELam xs b) vs =
   if List.length xs == List.length vs && not (givenTelling b xs vs)
@@ -3403,8 +3147,6 @@ followerGiven r (ELam xs b) vs =
   else r.applyTo (ELam xs b) vs
 followerGiven r f vs = r.applyTo f vs
 
--- (`k` replaced by a copy of what follows, given the values where it is
--- called)
 followersIn : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 followersIn r k f (EVar y) = if strEq y k then copy f else pure (EVar y)
 followersIn r k f (EApp (EVar y) argv) =
@@ -3419,11 +3161,6 @@ followersIn r k f (EApp (EVar y) argv) =
 followersIn r k f e =
   IR.traversePartsM (mo := instanceMonadM) (\_ q -> followersIn r k f q) e
 
--- (... where they do not all come to `k` -- a way that goes on no more,
--- `stop`'s, among those that do -- what follows put where `k` is, a
--- copy each time, if the code grows by no more than a function bound
--- and handed a handler may: each copy is given what its way gives it,
--- a tag known.  Otherwise `orig`)
 followerCopied : SK
                -> St
                -> IR.Expr
@@ -3439,8 +3176,6 @@ followerCopied r saved orig k f m = do
     u <- put (restore saved st)
     pure orig
 
--- (the arms given the handler and `k`: the values set, then what
--- follows -- or, where they do not all come to `k`, what follows copied)
 followerSet : SK
             -> IR.Expr
             -> String
@@ -3486,10 +3221,6 @@ boundPushed r orig s arms argv = do
     if p then pushBound r s arms argv else pure orig
   else pure orig
 
--- (every arm a lambda: a choice of computations, each given the
--- arguments at once -- its handler a variable still, as in a body
--- handed to an operation, `if n > 0 then when b ... else print ...`,
--- which so hands the handler it was given on to what it calls)
 lamArms : List IR.Arm -> Bool
 lamArms arms =
   not (List.null arms)
@@ -3499,7 +3230,6 @@ lamArms arms =
      _ -> False)
     arms
 
--- (a match given a known handler and what follows)
 followerPushed : SK -> IR.Expr -> List IR.Arm -> List IR.Expr -> M IR.Expr
 followerPushed r s arms argv = do
   st <- get
@@ -3513,9 +3243,6 @@ followerPushed r s arms argv = do
       else pure orig
     Nothing -> boundPushed r orig s arms argv
 
--- (a field of a copy that is a record -- a handler made for its algebra,
--- `passing writer W3 alg` -- handed on with a handler: `handle hd c`'s
--- `hd.ret`, a closed function a copy may be made for)
 handedField : St -> IR.Expr -> M IR.Expr
 handedField s (EProj (EGlobal g) l sh t) =
   if OrdMap.member s.defs g then pure (EProj (EGlobal g) l sh t)
@@ -3534,7 +3261,6 @@ handedFields s argv =
   then traverseS (handedField s) argv
   else pure argv
 
--- (that field of what `g` is, its parameters given the arguments)
 builtFieldOf : String -> List IR.Expr -> Maybe IR.Expr -> Maybe IR.Expr
 builtFieldOf l argv (Just (ELam xs (ERecord fs _))) =
   maybe Nothing (\v -> Just (letsOf (List.zip xs argv) v)) (fieldIn l fs)
@@ -3547,11 +3273,10 @@ builtFieldOf l argv _ = Nothing
 builtField : String -> IR.Expr -> M (Maybe IR.Expr)
 builtField l (EApp (EGlobal g) argv) = do
   s <- get
-  mb <- fueled (OrdMap.lookup s.sp.all g)
+  mb <- copyIfFueled (OrdMap.lookup s.sp.all g)
   pure (builtFieldOf l argv mb)
 builtField l e = pure Nothing
 
--- (... simplified, or `orig`)
 builtProj : SK -> IR.Expr -> String -> IR.Expr -> M IR.Expr
 builtProj r orig l e = do
   mv <- builtField l e
@@ -3559,8 +3284,6 @@ builtProj r orig l e = do
     Just v -> r.simp v
     Nothing -> pure orig
 
--- (... applied: judged by what the application comes to, as a known
--- global handler's field is)
 builtApplied : SK -> IR.Expr -> String -> IR.Expr -> List IR.Expr -> M IR.Expr
 builtApplied r f l e argv = do
   mv <- builtField l e
@@ -3591,10 +3314,8 @@ simplifyApply r f argv =
   else case f of
     EPrim p -> pure (mkApp f argv)
     EApp g bs -> r.applyTo g (List.append bs argv)
-    -- (another name for a tag, given all its arguments: the tag given
-    -- them, with no bindings between -- the tag computes its fields in
-    -- order, as the bindings would, and a call in a field stays where
-    -- a loop can build the value)
+    -- the tag computes its fields in order, as the bindings would, and a
+    -- call in a field stays where a loop can build the value
     ELam xs (ETag t es ts) ->
       if List.length xs == List.length argv && varsAre xs es
       then pure (ETag t argv ts)
@@ -3606,9 +3327,8 @@ simplifyApply r f argv =
     ESet xs a b -> do
       b' <- r.applyTo b argv
       pure (ESet xs a b')
-    -- (the arguments go into every arm: only when that copies nothing
-    -- but what a copy may be made for, a closed value -- a handler,
-    -- which every arm is then made with)
+    -- only when that copies nothing but closed values a copy may be made
+    -- for: a handler, which every arm is then made with
     EMatch s arms -> do
       st <- get
       as1 <- handedFields st argv
@@ -3618,10 +3338,8 @@ simplifyApply r f argv =
       as1 <- handedFields s argv
       e1 <- callOf r f g as1 (OrdMap.lookup s.defs g)
       specAfter r g as1 e1
-    -- (a field of a known record, applied: judged by what the
-    -- application comes to, not by the size of the field -- a handler's
-    -- clause given an operation by the arm it chooses, as a copy's is --
-    -- and not by what was inlined in it, `attemptHeld`)
+    -- judged by what the application comes to, not by the field's size nor
+    -- by what was inlined in it (`attemptHeld`)
     EProj (EGlobal g) l sh t -> do
       mb <- known g
       case mb of
@@ -3635,7 +3353,6 @@ simplifyApply r f argv =
             Just v ->
               attemptHeld (clauseBudget argv) (mkApp f argv) (r.applyTo v argv)
             Nothing -> pure (mkApp f argv)
-    -- (... and of a handler built by a global, the same way)
     EProj (EApp (EGlobal g) bs) l sh t -> do
       s <- get
       if builtBy s.sp.all (EApp (EGlobal g) bs)
@@ -3651,7 +3368,6 @@ findField l [] = Nothing
 findField l (MkPair k v :: rest) =
   if strEq k l then Just v else findField l rest
 
--- (the other fields are computed too: dropped only if they cannot fail)
 othersPure : String -> List (Pair String IR.Expr) -> M Bool
 othersPure l [] = pure True
 othersPure l (MkPair k f :: rest) =
@@ -3689,11 +3405,9 @@ simplifyProject r l sh t e@(EApp (EGlobal g) argv) = do
   else pure (EProj e l sh t)
 simplifyProject r l sh t e = pure (EProj e l sh t)
 
--- A match on a match, `case (case a of True -> b; False -> False) of ...`
--- (`&&`, inlined), is the inner match with the outer one in each arm:
--- where an arm is a tag, the outer match chooses at once.  An outer
--- arm goes to the inner ways out that choose its tag: copied where
--- more than one does, so only when it is small; moved where one does.
+-- Case of case: the outer match goes into each arm of the inner, where
+-- an arm that is a tag chooses at once; an outer arm is copied where more
+-- than one inner way out chooses its tag, so only when it is small.
 
 -- | how big the outer arms copied may be, times the copies
 caseBudget : Int
@@ -3703,7 +3417,6 @@ armsOf : IR.Expr -> List IR.Arm
 armsOf (EMatch _ arms) = arms
 armsOf _ = Nil
 
--- (an inner arm, a copy of the outer match in it)
 pushArm : SK -> List IR.Arm -> IR.Arm -> M IR.Arm
 pushArm r arms (MkArm t vs b) = do
   outer <- copy (EMatch EAbandon arms)
@@ -3728,11 +3441,9 @@ caseOfCase r s2 arms2 arms =
            (EMatch (EMatch s2 arms2) arms)
            (givenSet g (EMatch s2 arms2) (EMatch (EVar g) arms)))
 
--- (a match not an `if` on a condition)
 matchOn : SK -> IR.Expr -> List IR.Arm -> M IR.Expr
 matchOn r (EMatch s2 arms2) arms = caseOfCase r s2 arms2 arms
 matchOn r s@(ETag t argv _) arms = case IR.armFor t arms of
-  -- (the default: the tag built, its fields computed, but bound whole)
   Just (MkArm t2 vs b) ->
     if strEq t2 IR.defaultTag && not (List.null argv)
     then do
@@ -3759,8 +3470,6 @@ sameField : Pair String IR.Expr -> Bool
 sameField (MkPair v (EVar y)) = strEq v y && not (strEq v "_")
 sameField p = False
 
--- (whether an arm gives back what it matched: its tag built again of its
--- fields as they are, or the scrutinee itself)
 givesItBack : IR.Expr -> IR.Arm -> Bool
 givesItBack s (MkArm t vs (ETag t2 argv _)) =
   strEq t t2
@@ -3823,7 +3532,6 @@ recordAll key b s =
 
 recordDef : String -> IR.Expr -> M Unit
 recordDef key b = \s ->
-    -- a definition calling itself is never inlined
     MkPair
       MkUnit
       (recordAll
@@ -3848,14 +3556,11 @@ madeOne h = \s ->
          }
          s)
 
--- (the copy named `h`, as asked for, if it is not made yet)
 pendingOf : St -> String -> Maybe IR.Expr
 pendingOf s h =
   if OrdMap.member s.sp.made h then Nothing
   else OrdMap.lookup s.sp.recipes h
 
--- (a copy made here: simplified as a definition is, from `b0`, what it
--- is known by -- the copies asked for as it is, kept for the cache)
 makeFresh : String -> IR.Expr -> M IR.Expr
 makeFresh h b0 = do
   outer <- getTouched
@@ -3872,15 +3577,11 @@ madeBody : String -> IR.Expr -> Maybe IR.Expr -> M IR.Expr
 madeBody h b0 (Just b) = pure b
 madeBody h b0 Nothing = makeFresh h b0
 
--- Settling: a copy is known by what it is as asked for (`knowing`, no
--- copy asked for in it), and made with the copies it asks for -- so it
--- may be made to take more than it was known to: `loop`'s copy for an
--- operation's evidence, `\i acc -> ... (\hd k -> ...)` as known, `\i acc
--- hd k -> ...` as made, the evidence's copy of `step` then a function
--- of `hd k` too.  A caller that gives it all of them (`handle hd (loop 0
--- 0)`) only sees that once it is made: so the made copy is what it is
--- known by from then on, and what calls it is simplified again, which
--- may make a copy for what it is given now (the handler).
+-- Settling: a copy, known by what it is as asked for, may be made to take
+-- more than it was known to (`\i acc -> ... (\hd k -> ...)` made `\i
+-- acc hd k -> ...`); a caller giving it all of them sees that only once
+-- it is made, so the made copy is what it is known by from then on, and
+-- its callers are simplified again.
 
 -- | how many more rounds of that a definition or a copy is given
 settleRounds : Int
@@ -3889,12 +3590,10 @@ settleRounds = 5
 aritiesOf : St -> List String -> List Int
 aritiesOf s hs = List.map (arityIn s.sp.all) hs
 
--- (a copy among them now known to take more than it was)
 grew : List Int -> List Int -> Bool
 grew (a :: argv) (b :: bs) = b > a || grew argv bs
 grew _ _ = False
 
--- (a global `b` calls known to take more in `s1` than in `s0`)
 grewIn : St -> St -> IR.Expr -> Bool
 grewIn s0 s1 b =
   s1.supply /= s0.supply
@@ -3916,8 +3615,6 @@ knownMade h b = \s ->
        then recordAll h b s
        else s)
 
--- (a copy made here, simplified again: the copies it asks for so kept
--- with those it asked for before)
 makeAgain : String -> IR.Expr -> M IR.Expr
 makeAgain h b = do
   outer <- getTouched
@@ -3932,8 +3629,6 @@ makeAgain h b = do
   u3 <- keepWith (\k -> madeFreshTo h t (touchedTo outer k))
   pure b2
 
--- (a copy made here, the copies it calls for made, `n` rounds left:
--- simplified again while a copy it calls was made to take more)
 settleCopy : (List String -> M (List IR.Def))
            -> Int
            -> String
@@ -3950,7 +3645,6 @@ settleCopy more n h b = do
     pure (MkPair (fst rest) (List.append deps (snd rest)))
   else pure (MkPair b deps)
 
--- (the copies among `hs` asked for, in front of `t`)
 copiesIn : St -> List String -> List String -> List String
 copiesIn s hs t =
   List.foldl
@@ -3993,7 +3687,6 @@ refsRetied k b = \s ->
         Just t -> withKp (madeFreshTo k (copiesIn s (IR.globalsIn b) t) s.kp) s
         Nothing -> s)
 
--- (as the cache keeps it: made as it was)
 settleKept : (List String -> M (List IR.Def))
            -> Maybe IR.Expr
            -> String
@@ -4004,20 +3697,15 @@ settleKept more (Just _) h b = do
   pure (MkPair b deps)
 settleKept more Nothing h b = settleCopy more settleRounds h b
 
--- Tying the knot: a loop's copy for a continuation back into it
--- (Continuations back into a loop) is the loop's copy and a copy of what
--- it calls, each calling the other last -- `loop'` deciding whether to go
--- on, `step'` a round of it.  Two functions calling each other last are
--- made one function, a loop going from one's body to the other's
--- (heff.compile.cycles): so the small one, made, is put where the other
--- calls it, which then calls itself, a loop of one body.
+-- Tying the knot: a loop's copy for a continuation back into it is the
+-- loop's copy and a copy of what it calls, each calling the other last;
+-- the small one is put where the other calls it, which then calls
+-- itself, a loop of one body (as heff.compile.cycles would make them).
 
 unLam : IR.Expr -> List IR.Expr -> IR.Expr
 unLam (ELam ys b) argv = letsOf (List.zip ys argv) b
 unLam e argv = mkApp e argv
 
--- (a call of `h`, `\xs -> b`: a copy of `b`, the arguments bound to its
--- parameters)
 inlinedCall : String -> IR.Expr -> List IR.Expr -> M IR.Expr
 inlinedCall h (ELam xs b) argv =
   if List.length argv == List.length xs
@@ -4027,20 +3715,18 @@ inlinedCall h (ELam xs b) argv =
   else pure (EApp (EGlobal h) argv)
 inlinedCall h lam1 argv = pure (EApp (EGlobal h) argv)
 
-tieGo : String -> IR.Expr -> IR.Expr -> M IR.Expr
-tieGo h lam1 (EApp (EGlobal g) argv) = do
-  as2 <- traverseS (tieGo h lam1) argv
+inlineCallsOf : String -> IR.Expr -> IR.Expr -> M IR.Expr
+inlineCallsOf h lam1 (EApp (EGlobal g) argv) = do
+  as2 <- traverseS (inlineCallsOf h lam1) argv
   if strEq g h then inlinedCall h lam1 as2 else pure (EApp (EGlobal g) as2)
-tieGo h lam1 e =
-  IR.traversePartsM (mo := instanceMonadM) (\_ q -> tieGo h lam1 q) e
+inlineCallsOf h lam1 e =
+  IR.traversePartsM (mo := instanceMonadM) (\_ q -> inlineCallsOf h lam1 q) e
 
--- (the copy `h`, made to `hb`, small and not calling itself, put where a
--- copy it calls calls it back)
 tieOne : String -> List String -> IR.Expr -> IR.Def -> M IR.Def
 tieOne h calls hb d =
   if List.elem d.key calls && List.elem h (IR.globalsIn d.body)
   then do
-    b2 <- tieGo h hb d.body
+    b2 <- inlineCallsOf h hb d.body
     u <- refsRetied d.key b2
     pure (IR.mkDef d.key d.name b2)
   else pure d
@@ -4097,15 +3783,12 @@ type Done =
   , touched : List (Pair String String)
   }
 
--- (each once, the first kept)
 onceEach : OrdMap.OrdMap String Unit -> List String -> List String
 onceEach seen [] = Nil
 onceEach seen (x :: xs) =
   if OrdMap.member seen x then onceEach seen xs
   else x :: onceEach (OrdMap.insert seen x MkUnit) xs
 
--- (the copies asked for, the last first: each once, in order, with its
--- version)
 touchedVers : OrdMap.OrdMap String String
             -> List String
             -> List (Pair String String)
@@ -4122,15 +3805,10 @@ doneOf s d b t =
   , touched = touchedVers s.kp.vers t
   }
 
--- | a definition simplified, after the copies it calls for; and what the
--- | cache is to keep of it
--- In order: a definition settled made copies as it was in each round,
--- some of them for what it no longer comes to.  Where the cache keeps it,
--- its copies are made from what it came to alone, each after the copies
--- it calls (`makeEach`): so the copies made here are put in that order,
--- and those it does not reach are taken as not made -- known by what they
--- were asked for as, to be made again where something reaches them --
--- that the program be the same through the cache, byte for byte.
+-- Where the cache keeps a definition, its copies are made from what it
+-- came to alone (`makeEach`), so the copies made here are put in that
+-- order and those it does not reach taken as not made: the program is
+-- the same through the cache, byte for byte.
 
 type Canon =
   { pool : OrdMap.OrdMap String IR.Def
@@ -4141,7 +3819,6 @@ type Canon =
 withOut : IR.Def -> Canon -> Canon
 withOut d c = { pool = c.pool, placed = c.placed, out = d :: c.out }
 
--- (the copy `h`, if it was made here, after those it calls)
 canonVisit : Canon -> String -> Canon
 canonVisit c h = case OrdMap.lookup c.pool h of
   Just d ->
@@ -4203,9 +3880,6 @@ inOrder b made = do
       made
   pure (List.reverse c.out)
 
--- (a definition simplified, recorded, and the copies it calls for made,
--- `n` rounds left: simplified again while a copy it calls was made to
--- take more -- see Settling)
 settleDef : Int -> String -> IR.Expr -> M (Pair IR.Expr (List IR.Def))
 settleDef n key b = do
   u2 <- recordDef key b
@@ -4222,11 +3896,13 @@ settleDef n key b = do
     pure (MkPair (fst rest) (List.append made (snd rest)))
   else pure (MkPair b made)
 
+-- | a definition simplified, after the copies it calls for; and what the
+-- | cache is to keep of it
 oneDef : IR.Def -> M (Pair (List IR.Def) (List Done))
 oneDef d = do
   u <- ownSt
   u0 <- keepWith (touchedTo Nil)
-  -- (twice: what the first pass exposes, the second reduces)
+  -- twice: what the first pass exposes, the second reduces
   b1 <- simplifier.simp d.body
   b2 <- simplifier.simp b1
   b3 <- raise b2
@@ -4343,8 +4019,6 @@ madeWith : List (Pair String String)
 madeWith tv (Just b) = if allVersKnown tv then Just (MkPair b tv) else Nothing
 madeWith tv Nothing = Nothing
 
--- (what a copy made here was made to, with what it asked for, if every
--- one of those has a version)
 madeOf : St
        -> OrdMap.OrdMap String IR.Expr
        -> String
@@ -4353,7 +4027,6 @@ madeOf st bodies h = case OrdMap.lookup st.kp.madeFresh h of
   Just t -> madeWith (touchedVers st.kp.vers t) (OrdMap.lookup bodies h)
   Nothing -> Nothing
 
--- (the copies the recipe `r` of `h` calls, each once, with its version)
 recipeAsks : St -> String -> IR.Expr -> List (Pair String String)
 recipeAsks st h r =
   touchedVers
@@ -4363,7 +4036,6 @@ recipeAsks st h r =
           (\x -> not (strEq x h) && OrdMap.member st.sp.recipes x)
           (IR.globalsIn r)))
 
--- (kept if it has a version, and so has each copy its recipe calls)
 copyWith : St
          -> OrdMap.OrdMap String IR.Expr
          -> String
@@ -4466,7 +4138,7 @@ simplifyProgram n0 defs =
     (traverseS (\d -> oneDef d) defs (initSt n0 (safeGlobals defs) noKeep))
 
 sgItem : SG -> Item -> SG
-sgItem acc (Fresh d) = sgFlat acc d.key (flat d.body)
+sgItem acc (Fresh d) = sgFlat acc d.key (flattenLambdas d.body)
 sgItem acc (Kept k _) =
   { safe =
       if k.sgSafe then OrdMap.insert acc.safe k.key MkUnit

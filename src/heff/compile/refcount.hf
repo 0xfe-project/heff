@@ -50,9 +50,8 @@ import heff.compile.repr as Repr
 import std.ordmap as OrdMap
 import std.set as Set
 
--- Types are defined one after another, as heff.compile.imperative's are: what
--- holds a lambda's body is parametric in it (`b`), and `Code` closes the
--- knot.
+-- Definitions are sequential: what holds a lambda's body is parametric
+-- in it (`b`), and `Code` closes the knot.
 
 -- | what a variable is known to be where it is dropped (#26): a tag of
 -- | `n` fields -- the arm it is in matching it, or built where it is
@@ -230,7 +229,7 @@ data Stmt b
   | CInPlace (Exp b) (List (Exp b))
   | CRoomed (Exp b) (List (Exp b))
   | CTail (Exp b) (List (Exp b))
-  -- | the loop loopAgain: its parameters, the arguments
+  -- | the loop again: its parameters, the arguments
   | CLoop (List String) (List (Exp b))
   -- | ... going to the arm of the tag at once (see "Loops to an arm"),
   -- | and where that arm starts
@@ -289,26 +288,19 @@ data Def = DFun Fun | DVal String Statements Repr.Reprs
 -- | parameters (the loop's) and body
 type Self = { key : String, params : List String, body : Imperative.Tl }
 
--- (`owned`: the variables this code holds a reference to, to consume or
--- drop; `after`: those wanted after what is being made, by what comes
--- after it; `known`: what some of them are known to be; `lam`: in a
--- lambda's body, how many parameters it takes, else 0 -- see `CInPlace`;
--- `takes`: the fields, by their records and labels, that the operands
--- being made take out of their records -- see `takesFor`; `sigs`: the
--- workers; `flat`: the tags' fields that may be flat (#64), `sure`: those
--- that are (heff.compile.facts); `ret`: what
--- the code being made returns, as its worker gives it, a `V` in a lambda)
+-- `owned`: the variables this code holds a reference to; `after`: those
+-- wanted after what is being made; `borrowed`: those lent to it
 type CE =
   { funs : OrdMap.OrdMap String Int
   , bounce : OrdMap.OrdMap String Unit
   , self : Maybe Self
-  , lam : Int
+  , lamArity : Int
   , owned : List String
   , after : List String
   , borrowed : List String
   , bor : OrdMap.OrdMap String (List Int)
   , known : OrdMap.OrdMap String Known
-  , takes : List (Pair String String)
+  , takenFields : List (Pair String String)
   , reprs : Repr.Reprs
   , sigs : Repr.Sigs
   , flat : Repr.FlatTags
@@ -318,24 +310,22 @@ type CE =
   , ret : Repr.Repr
   }
 
--- (what the code of a definition (`s`) or of a lambda returns)
 retOf : Repr.Sigs -> Maybe Self -> Repr.Repr
 retOf sg (Just s) = Repr.resultIn sg s.key
 retOf sg Nothing = RepV
 
--- (the code of a definition (`s`) or of a lambda of `n` parameters)
 withFrame : Maybe Self -> Int -> CE -> CE
 withFrame s n ce =
   { funs = ce.funs
   , bounce = ce.bounce
   , self = s
-  , lam = n
+  , lamArity = n
   , owned = ce.owned
   , after = ce.after
   , borrowed = ce.borrowed
   , bor = ce.bor
   , known = ce.known
-  , takes = Nil
+  , takenFields = Nil
   , reprs = ce.reprs
   , sigs = ce.sigs
   , flat = ce.flat
@@ -350,13 +340,13 @@ withPath owned after ce =
   { funs = ce.funs
   , bounce = ce.bounce
   , self = ce.self
-  , lam = ce.lam
+  , lamArity = ce.lamArity
   , owned = owned
   , after = after
   , borrowed = ce.borrowed
   , bor = ce.bor
   , known = ce.known
-  , takes = ce.takes
+  , takenFields = ce.takenFields
   , reprs = ce.reprs
   , sigs = ce.sigs
   , flat = ce.flat
@@ -366,19 +356,18 @@ withPath owned after ce =
   , ret = ce.ret
   }
 
--- (the variables lent to this code: it holds no reference to them)
 withBorrowed : List String -> CE -> CE
 withBorrowed bs ce =
   { funs = ce.funs
   , bounce = ce.bounce
   , self = ce.self
-  , lam = ce.lam
+  , lamArity = ce.lamArity
   , owned = ce.owned
   , after = ce.after
   , borrowed = bs
   , bor = ce.bor
   , known = ce.known
-  , takes = ce.takes
+  , takenFields = ce.takenFields
   , reprs = ce.reprs
   , sigs = ce.sigs
   , flat = ce.flat
@@ -393,13 +382,13 @@ withKnown x k ce =
   { funs = ce.funs
   , bounce = ce.bounce
   , self = ce.self
-  , lam = ce.lam
+  , lamArity = ce.lamArity
   , owned = ce.owned
   , after = ce.after
   , borrowed = ce.borrowed
   , bor = ce.bor
   , known = OrdMap.insert ce.known x k
-  , takes = ce.takes
+  , takenFields = ce.takenFields
   , reprs = ce.reprs
   , sigs = ce.sigs
   , flat = ce.flat
@@ -414,13 +403,13 @@ withTakes ts ce =
   { funs = ce.funs
   , bounce = ce.bounce
   , self = ce.self
-  , lam = ce.lam
+  , lamArity = ce.lamArity
   , owned = ce.owned
   , after = ce.after
   , borrowed = ce.borrowed
   , bor = ce.bor
   , known = ce.known
-  , takes = ts
+  , takenFields = ts
   , reprs = ce.reprs
   , sigs = ce.sigs
   , flat = ce.flat
@@ -437,13 +426,13 @@ ceOfFacts facts reprs =
   { funs = facts.arity
   , bounce = facts.bounce
   , self = Nothing
-  , lam = 0
+  , lamArity = 0
   , owned = Nil
   , after = Nil
   , borrowed = Nil
   , bor = facts.lent
   , known = OrdMap.empty
-  , takes = Nil
+  , takenFields = Nil
   , reprs = reprs
   , sigs = facts.workers
   , flat = facts.flat
@@ -647,16 +636,13 @@ unboxedVar ce x = Repr.unboxedIn ce.reprs x
 boxedOnly : CE -> List String -> List String
 boxedOnly ce xs = List.keepIf (\x -> not (unboxedVar ce x)) xs
 
--- (a use of `x`: its reference, or one more if it is wanted after or
--- lent; kept unboxed, its value)
 varUse : CE -> List String -> String -> Value
 varUse ce live x =
   if unboxedVar ce x then RLocal x
   else if List.elem x live || List.elem x ce.borrowed then RDup x
   else RLocal x
 
--- (whether a drop gives anything back: a tag of no fields is a word, a
--- closure holding nothing static)
+-- a tag of no fields is a word; a closure holding nothing is static
 givesBack : Maybe Known -> Bool
 givesBack (Just (KnownTag n)) = n > 0
 givesBack (Just (KnownClo n)) = n > 0
@@ -726,8 +712,6 @@ operandsAs r ce live (rp :: rps) (e :: es) =
   r.valAs ce (List.append (fvList es) live) rp e :: operandsAs r ce live rps es
 operandsAs r ce live _ _ = Nil
 
--- (a call's operand at a borrowed parameter, a variable: lent, not
--- given -- held and wanted after by none, dropped after the call)
 lentVar : CE -> List String -> String -> Operand
 lentVar ce live x =
   if List.elem x live || List.elem x ce.borrowed then Given (RLocal x)
@@ -744,36 +728,29 @@ fieldLentOf : CE -> List String -> Maybe String -> Maybe Int -> Maybe Value
 fieldLentOf ce after (Just x) i = fieldLent ce after x i
 fieldLentOf ce after Nothing i = Nothing
 
--- (at a borrowed parameter, a field of a record that outlives the call
--- -- wanted after it (`after`), or lent to this code -- lent on where it
--- is: not counted, up or down.  Not one that may be flat, not a `V`)
+-- a record that outlives the call (wanted after it, or lent to this code)
+-- lends its field on, not counted
 lentField : CE -> List String -> Imperative.Val -> Maybe Value
 lentField ce after (SProj e l sh t) =
   if Repr.mayBeFlat t then Nothing
   else fieldLentOf ce after (varOfV e) (List.indexWhere (\k -> strEq l k) sh)
 lentField ce after _ = Nothing
 
--- (a variable held: a `V`, not one kept unboxed -- which is boxed where
--- it is an operand, a value)
 heldOfV : CE -> Imperative.Val -> Maybe String
 heldOfV ce (SVar x) = if unboxedVar ce x then Nothing else Just x
 heldOfV ce _ = Nothing
 
--- (an operand that counts no reference: a string literal, static; a tag
--- of no fields, or an integer of a word, held in the word itself.  Lent,
--- nothing is dropped after the call, which so stays last: a cycle's
--- call of itself giving which of its functions to be, a jump)
+-- counts no reference (a static string, a word): given where it would be
+-- lent, nothing is dropped after the call, which so stays last (a jump)
 uncounted : Imperative.Val -> Bool
 uncounted (SStr _) = True
 uncounted (STag _ [] _) = True
 uncounted (SInt n) = 0 - 1152921504606846976 < n && n < 1152921504606846976
 uncounted _ = False
 
--- (a variable lent is wanted through the whole call: lent where it is
--- lent loopAgain later (`lent`, held and dropped after the call by the last
--- that lends it), and counted where it is given too, before or after
--- (`live`) -- the callee may take apart in place what it is given, and
--- read what it is lent)
+-- a variable lent is wanted through the whole call: counted where it is
+-- given too, as the callee may take apart in place what it is given and
+-- read what it is lent
 lentVarOr : RcK
           -> CE
           -> List String
@@ -838,8 +815,6 @@ lentThen : CE -> List Int -> Int -> Imperative.Val -> List String -> List String
 lentThen ce bi i e before =
   if List.elem i bi then consHeld (heldOfV ce e) before else before
 
--- (the `i`th operand, `before` lent before it: wanted after it, lent
--- after it, and given)
 lentAt : RcK
        -> CE
        -> List String
@@ -860,8 +835,6 @@ lentAt r ce live before bi i e es =
     i
     e
 
--- (an operand of a known call, of a parameter its worker takes as `rp`
--- (#39): unboxed, given so; else given or lent, as `lentOne` has it)
 sigOne : RcK
        -> CE
        -> List String
@@ -952,10 +925,6 @@ lamBody r ce xs t fv =
        (withBorrowed Nil (withFrame Nothing (List.length xs) ce)))
     t
 
--- Unboxed where a body starts (#39): a parameter kept unboxed -- of a
--- function, of a lambda, or what a lambda's closure holds -- is given as
--- a `V`, named `box$x`, and unboxed first: consumed, or, lent, looked at.
-
 boxName : String -> String
 boxName x = "box$" ^ x
 
@@ -975,8 +944,7 @@ unboxParam ce lent x =
   then [CLet x (unboxAs lent (Repr.reprOf ce.reprs x) (RLocal (boxName x)))]
   else Nil
 
--- (where a lambda's body starts, its closure given up, what it holds
--- taken: a closure holding nothing is static, nothing to give back)
+-- a closure holding nothing is static: nothing to give up
 selfTaken : List String -> List Statement
 selfTaken fv = if List.null fv then Nil else [CTakeSelf (List.length fv)]
 
@@ -1005,21 +973,10 @@ lamWith r ce live xs t fv =
 lamVal : RcK -> CE -> List String -> List String -> Imperative.Tl -> Value
 lamVal r ce live xs t = lamWith r ce live xs t (freeOf xs t)
 
--- (the primitive a tag built in a kept cell is, while it is made: see
--- `reusing`)
-reusePrim : Prim
-reusePrim = Reuse
-
--- (field `i` of a record, counted, the record not touched: one that may
--- be flat (#39) boxed if it is)
 fieldDup : Bool -> Value -> Int -> Value
 fieldDup True e i = RFieldV e i
 fieldDup False e i = RDupE (RField e i)
 
--- (field `i` of a record of `n` fields, read where it is: of a variable
--- wanted after or lent, or of a definition's value, the field counted and
--- the record not touched; otherwise the record consumed, the field taken
--- over where it was the last reference.  `may`: it may be flat)
 fieldIn : RcK
         -> CE
         -> List String
@@ -1030,11 +987,13 @@ fieldIn : RcK
         -> Maybe String
         -> Maybe String
         -> Value
-fieldIn r ce live e i n may (Just x) g =
-  if List.elem x live || List.elem x ce.borrowed then fieldDup may (RLocal x) i
+fieldIn r ce live e i n mayBeFlat (Just x) g =
+  if List.elem x live || List.elem x ce.borrowed
+  then fieldDup mayBeFlat (RLocal x) i
   else RGetN (RLocal x) i n
-fieldIn r ce live e i n may Nothing (Just g) = fieldDup may (RGetRaw g) i
-fieldIn r ce live e i n may Nothing Nothing = RGetN (r.val ce live e) i n
+fieldIn r ce live e i n mayBeFlat Nothing (Just g) =
+  fieldDup mayBeFlat (RGetRaw g) i
+fieldIn r ce live e i n mayBeFlat Nothing Nothing = RGetN (r.val ce live e) i n
 
 fieldAt : RcK
         -> CE
@@ -1044,10 +1003,9 @@ fieldAt : RcK
         -> Int
         -> Bool
         -> Value
-fieldAt r ce live e i n may =
-  fieldIn r ce live e i n may (varOfV e) (globalOfV e)
+fieldAt r ce live e i n mayBeFlat =
+  fieldIn r ce live e i n mayBeFlat (varOfV e) (globalOfV e)
 
--- (... a number of the repr `rp`, flat or not: see `fieldIn`)
 fieldNum : RcK
          -> CE
          -> List String
@@ -1066,17 +1024,13 @@ fieldNum r ce live e rp su i n Nothing (Just g) = RFieldU rp su (RGetRaw g) i
 fieldNum r ce live e rp su i n Nothing Nothing =
   RGetNU rp su (r.val ce live e) i n
 
--- (field `i` of a record of the shape `sh` flat in every record of it:
--- see `Facts.sureRecs`)
-sureField : CE -> List String -> Maybe Int -> Bool
-sureField ce sh (Just i) =
+flatInEveryRecord : CE -> List String -> Maybe Int -> Bool
+flatInEveryRecord ce sh (Just i) =
   List.elem
     i
     (fromMaybe Nil (OrdMap.lookup ce.sureRecs (Repr.shapeKey sh)))
-sureField ce sh Nothing = False
+flatInEveryRecord ce sh Nothing = False
 
--- (the field taken out of its record, if this operand takes it and the
--- record is wanted after it: see `takesFor`)
 takeVarIn : List (Pair String String)
           -> List String
           -> Maybe String
@@ -1106,8 +1060,8 @@ fieldOr : RcK
         -> Bool
         -> Maybe Value
         -> Value
-fieldOr r ce live e i n may (Just t) = t
-fieldOr r ce live e i n may Nothing = fieldAt r ce live e i n may
+fieldOr r ce live e i n mayBeFlat (Just t) = t
+fieldOr r ce live e i n mayBeFlat Nothing = fieldAt r ce live e i n mayBeFlat
 
 -- | a field, a `V`: at its place, where the record's shape is known; else
 -- | looked for by its label
@@ -1121,17 +1075,13 @@ projAt : RcK
        -> Maybe Int
        -> Value
 projAt r ce live e l t n (Just i) =
-  fieldOr r ce live e i n (Repr.mayBeFlat t) (takeIn ce.takes live e l i)
+  fieldOr r ce live e i n (Repr.mayBeFlat t) (takeIn ce.takenFields live e l i)
 projAt r ce live e l t n Nothing = RGetLabel (r.val ce live e) l
 
--- Records updated: a record built of the same shape as one it reads
--- fields of at their own places, `{ a = x, b = r.b, c = r.c }`, the one
--- read (`r`) held and given up there, is built in `r`'s cell where that
--- is `r`'s last reference: the fields kept where they are, the others
--- computed first -- `r` wanted by them still -- and stored in it.
+-- Records updated: `{ a = x, b = r.b, c = r.c }` is built in `r`'s cell
+-- where that is `r`'s last reference, the fields kept where they are and
+-- the others computed first, while `r` is still wanted by them.
 
--- (a field read from a record's at its own place, that record's shape
--- `ls`, the one being built: the record read)
 keptFrom : List String -> Pair String Imperative.Val -> Maybe String
 keptFrom ls (MkPair l (SProj e l2 sh _)) =
   if strEq l l2 && ls == sh then varOfV e else Nothing
@@ -1140,8 +1090,6 @@ keptFrom ls _ = Nothing
 isKeptFrom : List String -> String -> Pair String Imperative.Val -> Bool
 isKeptFrom ls x f = keptFrom ls f == Just x
 
--- (the first record a field is kept from that this code holds and gives
--- up here: wanted by nothing after, nor lent)
 updatedIn : CE
           -> List String
           -> List String
@@ -1161,7 +1109,6 @@ keepBits : List Bool -> Int
 keepBits [] = 0
 keepBits (b :: bs) = (if b then 1 else 0) + 2 * keepBits bs
 
--- (the fields not kept from `x`, each with its place)
 changedOf : List String
           -> String
           -> List (Pair String Imperative.Val)
@@ -1176,10 +1123,6 @@ changedOf ls x fs =
           fs
           (List.range 0 (List.length fs - 1))))
 
--- Flat fields (#39): a field is stored as `Repr.slotRepr` says of its
--- type, flat (its bits, `RWord`) or a `V`, and the record built says
--- which are flat; one updated keeps the bits of the fields kept.
-
 tyAt : Int -> List IR.FieldTy -> IR.FieldTy
 tyAt i [] = FtOther
 tyAt i (t :: ts) = if i <= 0 then t else tyAt (i - 1) ts
@@ -1187,7 +1130,6 @@ tyAt i (t :: ts) = if i <= 0 then t else tyAt (i - 1) ts
 slotAt : List IR.FieldTy -> Int -> Repr.Repr
 slotAt ts i = Repr.slotRepr i (tyAt i ts)
 
--- (a field's value, as it is stored: its bits, if flat)
 wordOf : Repr.Repr -> Value -> Value
 wordOf RepV v = v
 wordOf rp v = RWord rp v
@@ -1201,7 +1143,6 @@ storedAs : RcK
 storedAs r ce live rps vs =
   List.zipWith wordOf rps (operandsAs r ce live rps vs)
 
--- (the bits a tag's flat fields are said by, of how they are stored)
 slotBits : List Repr.Repr -> Int
 slotBits rps = Repr.flatBits (List.zip (List.range 0 (List.length rps - 1)) rps)
 
@@ -1251,7 +1192,7 @@ updateVal r ce live fs ts x changed =
           (List.map (\p -> slotAt ts (fst p)) changed)
           (List.map snd changed)))
     (List.all
-       (\p -> sureField ce (List.map fst fs) (Just (fst p)))
+       (\p -> flatInEveryRecord ce (List.map fst fs) (Just (fst p)))
        changed)
 
 -- | a record built: in the cell of the one it is updated from, if any
@@ -1278,11 +1219,8 @@ recordVal r ce live fs ts Nothing =
        (List.map (slotAt ts) (List.range 0 (List.length fs - 1)))
        (List.map snd fs))
 
--- (the bits of the fields there already, of a tag `t` built in the cell
--- `ru`: each its own field, read from the cell at its place and given
--- back there, as it was -- in a cell of a tag of no flat field)
-sameBits : CE -> Imperative.Val -> String -> List Value -> Int
-sameBits ce (SVar ru) t es = case OrdMap.lookup ce.known ru of
+unchangedFieldBits : CE -> Imperative.Val -> String -> List Value -> Int
+unchangedFieldBits ce (SVar ru) t es = case OrdMap.lookup ce.known ru of
   Just (KnownCell _ t0 vs) ->
     if strEq t t0 && List.length vs == List.length es
     then keepBits
@@ -1294,11 +1232,8 @@ sameBits ce (SVar ru) t es = case OrdMap.lookup ce.known ru of
            es)
     else 0
   _ -> 0
-sameBits ce ru t es = 0
+unchangedFieldBits ce ru t es = 0
 
--- (a record built of the shape of `x`, which it reads before (see
--- "Records rebuilt"): in its cell, where this code holds it and gives it
--- up here; else as any record is)
 rebuiltFrom : CE
             -> List String
             -> String
@@ -1322,12 +1257,10 @@ reuseVal r ce live [ru, STag t argv ts] =
     (r.val ce (List.append (fvList argv) live) ru)
     t
     flat
-    (if flat == 0 then sameBits ce ru t es else 0)
+    (if flat == 0 then unchangedFieldBits ce ru t es else 0)
     es
 reuseVal r ce live _ = RInt 0
 
--- (the repr an array's element comes as: a variable as it is kept, a
--- primitive done unboxed as it gives, a number's literal as its number)
 elementRepr : CE -> Imperative.Val -> Repr.Repr
 elementRepr ce (SFixed w _) = RepFix w
 elementRepr ce (SFloat _) = RepF64
@@ -1336,7 +1269,6 @@ elementRepr ce (SVar x) = Repr.reprOf ce.reprs x
 elementRepr ce (SPrim p _) = Repr.resultRepr p
 elementRepr ce v = RepV
 
--- (the element, at `e`, as `rp`; the others `V`s)
 elementReprs : Int -> Repr.Repr -> List Imperative.Val -> List Repr.Repr
 elementReprs e rp vs =
   List.map
@@ -1399,13 +1331,7 @@ valueRc r ce live (SPrimFn p) = RPrimFn p
 valueRc r ce live (SPrim p argv) = primVal r ce live p argv (Repr.elementAt p)
 valueRc r ce live (SLam xs (MkBlock t)) = lamVal r ce live xs t
 
--- Boxes (#39): a value is made as it comes -- a variable as it is kept,
--- a primitive done unboxed (`Repr.primShape`) as it gives, anything else
--- a `V` -- and boxed or unboxed where another repr is wanted; a literal
--- is made as it is wanted.
-
--- (unboxed, a `V` consumed; one whose reference was taken just to be
--- given up, looked at instead)
+-- a reference taken only to be given up is looked at instead
 unboxOf : Repr.Repr -> Value -> Value
 unboxOf rp (RDup x) = RPeek rp (RLocal x)
 unboxOf rp (RDupE e) = RPeek rp e
@@ -1420,11 +1346,10 @@ coerce from to v =
   else if Repr.isBoxed from then unboxOf to v
   else unboxOf to (RBox from v)
 
--- (the repr a value comes as)
-naturalOf : CE -> Imperative.Val -> Repr.Repr
-naturalOf ce (SVar x) = Repr.reprOf ce.reprs x
-naturalOf ce (SPrim p _) = Repr.resultRepr p
-naturalOf ce v = RepV
+naturalRepr : CE -> Imperative.Val -> Repr.Repr
+naturalRepr ce (SVar x) = Repr.reprOf ce.reprs x
+naturalRepr ce (SPrim p _) = Repr.resultRepr p
+naturalRepr ce v = RepV
 
 isRepFix : Fixed.Fixed -> Repr.Repr -> Bool
 isRepFix w rp = Repr.reprEq (RepFix w) rp
@@ -1497,16 +1422,17 @@ valueAsRc r ce live want (SProj e l sh t) =
     want
     (SProj e l sh t)
     e
-    (sureField ce sh (List.indexWhere (\k -> strEq l k) sh))
+    (flatInEveryRecord ce sh (List.indexWhere (\k -> strEq l k) sh))
     (List.length sh)
     (List.indexWhere (\k -> strEq l k) sh)
     (Repr.readRepr (List.indexWhere (\k -> strEq l k) sh) t)
 valueAsRc r ce live want (SStr s) = strAs want s
-valueAsRc r ce live want v = coerce (naturalOf ce v) want (valueRc r ce live v)
+valueAsRc r ce live want v =
+  coerce (naturalRepr ce v) want (valueRc r ce live v)
 
--- (a condition's code: what is held lent to it -- see `Cond`)
-lentTo : CE -> CE
-lentTo ce = withTakes Nil (withBorrowed (List.append ce.owned ce.borrowed) ce)
+lendingAllHeld : CE -> CE
+lendingAllHeld ce =
+  withTakes Nil (withBorrowed (List.append ce.owned ce.borrowed) ce)
 
 relWith : RcK
         -> CE
@@ -1523,7 +1449,7 @@ relWith r ce live p args Nothing = CondRel p (operandsRc r ce live args)
 relTest : RcK -> CE -> List String -> Prim -> List Imperative.Val -> Test
 relTest r ce live p args = relWith r ce live p args (Repr.primShape p)
 
--- | a condition, its operands lent (`ce` as `lentTo` makes it); a name
+-- | a condition, its operands lent (`ce` as `lendingAllHeld` makes it); a name
 -- | bound in it lent to what follows in it, dropped after
 condRc : RcK -> CE -> Imperative.Cond -> Test
 condRc r ce PTrue = CondTrue
@@ -1539,7 +1465,6 @@ condRc r ce (PLet x o c) =
     (condRc r (withBorrowed (x :: ce.borrowed) ce) c)
     (List.map (\y -> MkDrop y Nothing) (boxedOnly ce [x]))
 
--- (a step not last, as a `V`)
 compV : RcK -> CE -> List String -> Imperative.Comp -> Value
 compV r ce live (OApply f argv) = case operandsRc r ce live (f :: argv) of
   fv :: vs -> RApply fv vs
@@ -1553,7 +1478,7 @@ compV r ce live (OCall g argv) =
 compV r ce live (OPrim p argv) = RPrim p (operandsRc r ce live argv)
 compV r ce live (OSimple v) = r.val ce live v
 compV r ce live OAbandon = RAbandon
-compV r ce live (OBool c) = RBool (condRc r (lentTo ce) c)
+compV r ce live (OBool c) = RBool (condRc r (lendingAllHeld ce) c)
 
 -- | a step not last: its value, through any bounces, as the repr wanted
 compRc : RcK -> CE -> List String -> Repr.Repr -> Imperative.Comp -> Value
@@ -1595,23 +1520,19 @@ agreesWith : Maybe Self -> Maybe Int -> Int -> Bool
 agreesWith (Just s) m n = List.length s.params == n && Facts.arityIs n m
 agreesWith Nothing m n = False
 
--- (whether two functions' workers, if any, are of one signature)
-sameSigs : Maybe Repr.Sig -> Maybe Repr.Sig -> Bool
-sameSigs (Just a) (Just b) = Repr.sigEq a b
-sameSigs Nothing Nothing = True
-sameSigs a b = False
+sameWorkerSigs : Maybe Repr.Sig -> Maybe Repr.Sig -> Bool
+sameWorkerSigs (Just a) (Just b) = Repr.sigEq a b
+sameWorkerSigs Nothing Nothing = True
+sameWorkerSigs a b = False
 
 sameAs : CE -> Maybe Self -> String -> Bool
 sameAs ce (Just s) g =
-  sameSigs (Repr.sigIn ce.sigs s.key) (Repr.sigIn ce.sigs g)
+  sameWorkerSigs (Repr.sigIn ce.sigs s.key) (Repr.sigIn ce.sigs g)
 sameAs ce Nothing g = False
 
--- (a call last of `g`, from a definition taking as many parameters as
--- `g` does, and taking and giving them as `g` does (#39,
--- heff.compile.worker): their C functions' types the same, the call a
--- jump)
-agrees : CE -> String -> List Imperative.Val -> Bool
-agrees ce g argv =
+-- a call last is a jump where the C functions' types are the same (#39)
+jumpable : CE -> String -> List Imperative.Val -> Bool
+jumpable ce g argv =
   agreesWith ce.self (OrdMap.lookup ce.funs g) (List.length argv)
   && sameAs ce ce.self g
 
@@ -1620,23 +1541,22 @@ agrees ce g argv =
 roomFor : Int
 roomFor = 4
 
--- (a call last of an unknown function, from a lambda: taking at least as
--- many arguments, they are put where the lambda's were (`CInPlace`);
--- fewer, of no more than fit in `heff_room`, put there (`CRoomed`).
--- Anything else, as any call last of an unknown function: `CTail`)
+-- `n` arguments fit where the lambda's `ce.lamArity` were, or in `heff_room`
 applyLast : CE -> Int -> List Value -> List Statement
 applyLast ce n (f :: vs) =
-  [ (if 0 < n && n <= ce.lam then CInPlace f vs
-     else if 0 < ce.lam && n <= roomFor then CRoomed f vs
+  [ (if 0 < n && n <= ce.lamArity then CInPlace f vs
+     else if 0 < ce.lamArity && n <= roomFor then CRoomed f vs
      else CTail f vs)
   ]
 applyLast ce n [] = [CReturn RAbandon]
 
--- (the scrutinee, a variable held, given up on an arm that does not want
--- it and has fields: `fb` what the arm wants)
-takenFv : CE -> Maybe String -> List String -> List String -> Maybe String
-takenFv ce Nothing vs fb = Nothing
-takenFv ce (Just x) vs fb =
+givenUpScrutinee : CE
+                 -> Maybe String
+                 -> List String
+                 -> List String
+                 -> Maybe String
+givenUpScrutinee ce Nothing vs fb = Nothing
+givenUpScrutinee ce (Just x) vs fb =
   if not (List.null vs)
      && List.length vs <= 60
      && not (List.elem x fb)
@@ -1652,7 +1572,6 @@ isJust : Maybe String -> Bool
 isJust (Just _) = True
 isJust Nothing = False
 
--- (the fields an arm holds a reference to: those it wants, unless lent)
 fieldsHeld : Bool -> List String -> List String -> List String
 fieldsHeld True vs fb = Nil
 fieldsHeld False vs fb = List.keepIf (\v -> List.elem v fb) vs
@@ -1672,11 +1591,9 @@ fieldMask used i [] = 0
 fieldMask used i (v :: vs) =
   (if List.elem v used then pow2 i else 0) + fieldMask used (i + 1) vs
 
--- Fields that may be flat (#64): a field of a tag that any tag of it is
--- built with flat (`ce.flat`) is read as the tag holds it, as its
--- variable is kept (heff.compile.repr leaves it unpinned): a number, or a
--- `V` of its own -- counted, a box if it is flat -- held by the arm, not
--- lent nor kept in the tag's mask (whose drop skips a flat field).
+-- A field that may be flat (#64) is read as its variable is kept, held by
+-- the arm, never lent nor in the tag's mask: the mask's drop skips flat
+-- fields.
 
 without : List String -> List String -> List String
 without xs ys = List.keepIf (\x -> not (List.elem x ys)) xs
@@ -1693,9 +1610,8 @@ type Reads =
   , sure : List Int
   }
 
--- (those of the wanted `ws` that may be flat, of the places `ps`)
-flatOnes : CE -> List Int -> List (Pair String Int) -> List FlatRead
-flatOnes ce ps ws =
+wantedMayBeFlat : CE -> List Int -> List (Pair String Int) -> List FlatRead
+wantedMayBeFlat ce ps ws =
   List.map
     (\p -> MkPair (fst p) (MkPair (snd p) (Repr.reprOf ce.reprs (fst p))))
     (List.keepIf (\p -> List.elem (snd p) ps) ws)
@@ -1716,7 +1632,7 @@ readsWith : CE
           -> List (Pair String Int)
           -> Maybe (List Int)
           -> Reads
-readsWith ce su ws (Just ps) = readsFrom su ws (flatOnes ce ps ws)
+readsWith ce su ws (Just ps) = readsFrom su ws (wantedMayBeFlat ce ps ws)
 readsWith ce su ws Nothing =
   { plain = ws
   , flats = Nil
@@ -1735,17 +1651,13 @@ readsOf ce t ws =
     ws
     (OrdMap.lookup ce.flat t)
 
--- (the fields an arm holds a reference to: those it wants, unless lent;
--- those of them read counted, always)
-heldOf : Bool -> List String -> List String -> List String -> List String
-heldOf True vs fb counted = counted
-heldOf False vs fb counted = fieldsHeld False vs fb
+armFieldsHeld : Bool -> List String -> List String -> List String -> List String
+armFieldsHeld True vs fb counted = counted
+armFieldsHeld False vs fb counted = fieldsHeld False vs fb
 
 inMask : Int -> Int -> Bool
 inMask mask i = (mask / pow2 i) % 2 == 1
 
--- (what is known of the fields not in the mask, of `n`: whether the tag
--- may have flat fields, the places of those it surely has)
 flatnessOf : Bool -> List Int -> Int -> Int -> Flatness
 flatnessOf False su mask n = FlatNone
 flatnessOf True su mask n =
@@ -1755,8 +1667,6 @@ flatnessOf True su mask n =
   then FlatAll
   else FlatSome
 
--- (what an arm does with the scrutinee it gives up (`taken`): its cell
--- kept (`ru`), or given up at once; the fields it wants kept)
 takeOf : Bool
        -> List Int
        -> Maybe String
@@ -1777,11 +1687,9 @@ takeOf fl su Nothing (Just _) vs used =
     (List.length vs)
 takeOf fl su Nothing Nothing vs used = TakeNone
 
--- An arm whose scrutinee is given up keeps its cell where the arm builds
--- a tag of its size: the first such tag built on each path (in a binding
--- before what follows it, an operand of a call or of a tag before the
--- operands after it, each arm of a match), not in a lambda, is built in
--- the cell (`$reuse`, `reuseVal`).
+-- Reuse: an arm whose scrutinee is given up builds the first tag of its
+-- size on each path, outside lambdas, in the scrutinee's cell (`$reuse`,
+-- `reuseVal`).
 
 argDone : List Imperative.Val
         -> Pair Bool Imperative.Val
@@ -1792,15 +1700,13 @@ argDone done (MkPair b e) = MkPair b (List.append done [e])
 -- | (`tag`), or any (`""`)
 type Want = { n : Int, tag : String }
 
--- (a tag built that may be built in the kept cell: not a tuple, which
--- is no cell, heff.compile.cpr)
-fits : Want -> String -> List Imperative.Val -> Bool
-fits w t argv =
+-- a tuple is no cell (heff.compile.cpr)
+fitsCell : Want -> String -> List Imperative.Val -> Bool
+fitsCell w t argv =
   List.length argv == w.n
   && (strEq w.tag "" || strEq w.tag t)
   && not (IR.isTupleTag t)
 
--- (operands, the first that builds a tag of `n` fields in the kept cell)
 reuseArgs : (Imperative.Val -> Pair Bool Imperative.Val)
           -> List Imperative.Val
           -> Pair Bool (List Imperative.Val)
@@ -1818,7 +1724,6 @@ withTag : String
         -> Pair Bool Imperative.Val
 withTag t ts (MkPair b argv) = MkPair b (STag t argv ts)
 
--- (a tag built in another cell already, its operands searched)
 claimedWith : Prim
             -> Imperative.Val
             -> String
@@ -1828,15 +1733,14 @@ claimedWith : Prim
 claimedWith p cell t ts (MkPair b argv) =
   MkPair b (SPrim p [cell, STag t argv ts])
 
--- (a tag of `n` fields, built in the cell; or one of its operands -- of
--- a tag built in another arm's cell too, as a rotation's two nodes are,
--- each in the cell of a node it took apart)
+-- a tag built in another cell is searched too: a rotation builds two
+-- nodes, each in the cell of one it took apart
 reuseV : String -> Want -> Imperative.Val -> Pair Bool Imperative.Val
 reuseV ru n (STag t argv ts) =
-  if fits n t argv
+  if fitsCell n t argv
   then MkPair
       True
-      (SPrim reusePrim [SVar ru, STag t argv ts])
+      (SPrim Reuse [SVar ru, STag t argv ts])
   else withTag t ts (reuseArgs (\v -> reuseV ru n v) argv)
 reuseV ru n (SPrim Reuse [cell, STag t argv ts]) =
   claimedWith Reuse cell t ts (reuseArgs (\v -> reuseV ru n v) argv)
@@ -1874,9 +1778,8 @@ armFound : {a : Type}
          -> Pair Bool (Imperative.Arm a)
 armFound t vs (MkPair b x) = MkPair b (MkArm t vs x)
 
--- (the arms searched, each once -- not once for whether it builds one
--- and loopAgain for what it is then, which is twice as much at each match
--- nested in an arm: as much as two to the depth)
+-- each arm is searched once: whether it builds one, then what, would cost
+-- two to the depth of nested matches
 armsFound : {a : Type}
           -> List (Pair Bool (Imperative.Arm a))
           -> Pair Bool (List (Imperative.Arm a))
@@ -1910,8 +1813,6 @@ tlArms : ReuseK
        -> Pair Bool (List (Imperative.Arm Imperative.Tl))
 tlArms r ru n arms = armsFound (List.map (tlArmOne r ru n) arms)
 
--- (a statement that builds one, and what follows it unsearched; else the
--- statement and what follows searched)
 stThen : ReuseK
        -> String
        -> Want
@@ -1969,7 +1870,6 @@ reuseArm ru n (ATail t) = case reuseK.tl ru n t of
 reuseArm ru n (ASts ss) = case reuseK.sts ru n ss of
   MkPair b ss2 -> MkPair b (ASts ss2)
 
--- (... else where it builds any tag of its size)
 reusedAny : String
           -> Int
           -> ArmBody
@@ -1980,14 +1880,10 @@ reusedAny ru n b (MkPair False _) = case reuseArm ru { n = n, tag = "" } b of
   MkPair True b2 -> MkPair (Just ru) b2
   MkPair False _ -> MkPair Nothing b
 
--- A way through an arm whose scrutinee is given up that builds no tag of
--- its size, but calls a function with a copy given a cell of it
--- (heff.compile.tokens), calls the copy, given the cell: the first such
--- call on the way.  A function's copy builds the first tag of the size
--- on each way through it in the cell it is given (`tokenFun`).
+-- Tokens (#117, heff.compile.tokens): a way through the arm that builds no
+-- tag of its size gives the cell to its first call of a function with a
+-- copy taking one (`tokenFun`).
 
--- (a call of a function with a copy given a cell of `n` fields: the copy
--- called, given the cell `ru`)
 tokenOp : Facts.Tokens
         -> String
         -> Int
@@ -1999,9 +1895,8 @@ tokenOp tk ru n (OCall g argv) =
   else MkPair False (OCall g argv)
 tokenOp tk ru n o = MkPair False o
 
--- (whether the cell is built in there already)
-cellIn : String -> List Imperative.Part -> Bool
-cellIn ru ps = Imperative.namedIn ru ps
+cellBuiltIn : String -> List Imperative.Part -> Bool
+cellBuiltIn ru ps = Imperative.namedIn ru ps
 
 -- | the walk, knotted, of what does not build in the cell at all: each
 -- | way's first call given it -- statements (then what follows where
@@ -2077,22 +1972,20 @@ tokenK tk ru n =
   , tl = \t -> tokenTl (tokenK tk ru n) tk ru n t
   }
 
--- (what is last, where the cell may be built in already: where it is
--- not at all, its ways' first calls given it; else, of each way it
--- parts into, the same -- never a call on a way that builds in it after)
+-- never a call on a way that builds in the cell after it
 tokenRound : Facts.Tokens
            -> String
            -> Int
            -> Imperative.Tl
            -> Pair Bool Imperative.Tl
 tokenRound tk ru n (TIf c a b) =
-  if not (cellIn ru (Imperative.tailParts (TIf c a b)))
+  if not (cellBuiltIn ru (Imperative.tailParts (TIf c a b)))
   then (tokenK tk ru n).tl (TIf c a b)
   else let ra : Pair Bool Imperative.Tl = tokenRound tk ru n a
        in let rb : Pair Bool Imperative.Tl = tokenRound tk ru n b
        in MkPair (fst ra || fst rb) (TIf c (snd ra) (snd rb))
 tokenRound tk ru n (TCase v arms) =
-  if not (cellIn ru (Imperative.tailParts (TCase v arms)))
+  if not (cellBuiltIn ru (Imperative.tailParts (TCase v arms)))
   then (tokenK tk ru n).tl (TCase v arms)
   else let rs : List (Pair Bool (Imperative.Arm Imperative.Tl)) =
          List.map
@@ -2101,24 +1994,24 @@ tokenRound tk ru n (TCase v arms) =
            arms
        in MkPair (List.any fst rs) (TCase v (List.map snd rs))
 tokenRound tk ru n (TSeq ss t) =
-  if not (cellIn ru (Imperative.tailParts (TSeq ss t)))
+  if not (cellBuiltIn ru (Imperative.tailParts (TSeq ss t)))
   then (tokenK tk ru n).tl (TSeq ss t)
-  else if cellIn ru (Imperative.stmtsParts ss) then MkPair False (TSeq ss t)
+  else if cellBuiltIn ru (Imperative.stmtsParts ss)
+  then MkPair False (TSeq ss t)
   else let rt : Pair Bool Imperative.Tl = tokenRound tk ru n t
        in MkPair (fst rt) (TSeq ss (snd rt))
 tokenRound tk ru n t =
-  if cellIn ru (Imperative.tailParts t) then MkPair False t
+  if cellBuiltIn ru (Imperative.tailParts t) then MkPair False t
   else (tokenK tk ru n).tl t
 
 tokenArm : Facts.Tokens -> String -> Int -> ArmBody -> Pair Bool ArmBody
 tokenArm tk ru n (ATail t) = case tokenRound tk ru n t of
   MkPair b t2 -> MkPair b (ATail t2)
 tokenArm tk ru n (ASts ss) =
-  if cellIn ru (Imperative.stmtsParts ss) then MkPair False (ASts ss)
+  if cellBuiltIn ru (Imperative.stmtsParts ss) then MkPair False (ASts ss)
   else case (tokenK tk ru n).sts ss of
     MkPair b ss2 -> MkPair b (ASts ss2)
 
--- (... and where it builds none, given to a function called)
 tokensGiven : Facts.Tokens
             -> String
             -> Int
@@ -2128,12 +2021,9 @@ tokensGiven tk ru n (MkPair m b) = case tokenArm tk ru n b of
   MkPair True b2 -> MkPair (Just ru) b2
   MkPair False _ -> MkPair m b
 
--- (an arm whose scrutinee is given up: its cell kept, `ru`, where the
--- arm builds a tag of its own tag -- a list's cell for the cell it
--- rebuilds, not for another tag of its size built before it, in a
--- match whose arms each rebuild their own -- else, if it builds none, of
--- its size: the body, so built; a tuple, heff.compile.cpr's, is no cell
--- to keep)
+-- a cell is kept first for the arm's own tag: in a match whose arms each
+-- rebuild their own, a list's cell then serves the cell it rebuilds, not
+-- another tag of its size built before it
 reusing : Facts.Tokens
         -> Maybe String
         -> String
@@ -2153,17 +2043,14 @@ reusing tk (Just x) t vs b =
          b
          (reuseArm ("ru$" ^ x ^ "$" ^ t) { n = List.length vs, tag = t } b))
 
--- (in an arm, the scrutinee held: known to be a tag of the arm's size)
-knowing : Maybe String -> Int -> CE -> CE
-knowing Nothing n ce = ce
-knowing (Just x) n ce = withKnown x (KnownTag n) ce
+knowingScrutinee : Maybe String -> Int -> CE -> CE
+knowingScrutinee Nothing n ce = ce
+knowingScrutinee (Just x) n ce = withKnown x (KnownTag n) ce
 
--- (in an arm, the cell kept: known to be one for a tag of its size)
 knowCell : Maybe String -> String -> List String -> Int -> CE -> CE
 knowCell Nothing t vs n ce = ce
 knowCell (Just ru) t vs n ce = withKnown ru (KnownCell n t vs) ce
 
--- (an arm, reading the fields it wants as `rd` says)
 armRead : RcK
         -> CE
         -> Maybe String
@@ -2189,7 +2076,7 @@ armRead r ce taken lent t vs fb leaves rd (MkPair ru b2) =
           (List.keepIf
              (\v -> not (List.elem v (maybeList taken)))
              (deadIn
-                (List.append ce.owned (heldOf lent vs fb rd.counted))
+                (List.append ce.owned (armFieldsHeld lent vs fb rd.counted))
                 (List.append fb ce.after))))
        (armBodyRc
           r
@@ -2197,7 +2084,9 @@ armRead r ce taken lent t vs fb leaves rd (MkPair ru b2) =
              (deadKept
                 (List.append
                    ce.owned
-                   (List.append (heldOf lent vs fb rd.counted) (maybeList ru)))
+                   (List.append
+                      (armFieldsHeld lent vs fb rd.counted)
+                      (maybeList ru)))
                 (List.append (List.append fb (maybeList ru)) ce.after))
              ce.after
              (withBorrowed
@@ -2212,10 +2101,8 @@ armRead r ce taken lent t vs fb leaves rd (MkPair ru b2) =
           b2))
     leaves
 
--- (an arm: the fields it wants, a reference to each; what is held and
--- not wanted on it, dropped.  The scrutinee held and not wanted on it is
--- given up at once: its last reference, its shell freed and the fields
--- not wanted dropped -- no field counted up and then down)
+-- a scrutinee held and not wanted in the arm is given up at once, its
+-- shell freed and the fields not wanted dropped: none counted up then down
 armKept : RcK
         -> CE
         -> Maybe String
@@ -2251,7 +2138,7 @@ armFb : RcK
       -> List String
       -> CaseArm
 armFb r ce held lent t vs b fb =
-  armTaken r ce lent t vs b fb (takenFv ce held vs fb)
+  armTaken r ce lent t vs b fb (givenUpScrutinee ce held vs fb)
 
 armOf : RcK
       -> CE
@@ -2263,10 +2150,17 @@ armOf : RcK
       -> CaseArm
 armOf r ce0 held lent t vs b =
   if strEq t IR.defaultTag
-  -- (the default: what the scrutinee is is not known, and it is not
-  -- taken apart -- held and not wanted, dropped as any variable is)
+  -- the default arm does not know the scrutinee's tag: not taken apart
   then armFb r ce0 Nothing lent t vs b (fvArm b)
-  else armFb r (knowing held (List.length vs) ce0) held lent t vs b (fvArm b)
+  else armFb
+      r
+      (knowingScrutinee held (List.length vs) ce0)
+      held
+      lent
+      t
+      vs
+      b
+      (fvArm b)
 
 heldVar : CE -> Imperative.Val -> Maybe String
 heldVar ce (SVar x) = if List.elem x ce.owned then Just x else Nothing
@@ -2276,7 +2170,6 @@ lentScrut : CE -> Imperative.Val -> Bool
 lentScrut ce (SVar x) = List.elem x ce.borrowed
 lentScrut ce _ = False
 
--- (what a match looks at: looked at, not consumed)
 scrutineeRc : RcK -> CE -> Imperative.Val -> Value
 scrutineeRc r ce (SVar x) = RLocal x
 scrutineeRc r ce (SGlobal g) =
@@ -2333,13 +2226,6 @@ knownLet : String -> Maybe Known -> CE -> CE
 knownLet x Nothing ce = ce
 knownLet x (Just k) ce = withKnown x k ce
 
--- A comparison whose Bool is only looked at -- `if`, `&&`, `||` and an
--- equation matching a Bool, a test whose condition (heff.compile.imperative's
--- `Pred`) is the comparison -- is tested where it is (`CIf`): no Bool
--- made, nor taken apart loopAgain.
-
--- (an arm of a condition: what is held and wanted neither by it nor
--- after it dropped first, as a match's arm drops it)
 condArm : RcK -> CE -> ArmBody -> List Statement
 condArm r ce b =
   List.append
@@ -2352,8 +2238,6 @@ condArm r ce b =
           ce)
        b)
 
--- (`fa` what the comparison wants, `wb` what its arms and what comes
--- after want: the comparison's operands, then the test, then each arm)
 condWith : RcK
          -> CE
          -> Prim
@@ -2363,18 +2247,21 @@ condWith : RcK
          -> List String
          -> List String
          -> List Statement
-condWith r ce p args yes no fa wb =
+condWith r ce p args yes no stepWants restWants =
   List.append
-    (dropsIn ce (deadIn ce.owned (List.append fa wb)))
+    (dropsIn ce (deadIn ce.owned (List.append stepWants restWants)))
     [ CIf
       (relTest
          r
-         (withPath (deadKept ce.owned (List.append fa wb)) wb ce)
-         wb
+         (withPath
+            (deadKept ce.owned (List.append stepWants restWants))
+            restWants
+            ce)
+         restWants
          p
          args)
-      (condArm r (withPath (deadKept ce.owned wb) ce.after ce) yes)
-      (condArm r (withPath (deadKept ce.owned wb) ce.after ce) no)
+      (condArm r (withPath (deadKept ce.owned restWants) ce.after ce) yes)
+      (condArm r (withPath (deadKept ce.owned restWants) ce.after ce) no)
     ]
 
 condOf : RcK
@@ -2395,9 +2282,6 @@ condOf r ce p args yes no =
     (fvList args)
     (List.append (List.append (fvArm yes) (fvArm no)) ce.after)
 
--- (a condition of more than a comparison: its operands lent, what it
--- wants still held on each arm, dropped there if the arm does not want
--- it)
 condTestWith : RcK
              -> CE
              -> Imperative.Cond
@@ -2409,7 +2293,10 @@ condTestWith r ce c yes no wanted =
   List.append
     (dropsIn ce (deadIn ce.owned wanted))
     [ CIf
-      (condRc r (lentTo (withPath (deadKept ce.owned wanted) wanted ce)) c)
+      (condRc
+         r
+         (lendingAllHeld (withPath (deadKept ce.owned wanted) wanted ce))
+         c)
       (condArm r (withPath (deadKept ce.owned wanted) ce.after ce) yes)
       (condArm r (withPath (deadKept ce.owned wanted) ce.after ce) no)
     ]
@@ -2426,22 +2313,14 @@ condTest r ce c yes no =
        (freeIn Nil [ICond c])
        (List.append (List.append (fvArm yes) (fvArm no)) ce.after))
 
--- (after a `Bool` made of a condition: what it was lent, held and not
--- wanted after, dropped)
-boolDone : CE -> Imperative.Comp -> List Statement
-boolDone ce (OBool _) = dropsIn ce (deadIn ce.owned ce.after)
-boolDone ce o = Nil
+dropsAfterBool : CE -> Imperative.Comp -> List Statement
+dropsAfterBool ce (OBool _) = dropsIn ce (deadIn ce.owned ce.after)
+dropsAfterBool ce o = Nil
 
--- Fields taken: `let y = f r.a .. in b`, `r` held and wanted by nothing
--- after the binding, and -- in what the binding computes besides, and in
--- `b` -- only read other fields of, outside any lambda: `r.a` is taken
--- out of `r` (`RTakeField`) where that is `r`'s last reference -- moved,
--- not counted, a hole left in `r` that drops as nothing.  `r` is not
--- looked at whole loopAgain, nor its `a` read: it is read other fields of,
--- then updated with another `a` or dropped.  So the field's value is held
--- once, not by `y` and by `r` both, and may be built in in turn: a
--- scheduler's queue taken out of its state, put to, and the state updated
--- with it, each in its own cell.
+-- Fields taken: in `let y = f r.a .. in b`, where `r` is held and, after
+-- the binding, only read other fields of outside any lambda, `r.a` is taken
+-- out of `r` (`RTakeField`), leaving a hole that drops as nothing: the
+-- field is held once, not by `y` and `r` both, and may be built in in turn.
 
 varIs : String -> Imperative.Val -> Bool
 varIs x (SVar y) = strEq x y
@@ -2528,8 +2407,6 @@ operandsOf (OPrim _ argv) = argv
 operandsOf (OSimple (SProj e l sh t)) = [SProj e l sh t]
 operandsOf _ = Nil
 
--- (an operand that takes its field, `rest` all that may look at its
--- record after it)
 takeVar : CE
         -> List Item
         -> Maybe String
@@ -2582,32 +2459,30 @@ bindWith : RcK
          -> Maybe Imperative.Tl
          -> List String
          -> List Statement
-bindWith r ce x fa binding known takes rest after wb =
+bindWith r ce x stepWants binding known takenFields rest after restWants =
   List.append
-    (dropsIn ce (deadIn ce.owned (List.append fa wb)))
+    (dropsIn ce (deadIn ce.owned (List.append stepWants restWants)))
     (List.append
        (binding
           (withTakes
-             takes
-             (withPath (deadKept ce.owned (List.append fa wb)) wb ce)))
+             takenFields
+             (withPath
+                (deadKept ce.owned (List.append stepWants restWants))
+                restWants
+                ce)))
        (List.append
-          (if List.elem x wb then Nil
+          (if List.elem x restWants then Nil
            else dropsIn (knownLet x known ce) [x])
           (r.stmts
              (withPath
                 (List.append
-                   (deadKept ce.owned wb)
-                   (if List.elem x wb then boxedOnly ce [x] else Nil))
+                   (deadKept ce.owned restWants)
+                   (if List.elem x restWants then boxedOnly ce [x] else Nil))
                 ce.after
                 (withTakes Nil (knownLet x known ce)))
              rest
              after)))
 
--- (`let x = a` and what follows: what is held and wanted neither by `a`
--- nor after it dropped first; then `a`, wanted after it what follows and
--- what comes after want; then `x`, dropped if nothing wants it --
--- `binding` its statements, given the code's state for it; `known`, what
--- `x` is known to be)
 bindThen : RcK
          -> CE
          -> String
@@ -2618,28 +2493,23 @@ bindThen : RcK
          -> List Imperative.St
          -> Maybe Imperative.Tl
          -> List Statement
-bindThen r ce x fa binding known takes rest after =
+bindThen r ce x stepWants binding known takenFields rest after =
   bindWith
     r
     ce
     x
-    fa
+    stepWants
     binding
     known
-    takes
+    takenFields
     rest
     after
     (List.append (fvRest rest after) ce.after)
 
--- Elements lent: `let x = arrayIndex a i`, `a` lent to this code, is
--- held by what lent it through all of the code, and so is each of its
--- elements -- `x` is lent too, as the fields a match on what is lent
--- binds are: read not counted (`peekPrim`), a reference taken only where
--- it is given, never dropped.  Only where `x` is known to be no number
--- an array keeps flat, its element made anew where it is read: an `Int`
--- (an operand of an `intPrim`, somewhere), or of a type of tags (a
--- match looks at it, or the loop is given it at a parameter a match
--- looks at -- as heff.compile.borrow lends it on).
+-- Elements lent: an element of an array lent to this code is held by the
+-- array through all of it, so `x` of `let x = arrayIndex a i` is lent too,
+-- read not counted (`peekPrim`): only where `x` is known to be no number
+-- an array keeps flat (an `Int` operand, or a tag matched on).
 
 -- | whether each of a primitive's operands is an `Int`
 intPrim : Prim -> Bool
@@ -2716,7 +2586,6 @@ matchAt x (ISts (SCase v _ :: _)) = varIs x v
 matchAt x (ITl (TCase v _)) = varIs x v
 matchAt x _ = False
 
--- (whether `x` is given at one of the parameters a match in `b` looks at)
 taggedArg : Imperative.Tl
           -> String
           -> List String
@@ -2726,20 +2595,16 @@ taggedArg b x (p :: ps) (v :: vs) =
   (varIs x v && anyInWorklist (matchAt p) [ITl b]) || taggedArg b x ps vs
 taggedArg b x _ _ = False
 
--- (the loop, or a call of itself, given `x` where a match looks at it)
 loopAt : Self -> String -> Item -> Bool
 loopAt s x (ITl (TLoop vs)) = taggedArg s.body x s.params vs
 loopAt s x (IOp (OCall g argv)) =
   strEq g s.key && taggedArg s.body x s.params argv
 loopAt s x _ = False
 
--- (whether the item says `x` is no number an array keeps flat)
 notFlatAt : Maybe Self -> String -> Item -> Bool
 notFlatAt (Just s) x it = intAt x it || matchAt x it || loopAt s x it
 notFlatAt Nothing x it = intAt x it || matchAt x it
 
--- (an element read of an array lent, `x` kept as a `V` and known to be no
--- number kept flat: the array and the index)
 peekArgs : CE
          -> String
          -> List Imperative.Val
@@ -2764,10 +2629,6 @@ peekOf ce x (OPrim ArrayIndex argv) rest = peekArgs ce x argv rest
 peekOf ce x (OSimple (SPrim ArrayIndex argv)) rest = peekArgs ce x argv rest
 peekOf ce x o rest = Nothing
 
--- (`let x = arrayIndex a i`, `x` lent: what is held and wanted neither by
--- the index nor after it dropped first; then the element read, not
--- counted, and `x` lent to what follows -- `wb` what that and what comes
--- after want)
 bindPeek : RcK
          -> CE
          -> String
@@ -2777,33 +2638,33 @@ bindPeek : RcK
          -> Maybe Imperative.Tl
          -> List String
          -> List Statement
-bindPeek r ce x a i rest after wb =
+bindPeek r ce x a i rest after restWants =
   List.append
-    (dropsIn ce (deadIn ce.owned (List.append (fvVal i) wb)))
+    (dropsIn ce (deadIn ce.owned (List.append (fvVal i) restWants)))
     (CLet
        x
        (RPrim
           peekPrim
           [ RLocal a
           , r.val
-            (withPath (deadKept ce.owned (List.append (fvVal i) wb)) wb ce)
-            wb
+            (withPath
+               (deadKept ce.owned (List.append (fvVal i) restWants))
+               restWants
+               ce)
+            restWants
             i
           ])
      :: r.stmts
        (withPath
-          (deadKept ce.owned wb)
+          (deadKept ce.owned restWants)
           ce.after
           (withBorrowed (x :: ce.borrowed) ce))
        rest
        after)
 
--- Cells filled: `let x = setField d i v`, `d` lent to this code -- a
--- destination (heff.compile.trmc), held by the cell before it -- has
--- its field set and is not given up (`heff_setFieldPeek`), and `x`, the
--- value set there, is lent too, held by `d` as long as `d` is: no
--- reference taken for it, nor dropped.  So a destination goes round a
--- loop lent, as heff.compile.borrow lends it on.
+-- Cells filled: `let x = setField d i v`, `d` a destination lent to this
+-- code (heff.compile.trmc), sets the field without giving `d` up
+-- (`heff_setFieldPeek`); `x`, held by `d` as long as `d` is, is lent too.
 
 -- | the cell, lent, of `let x = o`, a field of it set: the cell, the
 -- | field and the value
@@ -2814,9 +2675,6 @@ fillOf ce (OSimple (SPrim SetField (SVar d :: rest))) =
   if List.elem d ce.borrowed then Just (MkPair d rest) else Nothing
 fillOf ce o = Nothing
 
--- (`let x = setField d i v`, `d` lent: what is held and wanted neither
--- by `i` and `v` nor after dropped first; then the field set, and `x`
--- lent to what follows -- `wb` what that and what comes after want)
 bindFill : RcK
          -> CE
          -> String
@@ -2826,9 +2684,9 @@ bindFill : RcK
          -> Maybe Imperative.Tl
          -> List String
          -> List Statement
-bindFill r ce x d iv rest after wb =
+bindFill r ce x d iv rest after restWants =
   List.append
-    (dropsIn ce (deadIn ce.owned (List.append (fvList iv) wb)))
+    (dropsIn ce (deadIn ce.owned (List.append (fvList iv) restWants)))
     (CLet
        x
        (RPrim
@@ -2836,26 +2694,26 @@ bindFill r ce x d iv rest after wb =
           (RLocal d
            :: operandsRc
              r
-             (withPath (deadKept ce.owned (List.append (fvList iv) wb)) wb ce)
-             wb
+             (withPath
+                (deadKept ce.owned (List.append (fvList iv) restWants))
+                restWants
+                ce)
+             restWants
              iv))
      :: r.stmts
        (withPath
-          (deadKept ce.owned wb)
+          (deadKept ce.owned restWants)
           ce.after
           (withBorrowed (x :: ce.borrowed) ce))
        rest
        after)
 
--- (a statement that sets `x`: a match, a condition)
 setting : RcK -> CE -> Imperative.St -> List Statement
 setting r ce (SCase v arms) = [matchOf r ce False v (stArmsOf arms)]
 setting r ce (SIf (PRel p a b) ts fs) = condOf r ce p [a, b] (ASts ts) (ASts fs)
 setting r ce (SIf c ts fs) = condTest r ce c (ASts ts) (ASts fs)
 setting r ce st = [CAbandon]
 
--- (`let x = o` and what follows: `x` lent, where it is an element of an
--- array lent (see "Elements lent"); else held)
 letOf : RcK
       -> CE
       -> String
@@ -2874,14 +2732,12 @@ letOf r ce x o rest after Nothing =
     (fvOp o)
     (\ce2 ->
        CLet x (r.comp ce2 ce2.after (Repr.reprOf ce.reprs x) o)
-       :: boolDone ce2 o)
+       :: dropsAfterBool ce2 o)
     (builtOf o)
     (takesFor ce o (restItems rest after))
     rest
     after
 
--- (`let x = o` and what follows: a field of a cell lent set, or as
--- `letOf` binds it)
 letFill : RcK
         -> CE
         -> String
@@ -2895,15 +2751,12 @@ letFill r ce x o rest after (Just (MkPair d iv)) =
 letFill r ce x o rest after Nothing =
   letOf r ce x o rest after (peekOf ce x o (restItems rest after))
 
--- (the names declared one after another, and the statements after them)
 declRun : List String
         -> List Imperative.St
         -> Pair (List String) (List Imperative.St)
 declRun xs (SDecl y :: rest) = declRun (List.append xs [y]) rest
 declRun xs rest = MkPair xs rest
 
--- (... as `bindWith` binds one: the names the statement after them sets,
--- each dropped after it if nothing wants it)
 declsWith : RcK
           -> CE
           -> List String
@@ -2912,9 +2765,9 @@ declsWith : RcK
           -> Maybe Imperative.Tl
           -> List String
           -> List Statement
-declsWith r ce xs st rest after wb =
+declsWith r ce xs st rest after restWants =
   List.append
-    (dropsIn ce (deadIn ce.owned (List.append (fvSts [st]) wb)))
+    (dropsIn ce (deadIn ce.owned (List.append (fvSts [st]) restWants)))
     (List.append
        (List.append
           (List.map (\x -> (CDecl x : Statement)) xs)
@@ -2923,17 +2776,19 @@ declsWith r ce xs st rest after wb =
              (withTakes
                 Nil
                 (withPath
-                   (deadKept ce.owned (List.append (fvSts [st]) wb))
-                   wb
+                   (deadKept ce.owned (List.append (fvSts [st]) restWants))
+                   restWants
                    ce))
              st))
        (List.append
-          (dropsIn ce (List.keepIf (\x -> not (List.elem x wb)) xs))
+          (dropsIn ce (List.keepIf (\x -> not (List.elem x restWants)) xs))
           (r.stmts
              (withPath
                 (List.append
-                   (deadKept ce.owned wb)
-                   (boxedOnly ce (List.keepIf (\x -> List.elem x wb) xs)))
+                   (deadKept ce.owned restWants)
+                   (boxedOnly
+                      ce
+                      (List.keepIf (\x -> List.elem x restWants) xs)))
                 ce.after
                 (withTakes Nil ce))
              rest
@@ -2979,36 +2834,28 @@ stmtsRc r ce (SSet x o :: rest) after =
        (List.append (fvRest rest after) ce.after)
        (Repr.reprOf ce.reprs x)
        o)
-  :: List.append (boolDone ce o) (r.stmts ce rest after)
--- (a match, a condition, setting a name declared before: in an arm
--- that sets it, last)
+  :: List.append (dropsAfterBool ce o) (r.stmts ce rest after)
 stmtsRc r ce (st :: rest) after =
   List.append (setting r ce st) (r.stmts ce rest after)
 
--- (a known definition called last: itself, the loop loopAgain; one of the
--- same parameters, a jump; else called, its bounce given back)
--- (`loop`: the operands as the loop's next round is given them, each
--- parameter kept unboxed given its value so)
 callAs : CE
        -> String
        -> List Imperative.Val
        -> List Operand
        -> List Operand
        -> List Statement
-callAs ce g argv loop ls =
-  if isSelfCall ce g argv && lentPlain loop
-  then loopAgain ce (List.map argExp loop)
-  else if agrees ce g argv && lentPlain ls
-  then [CJump g (toWorker (workerOf ce g)) (List.map argExp ls)]
+callAs ce g argv asLoop asCall =
+  if isSelfCall ce g argv && lentPlain asLoop
+  then loopAgain ce (List.map argExp asLoop)
+  else if jumpable ce g argv && lentPlain asCall
+  then [CJump g (toWorker (workerOf ce g)) (List.map argExp asCall)]
   else [ CReturn
          (coerce
             (Repr.resultIn ce.sigs g)
             ce.ret
-            (RCall g False (workerOf ce g) ls))
+            (RCall g False (workerOf ce g) asCall))
        ]
 
--- (the loop's next round's operands: a parameter kept unboxed given its
--- value so, the others as a call's)
 loopOperands : RcK
              -> CE
              -> List String
@@ -3043,9 +2890,7 @@ callLast r ce g argv =
     (loopOperands r ce Nil Nil (Borrow.borOf ce.bor g) 0 (selfParams ce) argv)
     (callOperands r ce Nil g argv)
 
--- (the name a `Bool` returned is bound to, its condition's operands
--- dropped before it is: one no other name is, each given a `$` and a
--- number)
+-- no other name is `ret$bool`: those made are given a `$` and a number
 boolName : String
 boolName = "ret$bool"
 
@@ -3079,14 +2924,10 @@ rcK =
   , tail = \ce t -> tailRc rcK ce t
   }
 
--- (a parameter given a `V`, kept unboxed, unboxed where the function is
--- entered -- one lent looked at; one its worker takes unboxed (`rp`,
--- #39) is given so)
 unboxGiven : CE -> Bool -> Repr.Repr -> String -> List Statement
 unboxGiven ce lent RepV x = unboxParam ce lent x
 unboxGiven ce lent rp x = Nil
 
--- (each parameter's place)
 placesOf : {a : Type} -> List a -> List Int
 placesOf xs = List.range 0 (List.length xs - 1)
 
@@ -3099,17 +2940,12 @@ unboxParams ce bi rps xs =
        (List.zip xs rps)
        (placesOf xs))
 
--- (a parameter's name, as the function is given it: its worker's taken
--- unboxed as it is, any other a `V`)
 paramName : CE -> Repr.Repr -> String -> String
 paramName ce RepV x = givenName ce x
 paramName ce rp x = x
 
--- Wrappers (#39): a function with a worker (heff.compile.worker) is, to
--- a closure's entry and any other caller of `V`s, its wrapper -- which
--- unboxes what its worker takes unboxed (looked at, if lent: the caller
--- drops it), calls it, and boxes what it gives -- and the worker is the
--- function's code itself.
+-- Wrappers (#39): a parameter lent is unboxed by looking at it, the caller
+-- dropping it.
 
 wrapParam : CE -> Repr.Repr -> String -> String
 wrapParam ce RepV x = givenName ce x
@@ -3145,19 +2981,13 @@ wrapperOf ce key bi sg xs =
                (List.zipWith (wrapArg ce) sg.params xs)))
        ])
 
--- A function whose body is a `switch` on a parameter's tag -- one made of
--- functions calling one another last (heff.compile.cycles) -- and whose
--- loop gives that parameter a tag of no fields it has an arm of, goes
--- round to that arm at once (`CLoopTo`), its parameters given their
--- values as the loop gives them: what the `switch` would do with the tag,
--- done where the tag is known, as a jump from one function to another
--- was.
+-- Loops to an arm: a function whose body is a `switch` on a parameter's
+-- tag (heff.compile.cycles), looping with a tag of no fields it has an arm
+-- of, goes to that arm at once (`CLoopTo`), as a jump between the
+-- functions it was made of did.
 
--- (the parameter a loop to an arm gives a tag: its place, and the tags
--- of the arms that may be gone to -- of no fields, nothing taken)
-type Thread = { at : Int, tags : List String }
+type Thread = { paramAt : Int, armTags : List String }
 
--- (the tag of an arm that may be gone to so)
 plainTagOf : List String -> CaseArm -> List String
 plainTagOf acc (MkCArm t [] [] _ _ TakeNone _ _) = t :: acc
 plainTagOf acc a = acc
@@ -3169,7 +2999,6 @@ nthValue : Int -> List Value -> Maybe Value
 nthValue i [] = Nothing
 nthValue i (v :: vs) = if i <= 0 then Just v else nthValue (i - 1) vs
 
--- (the tag a loop gives the parameter, if it has a plain arm)
 tagGiven : List String -> Maybe Value -> Maybe String
 tagGiven ts (Just (RNTag t)) = if List.elem t ts then Just t else Nothing
 tagGiven ts v = Nothing
@@ -3190,15 +3019,12 @@ threadSt th thread (CIf c a b) = CIf c (thread a) (thread b)
 threadSt th thread (CSwitch e arms r) =
   CSwitch e (List.map (armThrough thread) arms) r
 threadSt th thread (CLoop ps vs) =
-  loopTo ps vs (tagGiven th.tags (nthValue th.at vs))
+  loopTo ps vs (tagGiven th.armTags (nthValue th.paramAt vs))
 threadSt th thread s = s
 
--- (the loops among statements, those giving the parameter a tag of a
--- plain arm made loops to it)
 threadSts : Thread -> List Statement -> List Statement
 threadSts th ss = List.map (threadSt th (threadSts th)) ss
 
--- (the tags a statement's loops go to the arms of, in front of `acc`)
 goneOne : (List String -> List Statement -> List String)
         -> List String
         -> Statement
@@ -3212,7 +3038,6 @@ goneOne goneIn acc s = acc
 goneTo : List String -> List Statement -> List String
 goneTo acc ss = List.foldl (goneOne goneTo) acc ss
 
--- (an arm gone to: where it starts, labelled)
 labelledIf : List String -> CaseArm -> CaseArm
 labelledIf ts (MkCArm t fs fl su pl tk body lv) =
   MkCArm
@@ -3237,7 +3062,7 @@ threadedAt (Just i) p arms r =
   [ CSwitch
     (RLocal p)
     (threadedArms
-       { at = i, tags = List.foldl plainTagOf Nil arms }
+       { paramAt = i, armTags = List.foldl plainTagOf Nil arms }
        arms)
     r
   ]
@@ -3301,9 +3126,8 @@ funPlain ce key xs b =
     (Repr.paramReprsIn ce.sigs key xs)
     (Repr.sigIn ce.sigs key)
 
--- (a function's copy given a cell of `n` fields, its first parameter
--- (#117, heff.compile.tokens): the first tag of the size on each way
--- through it built in the cell, which is freed where none is)
+-- the cell given, its first parameter, is freed on a way building no tag
+-- in it
 tokenFun : CE -> String -> List String -> Imperative.Tl -> Int -> Def
 tokenFun ce key (tok :: xs) b n =
   funPlain
@@ -3325,21 +3149,15 @@ valRc ce key t =
     (rcK.tail (withPath Nil Nil (withFrame Nothing 0 (knowingShapes t ce))) t)
     ce.reprs
 
--- Records rebuilt (#149): a record built of the shape of one read before
--- it on the way there, `{ fired = s.fired + 1, firedSum = .. }`, none of
--- its fields kept from it (which is an update, "Records updated"), is
--- built in that one's cell where this code holds it and gives it up
--- there (`rebuiltFrom`), as a tag is in the cell of one taken apart: it
--- is marked, before the references are counted, as built in the cell of
--- the record read (`$reuse`), so that the record is held up to there.
--- What a branch reads stays in it; a record rebuilt in a branch is gone
--- after it.  A lambda's body is a way of its own.
+-- Records rebuilt (#149): a record of the shape of one read before it on
+-- the way, none of its fields kept ("Records updated"), is marked
+-- (`$reuse`) as built in that one's cell before references are counted,
+-- so that record is held up to there.  What a branch reads stays in it; a
+-- lambda's body is a way of its own.
 
 -- | the records read so far on the way, by name, with their shapes
 type Seen = List (Pair String (List String))
 
--- (the records a value reads fields of at a known shape, onto `acc`: not
--- in a lambda)
 shapesOfV : Seen -> Imperative.Val -> Seen
 shapesOfV acc (SProj (SVar x) _ sh _) =
   if List.null sh then acc else MkPair x sh :: acc
@@ -3356,9 +3174,6 @@ shapesOfOp acc (OApply f args) = List.foldl shapesOfV acc (f :: args)
 shapesOfOp acc (OPrim _ args) = List.foldl shapesOfV acc args
 shapesOfOp acc o = acc
 
--- (a record of the fields `fs`: built in the cell of one read of its
--- shape, that one no longer seen; or as it is, where a field is kept
--- from one, or none is seen)
 rebuiltRec : Seen
            -> List (Pair String Imperative.Val)
            -> List IR.FieldTy
@@ -3371,7 +3186,7 @@ rebuiltRec seen fs ts =
     Just p ->
       MkPair
         (List.keepIf (\q -> not (strEq (fst q) (fst p))) seen)
-        (SPrim reusePrim [SVar (fst p), SRec fs ts])
+        (SPrim Reuse [SVar (fst p), SRec fs ts])
     Nothing -> MkPair seen (SRec fs ts)
 
 -- | the walk, knotted: a value, a statement, a way out (from nothing seen)
@@ -3418,7 +3233,6 @@ rebuiltOp k seen (OPrim p args) = case rebuiltVs k seen args of
   MkPair s2 as2 -> MkPair s2 (OPrim p as2)
 rebuiltOp k seen o = MkPair seen o
 
--- (what is computed, what it reads seen first)
 rebuiltIn : RebuiltK -> Seen -> Imperative.Comp -> Pair Seen Imperative.Comp
 rebuiltIn k seen o = rebuiltOp k (shapesOfOp seen o) o
 
@@ -3430,9 +3244,8 @@ rebuiltSts k seen [] = MkPair seen Nil
 rebuiltSts k seen (st :: rest) = case k.st seen st of
   MkPair s2 st2 -> consSeen st2 (rebuiltSts k s2 rest)
 
--- (those seen before branches still seen after them: rebuilt in none)
-seenAfter : Seen -> List Seen -> Seen
-seenAfter seen outs =
+seenInAll : Seen -> List Seen -> Seen
+seenInAll seen outs =
   List.keepIf
     (\p -> List.all (\o -> List.any (\q -> strEq (fst q) (fst p)) o) outs)
     seen
@@ -3446,7 +3259,7 @@ rebuiltSt k seen (SSet x o) = case rebuiltIn k seen o of
   MkPair s2 o2 -> MkPair s2 (SSet x o2)
 rebuiltSt k seen (SIf c ts fs) = case rebuiltSts k seen ts of
   MkPair s1 ts2 -> case rebuiltSts k seen fs of
-    MkPair s2 fs2 -> MkPair (seenAfter seen [s1, s2]) (SIf c ts2 fs2)
+    MkPair s2 fs2 -> MkPair (seenInAll seen [s1, s2]) (SIf c ts2 fs2)
 rebuiltSt k seen (SCase v arms) =
   let outs =
     List.map
@@ -3454,7 +3267,7 @@ rebuiltSt k seen (SCase v arms) =
        MkArm t vs ss -> case rebuiltSts k seen ss of
          MkPair s2 ss2 -> MkPair s2 (MkArm t vs ss2))
       arms
-  in MkPair (seenAfter seen (List.map fst outs)) (SCase v (List.map snd outs))
+  in MkPair (seenInAll seen (List.map fst outs)) (SCase v (List.map snd outs))
 rebuiltSt k seen st = MkPair seen st
 
 rebuiltTl : RebuiltK -> Seen -> Imperative.Tl -> Imperative.Tl
