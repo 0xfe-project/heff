@@ -92,6 +92,10 @@ export default defineConfig({
                 'reference/language/effects',
               ],
             },
+            {
+              label: 'Library',
+              items: ['reference/library/collections', 'reference/library/dates'],
+            },
             'reference/projects',
             'reference/commands',
             'reference/tests',

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Standard library
+
+- std.tzdb: `today` and `localNow`, the date and the date and time of day now in the system's zone, in one call.
+- std.instant: `unixSeconds`, `fromUnixSeconds`, `unixMilliseconds` and `fromUnixMilliseconds`; std.duration: `toSeconds` and `toMilliseconds`, rounded down.
+- std.filesystem: `readLines`, a file's lines as std.file's `readLine` reads them; `appendFile`, a string written at a file's end; `writeFileBytes`, `writeFile` of `Bytes`.
+- std.ordmap, std.hashmap and std.hashtable share `null`, `singleton`, `lookupOr` (a default where the key is not bound), `mapValues`, `keepIf` (the predicate, of the key and the value, first) and `union`. std.ordmap and std.hashmap have `Equality` and `Debug` instances, as std.hashtable has, and so does a std.set through std.ordmap's; std.deque and std.heap have `Iterate`, `Equality` and `Debug`.
+- std.ordmap has an export list: its tree's tags and helpers are its own. std.math's `floatSin` to `floatPow` primitives are its own too; it has `logBase`, `truncate`, `isInfinite` and `power`, an integer to a power.
+- std.random: `randomInt lo hi` and `randomFloat`, a draw from a generator seeded by the system's randomness, no generator threaded; `draws` is exported; `between` says it includes its upper bound.
+- The reference has a page on the collections (which map to use) and one on dates and times (which type for what).
+
 ## 0.7.0
 
 Released 2026-12-02.
