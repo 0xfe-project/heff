@@ -154,7 +154,7 @@ A module is imported by a name where its names are the prelude's or
 |---|---|
 | `string-length` | `strLength` (bytes), `Rune.count` (runes) |
 | `substring` | `strSlice s i j` (bytes) |
-| `string-ref` | `runeAt s i`, `byteAt s i` |
+| `string-ref` | `(runeAt s i).rune`, `byteAt s i` (at byte `i`) |
 | `string-append` | `a ^ b` |
 | `string-join` | `joinWith sep xs` |
 | `string-split` at a separator | `split sep s` |
