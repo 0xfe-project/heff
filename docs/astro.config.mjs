@@ -93,7 +93,7 @@ export default defineConfig({
             },
             {
               label: 'Library',
-              items: ['reference/library/argument-order', 'reference/library/collections', 'reference/library/dates'],
+              items: ['reference/library/collections', 'reference/library/dates'],
             },
             'reference/projects',
             'reference/commands',
