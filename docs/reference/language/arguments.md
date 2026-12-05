@@ -104,6 +104,26 @@ An instance is in scope:
 
 The prelude's instances are in scope everywhere.
 
+An `Order` whose `<` and `<=` follow from its `compare` is
+`orderByCompare` of the comparison, with the type's `Equality` in
+scope:
+
+```haskell
+data Priority = MkPriority Int
+  deriving (Equality)
+
+instance instanceOrderPriority : Order Priority
+instanceOrderPriority = orderByCompare urgentFirst
+  where
+  urgentFirst : Priority -> Priority -> Ordering
+  urgentFirst (MkPriority a) (MkPriority b) = compare b a
+
+-- | >>> nine < MkPriority 1
+-- | True
+nine : Priority
+nine = MkPriority 9
+```
+
 ### Finding one
 
 Exactly one instance in scope must fit the type wanted. None is E0341;
