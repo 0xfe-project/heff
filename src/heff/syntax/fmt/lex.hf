@@ -1,9 +1,6 @@
 -- Every token knows its column and whether it is the first on its line:
 -- all the layout rule needs.  Comments are not tokens; they come apart,
--- for the formatter.  The kinds are var, con, field, int, float, str,
--- rune, sym, punct (`b[`, a binary's opening, among them), kw, neg, lazy,
--- watch, doctest, tick (a name in backticks, its text the name), and one
--- eof at the end.
+-- for the formatter.
 
 module heff.syntax.fmt.lex
 
@@ -44,7 +41,10 @@ type Step =
 
 type NumEnd = { end : Int, isFloat : Bool }
 
-type StrEnd = { i : Int, text : String, closed : Bool, bad : Maybe Err }
+type StrEnd =
+  { i : Int, text : String, closed : Bool, opens : Bool, bad : Maybe Err }
+
+type Open = { depth : Int, at : Int }
 
 type CodeEnd = { ok : Bool, end : Int, code : Int }
 
@@ -216,15 +216,6 @@ numFrom s j =
 numScan : String -> Int -> NumEnd
 numScan s i = if String.byteAt s i == 45 then numFrom s (i + 1) else numFrom s i
 
--- Escapes, a string's and a rune literal's alike: `\n` `\t` `\r`,
--- `\u{1F600}` a code point in hexadecimal (its UTF-8 bytes, in a
--- string), and `\` before any other character that character (`\"`,
--- `\'`, `\\`, and `\u` not before `{`, digits and `}`); a string's
--- alone, `\xff`, a byte of two hexadecimal digits, any byte, of a rune
--- or not.  What a `\u{...}` stands for, as what a rune literal is, must
--- be a Unicode scalar value: from U+0000 to U+10FFFF, but the
--- surrogates.
-
 noCode : CodeEnd
 noCode = { ok = False, end = 0, code = 0 }
 
@@ -292,13 +283,14 @@ isByteEsc s j =
   && isHexC (String.byteAt s (j + 1))
   && isHexC (String.byteAt s (j + 2))
 
--- | `i` is at the closing quote, or where the line or the file ended
 strScan : String -> Int -> String -> Maybe Err -> StrEnd
 strScan s j acc bad =
   if j >= String.length s || String.byteAt s j == 10
-  then { i = j, text = acc, closed = False, bad = bad }
+  then { i = j, text = acc, closed = False, opens = False, bad = bad }
   else if String.byteAt s j == 34
-  then { i = j, text = acc, closed = True, bad = bad }
+  then { i = j, text = acc, closed = True, opens = False, bad = bad }
+  else if String.byteAt s j == 92 && String.byteAt s (j + 1) == 40
+  then { i = j, text = acc, closed = True, opens = True, bad = bad }
   else if String.byteAt s j == 92 && isByteEsc s (j + 1)
   then strScan
       s
@@ -368,7 +360,7 @@ operandBefore (t :: _) start =
   t.end == start
   && (List.elem
         t.kind
-        ["var", "con", "int", "float", "str", "rune", "field"]
+        ["var", "con", "int", "float", "str", "strtail", "rune", "field"]
       || t.kind == "punct" && List.elem t.text [")", "]", "}"])
 
 -- | `-` where it would be a number's sign, right before a name or a `(`
@@ -493,19 +485,28 @@ symStep src i line lineStart first j =
     lineStart
     (mkTok "sym" (String.slice src i j) i j line (i - lineStart) first)
 
-strStep : String -> Int -> Int -> Int -> Bool -> StrEnd -> Step
-strStep src i line lineStart first r =
-  { i = if r.closed then r.i + 1 else r.i
+pieceKind : Bool -> Bool -> String
+pieceKind False False = "str"
+pieceKind False True = "strhead"
+pieceKind True False = "strtail"
+pieceKind True True = "strmid"
+
+strEndAt : StrEnd -> Int
+strEndAt r = if r.opens then r.i + 2 else if r.closed then r.i + 1 else r.i
+
+strStep : String -> Int -> Int -> Int -> Bool -> Bool -> StrEnd -> Step
+strStep src i line lineStart first resumed r =
+  { i = strEndAt r
   , line = line
-  , lineStart = skewed src lineStart i (if r.closed then r.i + 1 else r.i)
+  , lineStart = skewed src lineStart i (strEndAt r)
   , first = False
   , tok =
       Just
         (mkTok
-           "str"
+           (pieceKind resumed r.opens)
            r.text
            i
-           (if r.closed then r.i + 1 else r.i)
+           (strEndAt r)
            line
            (i - lineStart)
            first)
@@ -678,7 +679,14 @@ stepAt src i line lineStart first toks c =
       lineStart
       (mkTok "lazy" "~" i (i + 1) line (i - lineStart) first)
   else if c == 34
-  then strStep src i line lineStart first (strScan src (i + 1) "" Nothing)
+  then strStep
+      src
+      i
+      line
+      lineStart
+      first
+      False
+      (strScan src (i + 1) "" Nothing)
   else if isPunctC c
   then tokStep
       (i + 1)
@@ -701,10 +709,66 @@ maybeCons : {a : Type} -> Maybe a -> List a -> List a
 maybeCons Nothing xs = xs
 maybeCons (Just x) xs = x :: xs
 
+opensBy : List Open -> String -> String -> Int -> List Open
+opensBy os "strhead" text end = { depth = 0, at = end - 2 } :: os
+opensBy os "strmid" text end = { depth = 0, at = end - 2 } :: List.drop os 1
+opensBy os "strtail" text end = List.drop os 1
+opensBy (o :: os) "punct" "(" end = { o | depth = o.depth + 1 } :: os
+opensBy (o :: os) "punct" ")" end = { o | depth = o.depth - 1 } :: os
+opensBy os kind text end = os
+
+opensAfter : List Open -> Maybe Tok -> List Open
+opensAfter os Nothing = os
+opensAfter os (Just t) = opensBy os t.kind t.text t.end
+
+unclosedStep : Step -> Open -> Step
+unclosedStep st o =
+  { st
+  | tok =
+      Just (mkTok "strtail" "" st.i st.i st.line (st.i - st.lineStart) False)
+  , err =
+      Just
+        { start = o.at
+        , end = o.at + 2
+        , msg = "a `\\(` is never closed: a `)` closes it before the line ends"
+        }
+  , cmt = Nothing
+  }
+
+nextStep : String -> Step -> List Tok -> List Open -> Step
+nextStep src st toks [] =
+  stepAt src st.i st.line st.lineStart st.first toks (String.byteAt src st.i)
+nextStep src st toks (o :: os) =
+  if st.i >= String.length src || String.byteAt src st.i == 10
+  then unclosedStep st o
+  else if o.depth == 0 && String.byteAt src st.i == 41
+  then strStep
+      src
+      st.i
+      st.line
+      st.lineStart
+      st.first
+      True
+      (strScan src (st.i + 1) "" Nothing)
+  else stepAt
+      src
+      st.i
+      st.line
+      st.lineStart
+      st.first
+      toks
+      (String.byteAt src st.i)
+
 -- | each list holds what has been read, last first
-lexFrom : String -> Step -> List Tok -> List Err -> List Cmt -> Lexed
-lexFrom src st toks errs cmts =
-  if st.i >= String.length src
+lexFrom : String
+        -> Step
+        -> List Tok
+        -> List Err
+        -> List Cmt
+        -> List Open
+        -> Lexed
+lexFrom src st toks errs cmts opens =
+  if st.i >= String.length src && List.null opens
   then { tokens =
            List.reverse
              (mkTok
@@ -719,19 +783,14 @@ lexFrom src st toks errs cmts =
        , errors = List.reverse (maybeCons st.err errs)
        , comments = List.reverse (maybeCons st.cmt cmts)
        }
-  else lexFrom
-      src
-      (stepAt
-         src
-         st.i
-         st.line
-         st.lineStart
-         st.first
-         (maybeCons st.tok toks)
-         (String.byteAt src st.i))
-      (maybeCons st.tok toks)
-      (maybeCons st.err errs)
-      (maybeCons st.cmt cmts)
+  else (let stepped = nextStep src st (maybeCons st.tok toks) opens
+        in lexFrom
+          src
+          stepped
+          (maybeCons st.tok toks)
+          (maybeCons st.err errs)
+          (maybeCons st.cmt cmts)
+          (opensAfter opens stepped.tok))
 
 lex : String -> Lexed
 lex src =
@@ -745,6 +804,7 @@ lex src =
     , err = Nothing
     , cmt = Nothing
     }
+    Nil
     Nil
     Nil
     Nil

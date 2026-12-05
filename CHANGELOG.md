@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Language
+
+- String interpolation: `"n = \(e)!"` is `"n = " ^ (e : String) ^ "!"`; `\(` no longer stands for `(`.
+
 ### Standard library
 
 - Breaking: strings' operations are `string`'s, `import string as String`: `String.length`, `slice`, `byteAt`, `fromByte`, `runes`, `fromRunes`, `runeAt` (and its type, `String.RuneAt`), `indexOf`, `contains`, `startsWith`, `endsWith`, `split`, `join` (was `joinWith`), `lines`, `unlines`, `words`, `unwords`, `trim`, `foldBytes`, `mapBytes` and `mapRunes`, beside what string had. The prelude has none of them; it keeps `^`, a string's `==`, `<` and `compare`, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`, and the primitives (`strLength`, `strSlice`, ...), each saying its `String` name. `strFind` is string's own: `String.indexOf` gives a `Maybe`.
