@@ -815,6 +815,40 @@ HEFF_FN V heff_abandon(void) {
   heff_fail_exit(1);
 }
 
+// An abandon may say why (`abandonWith`): caught, it is
+// "heff:abandon: why", the thread's until it abandons so again; not
+// caught, it is said as a failure is, `heff: why`, and the program
+// ended by 1.
+HEFF_VAR(HEFF_TLS char *heff_abandon_said);
+
+// (the words of an abandon that says why, or NULL)
+HEFF_FN const char *heff_abandon_words(const char *why) {
+  return strncmp(why, "heff:abandon: ", 14) == 0 ? why + 14 : NULL;
+}
+
+// (`why`, caught, said on stderr as the program's own would be)
+HEFF_FN void heff_say_caught(const char *why) {
+  const char *w = heff_abandon_words(why);
+  if (w) fprintf(stderr, "heff: %s\n", w);
+  else if (strcmp(why, "heff:abandon") == 0) fputs("heff:abandon\n", stderr);
+  else fprintf(stderr, "heff: %s\n", why);
+}
+
+// (an abandon, `words` saying why: copied)
+HEFF_FN V heff_abandon_text(const char *words) {
+  size_t n = strlen(words);
+  char *said = malloc(n + 15);
+  if (!said) heff_fail("out of memory");
+  memcpy(said, "heff:abandon: ", 14);
+  memcpy(said + 14, words, n + 1);
+  free(heff_abandon_said);
+  heff_abandon_said = said;
+  if (heff_catch) { heff_caught = said; HEFF_LONGJMP(*heff_catch); }
+  fflush(stdout);
+  fprintf(stderr, "heff: %s\n", said + 14);
+  heff_fail_exit(1);
+}
+
 // (a computation stopped, `why` saying so -- fuel run out: caught as an
 // abandon is, else a failure)
 HEFF_FN void heff_stopped(const char *why) {
@@ -831,6 +865,16 @@ HEFF_FN V heff_panic(V s) {
   heff_drop(s);
   heff_fail(why ? why : "panic");
   return NTAG(TAG_MkUnit);
+}
+
+// (`abandonWith why`: an abandon, `why` its words)
+HEFF_FN V heff_abandonWith(V s) {
+  char *why = heff_cstr_text(s);
+  heff_drop(s);
+  if (!why) return heff_abandon();
+  free(heff_abandon_said);
+  heff_abandon_said = why;
+  return heff_abandon_text(why);
 }
 
 HEFF_FN void *heff_alloc(size_t n) {
@@ -5173,8 +5217,21 @@ HEFF_FN int64_t heff_arr_count(V n) {
   return 0;
 }
 
-// (out of range, abandoned)
-HEFF_FN __attribute__((noinline, cold)) void heff_arr_out(void) { heff_abandon(); }
+// (an index out of range of `n` elements, abandoned, `f` saying it)
+HEFF_FN __attribute__((noinline, cold)) V heff_arr_out_of(const char *f, int64_t n, V i) {
+  char words[160];
+  if (IS_INT(i))
+    snprintf(words, sizeof words, "%s: index %lld out of range for length %lld", f, (long long)INT_OF(i), (long long)n);
+  else {
+    char *big = heff_int_cstr(i);
+    snprintf(words, sizeof words, "%s: index %s out of range for length %lld", f, big ? big : "?", (long long)n);
+    free(big);
+  }
+  return heff_abandon_text(words);
+}
+
+// (... read)
+#define heff_arr_out(r, i) heff_arr_out_of("arrayIndex", (r)->n, i)
 
 // (whether an index is in range)
 #define heff_arr_in(r, i) (IS_INT(i) && (uint64_t)INT_OF(i) < (uint64_t)(r)->n)
@@ -5329,7 +5386,7 @@ HEFF_FN V heff_arrayLength(V a) { return heff_arrayLength_lent(a, 1); }
 // (the element at `i`, a `V`; out of range, abandoned)
 HEFF_FAST V heff_arrayIndex_lent(V a, V i, int give) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) heff_arr_out();
+  if (!heff_arr_in(r, i)) heff_arr_out(r, i);
   int64_t k = INT_OF(i);
   V x = HEFF_ARR_KIND(r) == HEFF_ARR_V ? heff_dup(r->a[k]) : heff_arr_get(r, k);
   HEFF_GIVEN(give, 0, a);
@@ -5341,7 +5398,7 @@ HEFF_FN V heff_arrayIndex(V a, V i) { return heff_arrayIndex_lent(a, i, 3); }
 // element lent where the array is, which holds it)
 HEFF_FAST V heff_arrayPeek(V a, V i) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) heff_arr_out();
+  if (!heff_arr_in(r, i)) heff_arr_out(r, i);
   return r->a[INT_OF(i)];
 }
 
@@ -5350,7 +5407,7 @@ HEFF_FAST V heff_arrayPeek(V a, V i) {
 // always flat (above))
 HEFF_FAST double heff_arrayIndex_f64_lent(V a, V i, int give) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) heff_arr_out();
+  if (!heff_arr_in(r, i)) heff_arr_out(r, i);
   double x = HEFF_ARR_AT(r, double)[INT_OF(i)];
   HEFF_GIVEN(give, 0, a);
   return x;
@@ -5360,7 +5417,7 @@ HEFF_FAST double heff_arrayIndex_f64(V a, V i) { return heff_arrayIndex_f64_lent
 #define HEFF_ARR_INDEX(S, T, K)                                                \
   HEFF_FAST T heff_arrayIndex_##S##_lent(V a, V i, int give) {                 \
     Arr *r = (Arr *)a;                                                         \
-    if (!heff_arr_in(r, i)) heff_arr_out();                                    \
+    if (!heff_arr_in(r, i)) heff_arr_out(r, i);                                    \
     int64_t k = INT_OF(i);                                                     \
     T x = HEFF_ARR_KIND(r) == K ? HEFF_ARR_AT(r, T)[k] : heff_peek_##S(r->a[k]);       \
     HEFF_GIVEN(give, 0, a);                                                    \
@@ -5429,7 +5486,7 @@ HEFF_FAST V heff_arrayKeeps_f64_lent(V a, int give) {
 HEFF_FAST V heff_arrayKeeps_f64(V a) { return heff_arrayKeeps_f64_lent(a, 1); }
 
 // (`set` but where the array is held only here and keeps `x` as it is:
-// out of range, the array as it is; held elsewhere too, a copy, `x` at
+// out of range, abandoned, saying so; held elsewhere too, a copy, `x` at
 // `i` in it)
 #ifdef HEFF_THREADS
 // (a search, from what a cell holds, for the slot holding `want`: down
@@ -5532,11 +5589,7 @@ HEFF_FN __attribute__((noinline)) int heff_own_set(Arr *r, int64_t k) {
 
 HEFF_FN __attribute__((noinline)) V heff_arr_set_slow(V a, V i, V x) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) {
-    heff_drop(i);
-    heff_drop(x);
-    return a;
-  }
+  if (!heff_arr_in(r, i)) return heff_arr_out_of("Array.set", r->n, i);
   int64_t k = INT_OF(i);
 #ifdef HEFF_THREADS
   if (heff_owned(heff_rc(&r->h)) && heff_own_set(r, k)) {
@@ -5550,8 +5603,8 @@ HEFF_FN __attribute__((noinline)) V heff_arr_set_slow(V a, V i, V x) {
   return (V)r;
 }
 
-// (`x` at `i`: in place, the array held only here; out of range, the
-// array as it is)
+// (`x` at `i`: in place, the array held only here; out of range,
+// abandoned, saying so)
 HEFF_FAST V heff_arraySet(V a, V i, V x) {
   Arr *r = (Arr *)a;
   if (HEFF_LIKELY(heff_arr_in(r, i) && heff_arr_mine(r, HEFF_ARR_V))) {
@@ -5621,14 +5674,10 @@ HEFF_FAST V heff_arraySetOwnedIn(V a, V i, V x) {
   return a;
 }
 
-// (... out of range, the array as it is)
+// (... out of range, abandoned, saying so)
 HEFF_FAST V heff_arraySetOwned(V a, V i, V x) {
   Arr *r = (Arr *)a;
-  if (!HEFF_LIKELY(heff_arr_in(r, i))) {
-    heff_drop(i);
-    heff_drop(x);
-    return a;
-  }
+  if (!HEFF_LIKELY(heff_arr_in(r, i))) return heff_arr_out_of("Array.set", r->n, i);
   return heff_arraySetOwnedIn(a, i, x);
 }
 
@@ -5641,7 +5690,7 @@ HEFF_FAST V heff_arraySetOwned(V a, V i, V x) {
   HEFF_FAST V heff_arraySetOwned_##S(V a, V i, T x) {                          \
     Arr *r = (Arr *)a;                                                         \
     if (HEFF_LIKELY(heff_arr_in(r, i))) HEFF_ARR_AT(r, T)[INT_OF(i)] = x;      \
-    else heff_drop(i);                                                         \
+    else return heff_arr_out_of("Array.set", r->n, i);                         \
     return a;                                                                  \
   }                                                                            \
   HEFF_FAST V heff_arraySetOwnedIn_##S(V a, V i, T x) {                        \
@@ -5867,17 +5916,14 @@ HEFF_FN V heff_arrayInsertAt(V a, V i, V x) {
 
 // (the element at `i` taken out, those after it one nearer: moved down
 // in place where the array is held only here, its room kept, else a
-// copy; out of range, the array as it is.  Room is kept as a power of 2,
+// copy; out of range, abandoned, saying so.  Room is kept as a power of 2,
 // not as the length, which this lowers: so an array whose room is its
 // length is given a power of 2 first, the one at least its length -- its
 // own, if its length is one, else by `heff_arr_regrow`.  It never
 // shrinks the room)
 HEFF_FN __attribute__((noinline)) V heff_arr_remove_slow(V a, V i) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) {
-    heff_drop(i);
-    return a;
-  }
+  if (!heff_arr_in(r, i)) return heff_arr_out_of("Array.removeAt", r->n, i);
   int64_t n = r->n, k = INT_OF(i);
   if (!heff_alone(&r->h)) return (V)heff_arr_spread(a, k, 1, 0, n - 1, HEFF_ARR_KIND(r));
   if (HEFF_ARR_KIND(r) == HEFF_ARR_V) heff_drop(r->a[k]);
@@ -6931,7 +6977,8 @@ HEFF_FN void heff_unwatch_stack(void) {}
 
 // (`f x`, asked for here, an abandon or fuel run out caught: 0, its
 // value at `*out`; or why it stopped -- "heff:abandon" where it
-// abandoned (`heff_abandon`), "heff:fuel" where it ran out of fuel, to
+// abandoned (`heff_abandon`), "heff:abandon: ..." where it said why,
+// "heff:fuel" where it ran out of fuel, to
 // be copied before the thread ends.  What was made before is leaked,
 // not given back.  A failure is not caught: the program ends there)
 HEFF_FN const char *heff_try(V f, V x, V *out) {
@@ -6955,6 +7002,8 @@ HEFF_FN const char *heff_try(V f, V x, V *out) {
 // in would have stopped: `why` from `heff_try`, copied)
 HEFF_FN void heff_fail_again(const char *why) {
   if (strcmp(why, "heff:abandon") == 0) heff_abandon();
+  const char *words = heff_abandon_words(why);
+  if (words) heff_abandon_text(words);
   heff_stopped(why);
 }
 

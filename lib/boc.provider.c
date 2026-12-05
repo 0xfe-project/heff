@@ -2009,8 +2009,7 @@ static void bc_failed(BcPool *pl, const char *why) {
   (void)pl;
   atomic_fetch_add_explicit(&bc_failures, 1, memory_order_relaxed);
   fflush(stdout);
-  if (strcmp(why, "heff:abandon") == 0) fputs("heff:abandon\n", stderr);
-  else fprintf(stderr, "heff: %s\n", why);
+  heff_say_caught(why);
 }
 
 // Acts awaited ----------------------------------------------------------------
