@@ -132,6 +132,50 @@ type Imported = { name : String, key : String, module : String }
 mkImported : String -> String -> String -> Imported
 mkImported name key module2 = { name = name, key = key, module = module2 }
 
+keyNameIn : String -> String -> String
+keyNameIn m k =
+  if String.startsWith k (m ^ ".")
+  then String.slice k (String.length m + 1) (String.length k)
+  else k
+
+definedKey : Globals.Resolved -> Maybe String
+definedKey (Defined k _) = Just k
+definedKey _ = Nothing
+
+importedInstanceKeyed : String
+                      -> Globals.Globals
+                      -> Maybe String
+                      -> Maybe Globals.Instance
+importedInstanceKeyed m g (Just k) =
+  List.find
+    (\(i : Globals.Instance) -> i.key == k && not (i.module == m))
+    (Globals.instancesOf g)
+importedInstanceKeyed m g Nothing = Nothing
+
+importedInstanceNamed : String
+                      -> Globals.Globals
+                      -> String
+                      -> Maybe Globals.Instance
+importedInstanceNamed m g x =
+  importedInstanceKeyed m g (definedKey (Globals.resolve g x))
+
+reexportedAs : Maybe Globals.Instance -> Maybe Imported
+reexportedAs (Just i) =
+  Just (mkImported (keyNameIn i.module i.key) i.key i.module)
+reexportedAs Nothing = Nothing
+
+reexportNamed : Checked -> String -> Maybe Imported
+reexportNamed c x =
+  reexportedAs (importedInstanceNamed c.module c.top.globals x)
+
+reexportsIn : Checked -> Maybe (List Import.Exposed) -> List Imported
+reexportsIn c (Just es) =
+  List.mapMaybe (\(x : Import.Exposed) -> reexportNamed c x.name) es
+reexportsIn c Nothing = Nil
+
+reexports : Checked -> List Imported
+reexports c = reexportsIn c c.exposes
+
 listsName : List Import.Exposed -> String -> Bool
 listsName es x = List.any (\(e : Import.Exposed) -> e.name == x) es
 
@@ -207,7 +251,7 @@ importedOf direct =
          (List.map
             (\(o : Own) -> mkImported o.name o.key c.module)
             (exposedOwn c))
-         (brokenIn c))
+         (List.append (reexports c) (brokenIn c)))
     direct
 
 withImport : Maybe (List Imported) -> Imported -> List Imported
@@ -316,7 +360,7 @@ aliasQOne done g q = case findChecked done q.module of
          (List.map
             (\(o : Own) -> mkImported o.name o.key c.module)
             (exposedOwn c))
-         (brokenIn c))
+         (List.append (reexports c) (brokenIn c)))
   -- (a module that did not load, its load's error said: what is used of
   -- it, `M.x`, is not an error of its own)
   Nothing -> Globals.addBroken (q.alias ^ ".") g
@@ -337,16 +381,27 @@ ownInstances c =
        (\(i : Globals.Instance) -> i.module == c.module)
        (Globals.instancesOf c.top.globals))
 
+ownExposedInstances : Checked -> List Globals.Instance
+ownExposedInstances c =
+  let exposed = exposedOwn c
+  in List.map
+    (\k -> { key = k, module = c.module })
+    (List.keepIf
+       (\k -> List.any (\(o : Own) -> o.key == k) exposed)
+       (ownInstances c))
+
+exposedInstancesOf : Checked -> List Globals.Instance
+exposedInstancesOf c =
+  List.append
+    (ownExposedInstances c)
+    (List.map
+       (\(o : Imported) -> { key = o.key, module = o.module })
+       (reexports c))
+
 exposedInstances : Checked -> List String
 exposedInstances c =
-  let exposed = exposedOwn c
-  in List.keepIf
-    (\k -> List.any (\(o : Own) -> o.key == k) exposed)
-    (ownInstances c)
+  List.map (\(i : Globals.Instance) -> i.key) (exposedInstancesOf c)
 
--- | the instances of the modules a file imports, by name or by alias --
--- | not those of what they import, nor those they do not expose -- in
--- | scope for its instance searches
 withImportedInstances : List Checked
                       -> List String
                       -> Globals.Globals
@@ -356,9 +411,9 @@ withImportedInstances done modules g =
     (\g2 m -> case findChecked done m of
      Just c ->
        List.foldl
-         (\g3 k -> Globals.addInstance k c.module g3)
+         (\g3 (i : Globals.Instance) -> Globals.addInstance i.key i.module g3)
          g2
-         (exposedInstances c)
+         (exposedInstancesOf c)
      Nothing -> g2)
     g
     modules
@@ -788,7 +843,7 @@ claimDiag code sp msg =
   { code = code, severity = SError, msg = msg, span = sp, note = Nothing }
 
 listedName : String -> String
-listedName x = if Import.isIdent x then x else "(" ^ x ^ ")"
+listedName x = if Import.isListedName x then x else "(" ^ x ^ ")"
 
 isDataKey : Globals.Globals -> String -> Bool
 isDataKey g k = case Globals.lookupEntry g k of
@@ -804,6 +859,34 @@ ownKeyOf : List Own -> String -> Maybe String
 ownKeyOf [] x = Nothing
 ownKeyOf (o :: rest) x = if o.name == x then Just o.key else ownKeyOf rest x
 
+noTagsDiag : Import.Exposed -> Diag
+noTagsDiag x =
+  claimDiag
+    155
+    x.span
+    ("`"
+     ^ listedName x.name
+     ^ "` has no tags to expose: list it bare, `"
+     ^ listedName x.name
+     ^ "`")
+
+instanceKeyed : Globals.Globals -> Maybe String -> Bool
+instanceKeyed g (Just k) = Globals.isInstance g k
+instanceKeyed g Nothing = False
+
+importedDiags : Globals.Globals -> Import.Exposed -> List Diag
+importedDiags g x =
+  if isBrokenName g x.name then Nil
+  else if instanceKeyed g (definedKey (Globals.resolve g x.name))
+  then (if x.tags then [noTagsDiag x] else Nil)
+  else [ claimDiag
+         155
+         x.span
+         ("the module defines no `"
+          ^ listedName x.name
+          ^ "`: a module claim lists its own definitions and the instances it imports")
+       ]
+
 exposedDiag : Globals.Globals
             -> List Own
             -> List Import.Exposed
@@ -813,27 +896,8 @@ exposedDiag g own before x =
   if listsName before x.name
   then [claimDiag 155 x.span ("`" ^ listedName x.name ^ "` is listed twice")]
   else case ownKeyOf own x.name of
-    Nothing ->
-      if isBrokenName g x.name then Nil
-      else [ claimDiag
-             155
-             x.span
-             ("the module defines no `"
-              ^ listedName x.name
-              ^ "`: a module claim lists its own definitions")
-           ]
-    Just k ->
-      if x.tags && not (isDataKey g k)
-      then [ claimDiag
-             155
-             x.span
-             ("`"
-              ^ listedName x.name
-              ^ "` has no tags to expose: list it bare, `"
-              ^ listedName x.name
-              ^ "`")
-           ]
-      else Nil
+    Nothing -> importedDiags g x
+    Just k -> if x.tags && not (isDataKey g k) then [noTagsDiag x] else Nil
 
 exposedDiagsFrom : Globals.Globals
                  -> List Own

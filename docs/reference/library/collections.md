@@ -55,11 +55,6 @@ timesSeen ws w = HashMap.lookupOr (counts ws) w 0
 
 ## Instances come with their module
 
-An instance is in scope only in a module that imports the module it is
-defined in. Two collections lean on another's:
-
-- `std.hashtable` hashes its keys by `std.hashmap`'s `Hash`: import
-  `std.hashmap` as well for the `Hash` of strings, integers and the
-  like.
-- A `Set` is an `OrdMap` of its elements, so its `==`, `debug` and `for`
-  are `std.ordmap`'s: import `std.ordmap` as well.
+A `Set` is an `OrdMap` of its elements, so its `==`, `debug` and `for`
+are `std.ordmap`'s: import `std.ordmap` as well. `std.hashtable` exports
+`std.hashmap`'s `Hash` instances for its keys.

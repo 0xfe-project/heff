@@ -63,10 +63,14 @@ The list after the name says what an importer sees:
 - A type alias, a record type and a theory are always seen whole. `(..)`
   is only for data types (E0155).
 - An operator is written in parentheses.
+- An instance the module imports can be listed too, by its name in the
+  module: `instanceHashString`, or `HashMap.instanceHashString` through
+  an alias. An importer then has it in scope as if the module declared
+  it. Other imported names cannot be listed (E0155).
 - Each name is listed once (E0155).
 
 A module claim without a list, `module parse.surface`, exposes
-everything.
+everything it defines, and none of the instances it imports.
 
 ## Imports
 
@@ -126,7 +130,7 @@ Tags are not definitions: two data types may have tags of the same name.
 | Code | Meaning |
 |---|---|
 | E0153 | a name defined twice |
-| E0155 | an export list names something twice, or `(..)` on what is not a data type |
+| E0155 | an export list names something twice, an imported name that is not an instance, or `(..)` on what is not a data type |
 | E0156 | the module claim is missing |
 | E0157 | the module claim names another module |
 | E0353 | a name or a tag the module does not export |
