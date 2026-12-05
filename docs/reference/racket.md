@@ -26,7 +26,7 @@ tally ws = List.foldl (\m w -> HashMap.update m w 1 (\new old -> new + old)) Has
 |---|---|
 | `racket/base` functions, numbers, booleans | the prelude, there without an import |
 | `racket/list` | `List`, there without an import: `List.map`, `List.keepIf` |
-| `racket/string` | the prelude (`split`, `joinWith`, `trim`, `startsWith`, ...) and `import string as String` |
+| `racket/string` | `import string as String` (`String.split`, `String.join`, `String.trim`, `String.startsWith`, ...) |
 | characters | `Rune`, `import rune as Rune` |
 | vectors | `Array`, `import array as Array` |
 | hash tables | `import std.hashmap as HashMap`; `std.ordmap` keeps keys in order; `std.hashtable` in flat arrays |
@@ -57,13 +57,15 @@ A module is imported by a name where its names are the prelude's or
 - `/` and `%` on `Int` round down (Racket's `floor/` and `modulo`, not
   `quotient` and `remainder`): `-7 / 2` is `-4`, `-7 % 2` is `1`. Division
   by zero is `0`; `exception`'s `divOrThrow` throws instead.
-- A string is UTF-8 bytes. `strLength` and `strSlice` count bytes;
-  `Rune.count` counts runes. `strSlice` clamps an index past the end.
+- A string is UTF-8 bytes. `String.length` and `String.slice` count
+  bytes; `Rune.count` counts runes. `String.slice` clamps an index past
+  the end.
 - Case and character classes (`String.toUpper`, `Rune.isAlpha`) are
   ASCII's alone.
-- The string worked on comes last: `startsWith "he" s`, `split "," s`,
-  `String.replace "a" "b" s`, where Racket's `string-prefix?` takes the
-  string first.
+- The string worked on comes last: `String.startsWith "he" s`,
+  `String.split "," s`, `String.replace "a" "b" s`, where Racket's
+  `string-prefix?` takes the string first; an index into it comes after
+  it: `String.slice s i j`.
 - Arrays, maps and sets are values: `Array.set`, `HashMap.insert` give a
   new one, written in place where nothing else holds the old.
   `Array.set` out of range gives `Nothing`: it is a `Maybe (Array a)`.
