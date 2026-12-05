@@ -118,9 +118,9 @@ aliases-check: ## which aliases are not yet the table's words, no file written
 
 ##@ Documentation
 
-api: ## the library's API pages, for the site: docs/api/, made anew by heff doc (not kept in git)
-	rm -rf docs/api
-	$(HEFF) doc lib --out docs/api
+api: ## the library's API pages and the pages' code, for the site: docs/api/, made anew by heff doc (not kept in git)
+	rm -rf docs/api docs/.astro/data-store.json
+	$(HEFF) doc lib --out docs/api --pages docs
 
 ##@ Editors
 

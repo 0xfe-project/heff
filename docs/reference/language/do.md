@@ -94,7 +94,9 @@ or in `Co`.
 ## try
 
 ```haskell
+import co
 import exception
+import std.io
 
 parsed : {e : HFunctor} -> {{ex : exception String <: e}} -> String -> Co e Int
 parsed s = case parseInt s of
@@ -135,6 +137,7 @@ of its own effect, such as `with f := File.open path do` of `std.file`.
 ## with
 
 ```haskell
+import co
 import custodian
 import exception
 import std.process
@@ -220,8 +223,10 @@ Custodian.custody do` is how a thing comes to be in `k`'s:
 
 ```haskell
 import bytes as Bytes
+import co
 import custodian as Custodian
 import exception
+import resource
 import std.io
 import std.net as Net
 
@@ -341,6 +346,7 @@ it is whenever JavaScript's collector comes to it.
 
 ```haskell
 import boc as BOC
+import co
 
 paid : {e : HFunctor}
      -> {{bc : BOC.boc <: e}}
@@ -405,7 +411,9 @@ too, and the body's region: a name can be of a type that says the
 world around. A handler that gives its body a count of its own:
 
 ```haskell
+import co
 import state
+import std.io
 
 data Counter = MkCounter Int
 
@@ -460,6 +468,7 @@ body prints elsewhere, to a file or a buffer.
 
 ```haskell
 import boc as BOC
+import co
 
 -- | `n` taken from the stock once it has `n`: until then, the behaviour
 -- | lets go of the cown and waits for another to write it
