@@ -4,35 +4,34 @@
 
 ### Standard library
 
-- Breaking: strings' operations are `string`'s, `import string as String`: `String.length`, `slice`, `byteAt`, `fromByte`, `runes`, `fromRunes`, `runeAt` (and its type, `String.RuneAt`), `indexOf`, `contains`, `startsWith`, `endsWith`, `split`, `join` (was `joinWith`), `lines`, `unlines`, `words`, `unwords`, `trim`, `foldBytes`, `mapBytes` and `mapRunes`, beside what string had. The prelude has none of them; it keeps `^`, a string's `==`, `<` and `compare`, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`, and the primitives (`strLength`, `strSlice`, ...), each saying its `String` name. `strFind` is string's own: `String.indexOf` gives a `Maybe`.
-- Breaking: the prelude has an export list. Its helpers (`compareString`, `compareFloat`, the `utf8`/`utf16` readers behind a binary's segments, `bitsHasBytesAt`, `codePointOf`, ...) are its own; the primitives, `isScalarValue`, the `unsafe*` encoders and the names a desugaring reaches by name (`typeOf`, `inferred`, `leaveScope`, `iterateOf`, `idBind`, `idPure`, `compareInt`) stay. Every name it exposes has doc text.
-- Breaking: `Array.set`, `modify`, `swap` and `removeAt` give a `Maybe (Array a)`, `Nothing` out of range; they gave the array as it was. In place still where nothing else holds the array. The new `array.unsafe` (`import array.unsafe as Unsafe`) has `Unsafe.set`, `modify`, `swap`, `removeAt` and `index`, for an index known in range: they give the array, or the element, itself, and out of range abandon with words (`Unsafe.set: index 5 out of range for length 3`). Slice bounds and `insertAt` still clamp. The prelude's `abandonWith why` abandons as `abandon` does, saying why: on stderr as `heff: why` where nothing catches it, and in a boc behaviour or a router's batch, lost alone, the others going on. Every precondition that abandoned says why now (`Math.power` below 0, `Random.below` and `between`), and `arrayIndex` out of range its index and length; std.ordmap's, std.period's and std.instant's invariants panic, naming themselves. The rule is in the reference: absence a `Maybe`, a broken precondition `abandonWith`, a failure to handle a throw, `panic` for invariants.
-- Breaking: `bytesSized` and `bitsSized` give a `Maybe`, `Nothing` where the size is past the length or below 0; `utf8Bytes`, `utf16Bytes` and `utf32Bytes` a `Maybe Bytes`, `Nothing` of what is no Unicode scalar value; std.period's `addToDate` and `addToTime` a `Maybe`, `Nothing` where the period has units the date or the time cannot take. Each abandoned. For an argument known to fit, the same names abandoning with words are in an `unsafe` module beside their home, as `array.unsafe` is: `bytes.unsafe`'s `bytesSized`, `bits.unsafe`'s `bitsSized`, `rune.unsafe`'s `utf8Bytes`, `utf16Bytes` and `utf32Bytes`, `std.period.unsafe`'s `addToDate` and `addToTime` (`Unsafe.addToDate: a period of time units, PT1H, on a date`). A binary's segments abandon as before, saying so by these names (`Unsafe.bytesSized: size 5 out of range for length 2`).
-- Breaking: the library takes its arguments in one order: the subject first, a function before it, a value looked for in a list before the list. The subject moved first in `String.indexOf s needle from`, `lastIndexOf`, `contains`, `startsWith`, `endsWith`, `occurrences`, `split s sep`, `cut`, `join strs sep`, `trimPrefix`, `trimSuffix`, `replace s old new`, `repeat s n`, `padStart s width fill` and `padEnd`; `Bytes.indexOf` and `Bytes.split`; `List.take xs n`, `List.drop`, `List.split` and `List.intersperse xs sep`; `Seq.take` and `Seq.drop`; `Stream.take src n`; `Path.isUnder p dir`; `Regex.replaceAll r s template`. `Set.keepIf p s` takes the predicate first, as the maps' `keepIf` does.
-- The binaries' and floats' primitives that abandon say why too (`bytesAt: index 9 out of range for length 2`, `bitsOfInt: size 70, out of range 0 to 64`, `floatBits: size 16, neither 64 nor 32`), and an array update or a binary read out of range abandons where its result is never used, as it does where it is: the compiler dropped it. A page's program run by Node.js that abandons where nothing catches it says so as a C program does, `heff: why`, exit 1, not Node.js's stack.
-- boc, std.http.bocserver and std.http.broadcast are no longer marked unstable.
-- std.tzdb: `today` and `localNow`, the date and the date and time of day now in the system's zone, in one call.
-- std.instant: `unixSeconds`, `fromUnixSeconds`, `unixMilliseconds` and `fromUnixMilliseconds`; std.duration: `toSeconds` and `toMilliseconds`, rounded down.
-- std.filesystem: `readLines`, a file's lines as std.file's `readLine` reads them; `appendFile`, a string written at a file's end; `writeFileBytes`, `writeFile` of `Bytes`.
-- std.ordmap, std.hashmap and std.hashtable share `null`, `singleton`, `lookupOr` (a default where the key is not bound), `mapValues`, `keepIf` (the predicate, of the key and the value, first) and `union`. std.ordmap and std.hashmap have `Equality` and `Debug` instances, as std.hashtable has, and so does a std.set through std.ordmap's; std.deque and std.heap have `Iterate`, `Equality` and `Debug`.
-- std.ordmap has an export list: its tree's tags and helpers are its own. std.math's `floatSin` to `floatPow` primitives are its own too; it has `logBase`, `truncate`, `isInfinite` and `power`, an integer to a power.
-- std.random: `randomInt lo hi` and `randomFloat`, a draw from a generator seeded by the system's randomness, no generator threaded; `draws` is exported; `between` says it includes its upper bound.
-- The reference has a page on the collections (which map to use) and one on dates and times (which type for what).
-- `Array` has `Equality`, `Order` (element by element, as `List`) and `Debug` (`fromList [1, 2]`) instances: arrays compare with `==` and `<` and print in tests.
-- list: `dropIf` (`keepIf` the other way round), `sortBy` (a comparison giving an `Ordering`), `groupOn` (neighbours of an equal key), `indexOf` (of an equal element), `minimumOn` and `maximumOn` (by a key), and `generate` (`f 0` to `f (n - 1)`).
-- exception: `runException err c`, a computation that only throws run to a plain `Either`, so a pure function may throw and be tested outside a world; and its handler, `caught`.
-- Docs and examples for the everyday entries of the prelude, list, rune and exception that had none; list, array and prelude examples show lists as `[1, 2]`.
-- std.cli: `readCommand k words` reads the words of a program that is one command, `k`, its name the program's: what they are read as, its help for `--help` (`usage: greet [--name NAME] [--loud]`, the name once), or what is wrong and how it is called. The examples' terms and the splitting's own names (`longNamed`, `distance`, `Splitter`, ...) are no longer exported.
-- boc: `with rs := BOC.awaitAll acts do ...` awaits the acts all at once, each outside every behaviour as `await`'s, and runs the body once every one has come to its value, `rs` what they came to in the order of `acts`; with cowns bound before it, a behaviour on them. "Fetch these and collect the answers" is a `with` of two lines.
-- std.http.router: `served address routes notFound` serves routes in one call -- compiled, the address listened on, the listener closed on SIGINT or SIGTERM -- and comes to `Right ()` once listening, or to an `Unserved` (the conflicts, or why it could not listen). A hello server's `main` is four lines.
-- std.http: `html status text` and `redirect location` (`303` unless `status :=` says otherwise) answer a request; `form r` and `formValue key r` read a urlencoded form posted. `BodyIs` and `headerIn`, the request reader's own, are no longer exported.
-- check: `assertThrows ERR c` fails the test unless `c` throws an `ERR`, and gives back what it threw, for the test to look at (rackunit's `check-exn`).
-- co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists: their API pages show what a program uses, not the helpers behind it (bench's runner, progress's drawing, wire's readers of each type, parallel's test fixture). Nothing hidden was used outside its module.
+- Breaking: string operations live in `string` (`import string as String`): `length`, `slice`, `byteAt`, `runes`, `indexOf`, `split`, `join` (was `joinWith`), `trim` and the rest. The prelude keeps `^`, comparison, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`.
+- Breaking: the prelude has an export list; its helpers are private.
+- Breaking: `Array.set`, `modify`, `swap` and `removeAt` return `Maybe (Array a)`, `Nothing` out of range. `array.unsafe` has the unchecked versions, which abandon with a message.
+- Breaking: `bytesSized`, `bitsSized`, `utf8Bytes`, `utf16Bytes`, `utf32Bytes`, `Period.addToDate` and `Period.addToTime` return `Maybe`. Unchecked versions are in `bytes.unsafe`, `bits.unsafe`, `rune.unsafe` and `std.period.unsafe`.
+- Breaking: one argument order across the library: subject first, function before it, needle before the list (`String.split s sep`, `List.take xs n`, `Regex.replaceAll r s template`).
+- `abandonWith why` abandons with a message, printed as `heff: why` when uncaught. Every abandoning precondition and primitive now says why (`bytesAt: index 9 out of range for length 2`).
+- boc, std.http.bocserver and std.http.broadcast are stable.
+- std.tzdb: `today`, `localNow`.
+- std.instant: `unixSeconds`, `fromUnixSeconds`, `unixMilliseconds`, `fromUnixMilliseconds`. std.duration: `toSeconds`, `toMilliseconds`.
+- std.filesystem: `readLines`, `appendFile`, `writeFileBytes`.
+- std.ordmap, std.hashmap, std.hashtable: `null`, `singleton`, `lookupOr`, `mapValues`, `keepIf`, `union`; `Equality` and `Debug` instances. std.deque and std.heap: `Iterate`, `Equality`, `Debug`.
+- std.math: `logBase`, `truncate`, `isInfinite`, `power`.
+- std.random: `randomInt lo hi` and `randomFloat`, seeded from the system.
+- `Array` has `Equality`, `Order` and `Debug` instances.
+- list: `dropIf`, `sortBy`, `groupOn`, `indexOf`, `minimumOn`, `maximumOn`, `generate`.
+- exception: `runException err c` runs a computation that only throws to an `Either`.
+- std.cli: `readCommand k words` parses a single-command program's arguments, with `--help` and usage errors.
+- boc: `with rs := BOC.awaitAll acts do ...` awaits several acts at once.
+- std.http.router: `served address routes notFound` compiles the routes, listens, and closes on SIGINT or SIGTERM.
+- std.http: `html`, `redirect`, `form`, `formValue`.
+- check: `assertThrows ERR c` passes when `c` throws an `ERR` and returns it.
+- std.ordmap, co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists.
 
 ### Documentation
 
-- `heff doc` writes code as HTML, its names linked to the entry of their definition and holding their type, which the site shows on hover (every use of the same name on the page lit up with it): each signature, `Type` and the type variables it binds among them, and the code of the doc comments, an example checked as the module it would be (a local's type, a `do` block's binding's), a doc test read in the module's scope. `--pages ROOT` does so for the Markdown pages under ROOT, their blocks of a page one module (a block indented in a list a fragment, read in that module's scope), into DIR/code.json, by which the site shows the tutorial's and the reference's code so. The code's colours are calmer, its letters heavier, on a light band. The `do` reference's examples import what they use.
-- A reference page on concurrency: which of boc, custodian, stream, generator, parallel, remote and std.reactor to reach for. Leaving a custody `with` does not shut its custodian down, said at `manage`; "thread" is "behaviour" where boc runs what was a thread.
+- `heff doc` renders code as HTML with names linked to their definitions and types on hover; `--pages ROOT` does the same for the site's Markdown pages.
+- Reference pages on collections, dates and times, and concurrency.
+- Examples for the everyday entries of the prelude, list, rune and exception.
 
 ## 0.7.0
 
