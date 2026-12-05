@@ -64,7 +64,10 @@ export default defineConfig({
     starlight({
       title: 'heff',
       customCss: ['./src/heff-code.css'],
-      head: [{ tag: 'script', content: readFileSync(new URL('./src/heff-code.js', import.meta.url), 'utf8') }],
+      head: [
+        { tag: 'script', content: readFileSync(new URL('./src/heff-code.js', import.meta.url), 'utf8') },
+        { tag: 'script', content: readFileSync(new URL('./src/sidebar.js', import.meta.url), 'utf8') },
+      ],
       components: { SiteTitle: './src/components/SiteTitle.astro', Banner: './src/components/Banner.astro' },
       sidebar: [
         { label: 'Tutorial', items: ['tutorial/first-program', 'tutorial/data', 'tutorial/effects', 'tutorial/own-effects', 'tutorial/terminal', 'tutorial/packages', 'tutorial/tests', 'tutorial/web'] },
