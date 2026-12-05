@@ -1,9 +1,76 @@
 module heff.elab.top
 
+import array as Array
+import heff.util.dict as Dict
 import heff.elab.eval as Eval
 import heff.elab.globals as Globals
 import heff.elab.syntax as Syntax
 import heff.elab.value as Value
+
+type ToLocals =
+  { el : Int -> Syntax.Tm -> Syntax.Tm, ty : Int -> Syntax.Ty -> Syntax.Ty }
+
+armToLocals : ToLocals
+            -> Int
+            -> Pair (Array String) Syntax.Tm
+            -> Pair (Array String) Syntax.Tm
+armToLocals r d (MkPair xs b) = MkPair xs (r.el (d + Array.length xs) b)
+
+toLocalsTermF : ToLocals
+              -> (String -> Maybe Int)
+              -> Int
+              -> Syntax.Tm
+              -> Syntax.Tm
+toLocalsTermF r at d (SGlobal x) = case at x of
+  Just i -> SLocal (d + i)
+  Nothing -> SGlobal x
+toLocalsTermF r at d (SCode a) = SCode (r.ty d a)
+toLocalsTermF r at d (SApp f a) = SApp (r.el d f) (r.el d a)
+toLocalsTermF r at d (SLam dom (MkAbs x b)) =
+  SLam (r.ty d dom) (MkAbs x (r.el (d + 1) b))
+toLocalsTermF r at d (SLam dom (AbsConst b)) =
+  SLam (r.ty d dom) (AbsConst (r.el d b))
+toLocalsTermF r at d (SCons c) = SCons (Dict.mapValues (r.el d) c)
+toLocalsTermF r at d (SProj e l) = SProj (r.el d e) l
+toLocalsTermF r at d (STag tg argv) = STag tg (Array.map (r.el d) argv)
+toLocalsTermF r at d (SMatch e cs) =
+  SMatch (r.el d e) (Dict.mapValues (armToLocals r d) cs)
+toLocalsTermF r at d (SSpecialize e l v) = SSpecialize (r.el d e) l (r.el d v)
+toLocalsTermF r at d (SIs e) = SIs (r.el d e)
+toLocalsTermF r at d (SRec e) = SRec (r.el d e)
+toLocalsTermF r at d (SFix dom (MkAbs x b)) =
+  SFix (r.ty d dom) (MkAbs x (r.el (d + 1) b))
+toLocalsTermF r at d (SFix dom (AbsConst b)) =
+  SFix (r.ty d dom) (AbsConst (r.el d b))
+toLocalsTermF r at d (SImplicit x e) = SImplicit x (r.el d e)
+toLocalsTermF r at d (SMetaApp m ix ty2) = SMetaApp m ix (r.ty d ty2)
+toLocalsTermF r at d t = t
+
+toLocalsTypeF : ToLocals
+              -> (String -> Maybe Int)
+              -> Int
+              -> Syntax.Ty
+              -> Syntax.Ty
+toLocalsTypeF r at d (SDecode e) = SDecode (r.el d e)
+toLocalsTypeF r at d (SFunction level dom (MkAbs x b) implicit dflt) =
+  SFunction level (r.ty d dom) (MkAbs x (r.ty (d + 1) b)) implicit dflt
+toLocalsTypeF r at d (SFunction level dom (AbsConst b) implicit dflt) =
+  SFunction level (r.ty d dom) (AbsConst (r.ty d b)) implicit dflt
+toLocalsTypeF r at d (SRecord level ft ds) =
+  SRecord level (Dict.mapValues (r.ty d) ft) ds
+toLocalsTypeF r at d (SSum vs) = SSum (Dict.mapValues (Array.map (r.ty d)) vs)
+toLocalsTypeF r at d (SIsTy a) = SIsTy (r.ty d a)
+toLocalsTypeF r at d (SPrimArray a) = SPrimArray (r.ty d a)
+toLocalsTypeF r at d t = t
+
+toLocalsWalk : (String -> Maybe Int) -> ToLocals
+toLocalsWalk at =
+  { el = \d t -> toLocalsTermF (toLocalsWalk at) at d t
+  , ty = \d t -> toLocalsTypeF (toLocalsWalk at) at d t
+  }
+
+toLocals : (String -> Maybe Int) -> Syntax.Tm -> Syntax.Tm
+toLocals at t = (toLocalsWalk at).el 0 t
 
 typeOf : Eval.Globals -> Syntax.Ty -> Value.Ty
 typeOf g tyStx = Value.nom (Eval.evalTy g N tyStx LNil)
@@ -18,6 +85,45 @@ valueOf g k tyStx bodyStx =
     (\u -> typeOf g tyStx)
     (Just
        (Eval.eval g De bodyStx (LSnoc LNil (\u -> valueOf g k tyStx bodyStx))))
+
+type Knotted = { key : String, ty : Syntax.Ty, body : Syntax.Tm }
+
+othersOf : List Knotted -> String -> List Knotted
+othersOf ds k = List.keepIf (\(d : Knotted) -> not (d.key == k)) ds
+
+indexFrom : Int -> List Knotted -> String -> Maybe Int
+indexFrom i [] x = Nothing
+indexFrom i (d :: rest) x =
+  if d.key == x then Just i else indexFrom (i + 1) rest x
+
+knotLocals : List Knotted -> Knotted -> Knotted
+knotLocals ds d =
+  { d | body = toLocals (indexFrom 1 (othersOf ds d.key)) d.body }
+
+knotValue : Eval.Globals -> List Knotted -> Knotted -> Value.V
+knotValue g ds d =
+  Value.reflect
+    (HGlobal d.key)
+    (\u -> SpId)
+    (\u -> typeOf g d.ty)
+    (Just
+       (Eval.eval
+          g
+          De
+          d.body
+          (LSnoc
+             (List.foldl
+                (\vs o -> LSnoc vs (\u -> knotValue g ds o))
+                LNil
+                (List.reverse (othersOf ds d.key)))
+             (\u -> knotValue g ds d))))
+
+knotValues : Eval.Globals -> List Knotted -> List (Pair String Value.V)
+knotValues g ds =
+  List.map (\(d : Knotted) -> MkPair d.key (knotValue g knotted d)) knotted
+  where
+  knotted : List Knotted
+  knotted = List.map (knotLocals ds) ds
 
 primValueOf : Eval.Globals -> String -> Syntax.Ty -> Value.V
 primValueOf g k tyStx =

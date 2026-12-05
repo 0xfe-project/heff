@@ -308,3 +308,21 @@ The block is built as one record of its definitions, so:
 - every definition in it needs a signature;
 - every signature is a function type, or an alias of one
   (`ones : List Int` is refused).
+
+Types that name each other go under `mutual` as well: a `data` or a
+record `type` there sees every type of the block. The block may hold
+the functions over them too.
+
+```haskell
+mutual
+  data Expr = Lit Int | Block (List Stmt)
+  data Stmt = Let String Expr | Do Expr
+
+  evalE : Expr -> Int
+  evalE (Lit n) = n
+  evalE (Block ss) = List.foldl (\acc s -> acc + evalS s) 0 ss
+
+  evalS : Stmt -> Int
+  evalS (Let _ e) = evalE e
+  evalS (Do e) = evalE e
+```

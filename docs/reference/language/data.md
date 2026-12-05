@@ -63,8 +63,10 @@ and written as the source writes the record, `{ x = 1, y = 2 }`. They
 are named `instanceEqualityTree`, and so on, and each parameter asks for
 the same theory of its type, as in `{a : Type} -> {{eqA : Equality a}}
 -> Equality (Tree a)`. `Order` needs `Equality` in the same list. A
-field may be the type itself, `Tree a`, but not hold it inside another
-type, as `List (Tree a)` does; such a type, one whose parameters are
+field may be the type itself, `Tree a`, or another type of its
+[`mutual` block](definitions.md#order) that derives the same theories,
+but not hold one inside another type, as `List (Tree a)` does; such a
+type, one whose parameters are
 written `(x : T)`, and a `type` that is no record type write their
 instances by hand.
 

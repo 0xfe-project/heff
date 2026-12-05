@@ -719,6 +719,7 @@ eqnsCons e esp (Just rest) =
 definesDecl : Presyntax.Decl -> Bool
 definesDecl (At (DeclTest _ _) _) = False
 definesDecl (At (DeclWatch _) _) = False
+definesDecl (At (DeclMutual _) _) = False
 definesDecl _ = True
 
 -- | the equations of `f` right under its signature, of the items after
@@ -2907,7 +2908,7 @@ derivedRank DerivedHash = 2
 derivedRank DerivedDebug = 3
 
 -- | a constructor, its tag and whether each field is the type itself
-type DerivedCon = { tag : String, own : List Bool }
+type DerivedCon = { tag : String, own : List (Maybe String) }
 
 -- | what the type is: a `data`'s constructors, or a record's fields
 data DerivedShape = OfData (List DerivedCon) | OfRecord (List String)
@@ -2916,9 +2917,10 @@ data DerivedShape = OfData (List DerivedCon) | OfRecord (List String)
 type Deriver = { name : String, params : List String, shape : DerivedShape }
 
 -- | a field, of the one value (`x`) and of the other (`y`)
-type DerivedField = { own : Bool, x : Presyntax.Expr, y : Presyntax.Expr }
+type DerivedField =
+  { own : Maybe Presyntax.Expr, x : Presyntax.Expr, y : Presyntax.Expr }
 
-fieldNamesFrom : String -> Int -> List Bool -> List String
+fieldNamesFrom : String -> Int -> List (Maybe String) -> List String
 fieldNamesFrom pre i [] = Nil
 fieldNamesFrom pre i (own :: rest) =
   (pre ^ debug i) :: fieldNamesFrom pre (i + 1) rest
@@ -2940,21 +2942,35 @@ dVar sp x = At (EVar x) sp
 dLib : Params.Span -> String -> Presyntax.Expr
 dLib sp k = At (ENotationVar k sp ("`deriving` needs `" ^ k ^ "`")) sp
 
-derivedFieldsFrom : Params.Span -> Int -> List Bool -> List DerivedField
-derivedFieldsFrom sp i [] = Nil
-derivedFieldsFrom sp i (own :: rest) =
-  { own = own, x = dVar sp ("x#" ^ debug i), y = dVar sp ("y#" ^ debug i) }
-  :: derivedFieldsFrom sp (i + 1) rest
+viaOf : (String -> Presyntax.Expr) -> Maybe String -> Maybe Presyntax.Expr
+viaOf at (Just t) = Just (at t)
+viaOf at Nothing = Nothing
 
-derivedFields : Params.Span -> DerivedCon -> List DerivedField
-derivedFields sp c = derivedFieldsFrom sp 1 c.own
+derivedFieldsFrom : Params.Span
+                  -> (String -> Presyntax.Expr)
+                  -> Int
+                  -> List (Maybe String)
+                  -> List DerivedField
+derivedFieldsFrom sp at i [] = Nil
+derivedFieldsFrom sp at i (own :: rest) =
+  { own = viaOf at own
+  , x = dVar sp ("x#" ^ debug i)
+  , y = dVar sp ("y#" ^ debug i)
+  }
+  :: derivedFieldsFrom sp at (i + 1) rest
+
+derivedFields : Params.Span
+              -> (String -> Presyntax.Expr)
+              -> DerivedCon
+              -> List DerivedField
+derivedFields sp at c = derivedFieldsFrom sp at 1 c.own
 
 -- | `r.x`
 dProj : Params.Span -> String -> String -> Presyntax.Expr
 dProj sp r x = Presyntax.app (dVar sp r) [At (EProject x) sp]
 
 recordField : Params.Span -> String -> DerivedField
-recordField sp x = { own = False, x = dProj sp "x#0" x, y = dProj sp "y#0" x }
+recordField sp x = { own = Nothing, x = dProj sp "x#0" x, y = dProj sp "y#0" x }
 
 recordFields : Params.Span -> List String -> List DerivedField
 recordFields sp xs = List.map (recordField sp) xs
@@ -3068,9 +3084,7 @@ equalLocal = "equal#deriving"
 
 equalField : Params.Span -> DerivedField -> Presyntax.Expr
 equalField sp f =
-  Presyntax.app
-    (if f.own then dVar sp equalLocal else dLib sp "prelude.equal")
-    [f.x, f.y]
+  Presyntax.app (fromMaybe (dLib sp "prelude.equal") f.own) [f.x, f.y]
 
 allEqual : Params.Span -> List DerivedField -> Presyntax.Expr
 allEqual sp [] = dTag sp "True"
@@ -3084,23 +3098,25 @@ allEqual sp (f :: rest) =
     ]
 
 equalEqn : Params.Span
+         -> (String -> Presyntax.Expr)
          -> DerivedCon
          -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
-equalEqn sp c =
+equalEqn sp at c =
   dEqn
     sp
     equalLocal
     [ dPat sp c.tag (fieldNamesFrom "x#" 1 c.own)
     , dPat sp c.tag (fieldNamesFrom "y#" 1 c.own)
     ]
-    (allEqual sp (derivedFields sp c))
+    (allEqual sp (derivedFields sp at c))
 
 equalEqns : Params.Span
+          -> (String -> Presyntax.Expr)
           -> DerivedShape
           -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
-equalEqns sp (OfData cons) =
+equalEqns sp at (OfData cons) =
   List.append
-    (List.map (equalEqn sp) cons)
+    (List.map (equalEqn sp at) cons)
     (otherwiseEqn
        cons
        (dEqn
@@ -3108,7 +3124,7 @@ equalEqns sp (OfData cons) =
           equalLocal
           [At (PatVar "_") sp, At (PatVar "_") sp]
           (dTag sp "False")))
-equalEqns sp (OfRecord xs) =
+equalEqns sp at (OfRecord xs) =
   [dEqn sp equalLocal (dBoth sp) (allEqual sp (recordFields sp xs))]
 
 -- | `instance instanceEqualityT`: the same constructor, and each field equal
@@ -3134,7 +3150,7 @@ equalityItems d sp =
             sp
             (dSelf sp d)
             (dArrow sp (dSelf sp d) (dVar sp "builtin.Bool")))
-         (equalEqns sp d.shape)
+         (equalEqns sp (\t -> dVar sp equalLocal) d.shape)
        ])
 
 compareLocal : String
@@ -3145,9 +3161,7 @@ rankLocal = "rank#deriving"
 
 compareField : Params.Span -> DerivedField -> Presyntax.Expr
 compareField sp f =
-  Presyntax.app
-    (if f.own then dVar sp compareLocal else dLib sp "prelude.compare")
-    [f.x, f.y]
+  Presyntax.app (fromMaybe (dLib sp "prelude.compare") f.own) [f.x, f.y]
 
 lexically : Params.Span -> List DerivedField -> Presyntax.Expr
 lexically sp [] = dTag sp "EQ"
@@ -3161,16 +3175,17 @@ lexically sp (f :: rest) =
     ]
 
 compareEqn : Params.Span
+           -> (String -> Presyntax.Expr)
            -> DerivedCon
            -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
-compareEqn sp c =
+compareEqn sp at c =
   dEqn
     sp
     compareLocal
     [ dPat sp c.tag (fieldNamesFrom "x#" 1 c.own)
     , dPat sp c.tag (fieldNamesFrom "y#" 1 c.own)
     ]
-    (lexically sp (derivedFields sp c))
+    (lexically sp (derivedFields sp at c))
 
 rankEqns : Params.Span
          -> Int
@@ -3206,13 +3221,15 @@ byRank sp =
     ]
 
 compareEqns : Params.Span
+            -> (String -> Presyntax.Expr)
+            -> Presyntax.Expr
             -> DerivedShape
             -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
-compareEqns sp (OfData cons) =
+compareEqns sp at otherwise (OfData cons) =
   List.append
-    (List.map (compareEqn sp) cons)
-    (otherwiseEqn cons (dEqn sp compareLocal (dBoth sp) (byRank sp)))
-compareEqns sp (OfRecord xs) =
+    (List.map (compareEqn sp at) cons)
+    (otherwiseEqn cons (dEqn sp compareLocal (dBoth sp) otherwise))
+compareEqns sp at otherwise (OfRecord xs) =
   [dEqn sp compareLocal (dBoth sp) (lexically sp (recordFields sp xs))]
 
 -- | `(eqA := ordA.eq)`, the equality of a parameter its order's
@@ -3261,7 +3278,11 @@ orderItems d sp =
                   sp
                   (dSelf sp d)
                   (dArrow sp (dSelf sp d) (dLib sp "prelude.Ordering")))
-               (compareEqns sp d.shape)
+               (compareEqns
+                  sp
+                  (\t -> dVar sp compareLocal)
+                  (byRank sp)
+                  d.shape)
              ]))
        sp)
 
@@ -3279,9 +3300,7 @@ dHashing sp k =
 
 hashField : Params.Span -> DerivedField -> Presyntax.Expr
 hashField sp f =
-  Presyntax.app
-    (if f.own then dVar sp hashLocal else dHashing sp "std.hashmap.hash")
-    [f.x]
+  Presyntax.app (fromMaybe (dHashing sp "std.hashmap.hash") f.own) [f.x]
 
 -- | each field's hash `combine`d onto `acc`, first to last
 combined : Params.Span -> Presyntax.Expr -> List DerivedField -> Presyntax.Expr
@@ -3294,31 +3313,38 @@ combined sp acc (f :: rest) =
 
 -- | a constructor declared `i`th: as `Nothing` hashes, `hash i`, with no
 -- | field; else from `i`, its fields `combine`d
-conHash : Params.Span -> Int -> DerivedCon -> List Bool -> Presyntax.Expr
-conHash sp i c [] =
+conHash : Params.Span
+        -> (String -> Presyntax.Expr)
+        -> Int
+        -> DerivedCon
+        -> List (Maybe String)
+        -> Presyntax.Expr
+conHash sp at i c [] =
   Presyntax.app
     (dHashing sp "std.hashmap.hash")
     [Presyntax.ann (At (EInt i) sp) (At (EWord IntWord) sp)]
-conHash sp i c _ = combined sp (At (EInt i) sp) (derivedFields sp c)
+conHash sp at i c _ = combined sp (At (EInt i) sp) (derivedFields sp at c)
 
 hashConEqns : Params.Span
+            -> (String -> Presyntax.Expr)
             -> Int
             -> List DerivedCon
             -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
-hashConEqns sp i [] = Nil
-hashConEqns sp i (c :: rest) =
+hashConEqns sp at i [] = Nil
+hashConEqns sp at i (c :: rest) =
   dEqn
     sp
     hashLocal
     [dPat sp c.tag (fieldNamesFrom "x#" 1 c.own)]
-    (conHash sp i c c.own)
-  :: hashConEqns sp (i + 1) rest
+    (conHash sp at i c c.own)
+  :: hashConEqns sp at (i + 1) rest
 
 hashEqns : Params.Span
+         -> (String -> Presyntax.Expr)
          -> DerivedShape
          -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
-hashEqns sp (OfData cons) = hashConEqns sp 0 cons
-hashEqns sp (OfRecord xs) =
+hashEqns sp at (OfData cons) = hashConEqns sp at 0 cons
+hashEqns sp at (OfRecord xs) =
   [ dEqn
     sp
     hashLocal
@@ -3347,55 +3373,47 @@ hashItems d sp =
          sp
          hashLocal
          (dArrow sp (dSelf sp d) (At (EWord IntWord) sp))
-         (hashEqns sp d.shape)
+         (hashEqns sp (\t -> dVar sp hashLocal) d.shape)
        ])
 
 dAppend : Params.Span -> Presyntax.Expr -> Presyntax.Expr -> Presyntax.Expr
 dAppend sp a b = Presyntax.app (dLib sp "prelude.^") [a, b]
 
-writtenField : Params.Span -> String -> DerivedField -> Presyntax.Expr
-writtenField sp local f =
-  Presyntax.app
-    (if f.own then dVar sp local else dLib sp "prelude.debug")
-    [f.x]
+writtenField : Params.Span -> DerivedField -> Presyntax.Expr
+writtenField sp f =
+  Presyntax.app (fromMaybe (dLib sp "prelude.debug") f.own) [f.x]
 
 writtenRest : Params.Span
-            -> String
             -> Presyntax.Expr
             -> List DerivedField
             -> Presyntax.Expr
-writtenRest sp local acc [] = dAppend sp acc (dStr sp ")")
-writtenRest sp local acc (f :: rest) =
+writtenRest sp acc [] = dAppend sp acc (dStr sp ")")
+writtenRest sp acc (f :: rest) =
   writtenRest
     sp
-    local
-    (dAppend sp (dAppend sp acc (dStr sp ") (")) (writtenField sp local f))
+    (dAppend sp (dAppend sp acc (dStr sp ") (")) (writtenField sp f))
     rest
 
 -- | `C`, or `C (x) (y)`, each field as its `debug` writes it
-writtenOf : Params.Span
-          -> String
-          -> String
-          -> List DerivedField
-          -> Presyntax.Expr
-writtenOf sp local tag [] = dStr sp tag
-writtenOf sp local tag (f :: rest) =
+writtenOf : Params.Span -> String -> List DerivedField -> Presyntax.Expr
+writtenOf sp tag [] = dStr sp tag
+writtenOf sp tag (f :: rest) =
   writtenRest
     sp
-    local
-    (dAppend sp (dStr sp (tag ^ " (")) (writtenField sp local f))
+    (dAppend sp (dStr sp (tag ^ " (")) (writtenField sp f))
     rest
 
 writtenEqn : Params.Span
+           -> (String -> Presyntax.Expr)
            -> String
            -> DerivedCon
            -> Params.Spanned (Presyntax.Equation Presyntax.Expr)
-writtenEqn sp local c =
+writtenEqn sp at local c =
   dEqn
     sp
     local
     [dPat sp c.tag (fieldNamesFrom "x#" 1 c.own)]
-    (writtenOf sp local c.tag (derivedFields sp c))
+    (writtenOf sp c.tag (derivedFields sp at c))
 
 recordRest : Params.Span -> Presyntax.Expr -> List String -> Presyntax.Expr
 recordRest sp acc [] = dAppend sp acc (dStr sp " }")
@@ -3405,7 +3423,7 @@ recordRest sp acc (x :: rest) =
     (dAppend
        sp
        (dAppend sp acc (dStr sp (", " ^ x ^ " = ")))
-       (writtenField sp "" (recordField sp x)))
+       (writtenField sp (recordField sp x)))
     rest
 
 -- | `{ x = 1, y = 2 }`, each field as its `debug` writes it
@@ -3417,15 +3435,16 @@ recordText sp (x :: rest) =
     (dAppend
        sp
        (dStr sp ("{ " ^ x ^ " = "))
-       (writtenField sp "" (recordField sp x)))
+       (writtenField sp (recordField sp x)))
     rest
 
 writtenEqns : Params.Span
+            -> (String -> Presyntax.Expr)
             -> String
             -> DerivedShape
             -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
-writtenEqns sp local (OfData cons) = List.map (writtenEqn sp local) cons
-writtenEqns sp local (OfRecord xs) =
+writtenEqns sp at local (OfData cons) = List.map (writtenEqn sp at local) cons
+writtenEqns sp at local (OfRecord xs) =
   [dEqn sp local [At (PatVar "x#0") sp] (recordText sp xs)]
 
 debugItems : Deriver -> Params.Span -> List Item
@@ -3447,7 +3466,11 @@ debugItems d sp =
          sp
          "debug#deriving"
          (dArrow sp (dSelf sp d) (At (EWord StringWord) sp))
-         (writtenEqns sp "debug#deriving" d.shape)
+         (writtenEqns
+            sp
+            (\t -> dVar sp "debug#deriving")
+            "debug#deriving"
+            d.shape)
        ])
 
 derivedItems : Deriver -> Pair Derived CST.Token -> List Item
@@ -3587,61 +3610,103 @@ mentionsFrom : Array CST.Token -> String -> Int -> Int -> Bool
 mentionsFrom ts name i j =
   i <= j && (tokNamed name (Array.index ts i) || mentionsFrom ts name (i + 1) j)
 
--- | whether the field is the type itself; one that holds it otherwise
--- | is refused, at `deriving`
+ownIn : List String -> List String -> CST.Expr -> Maybe String
+ownIn [] ps e = Nothing
+ownIn (g :: gs) ps e = if ownType g ps e then Just g else ownIn gs ps e
+
+mentionedIn : Array CST.Token -> List String -> CST.Expr -> Maybe String
+mentionedIn ts [] e = Nothing
+mentionedIn ts (g :: gs) e =
+  if mentionsFrom ts g (CST.firstE e).ix (CST.lastE e).ix then Just g
+  else mentionedIn ts gs e
+
+heldField : List String
+          -> CST.Token
+          -> CST.Token
+          -> Int
+          -> Maybe String
+          -> P (Maybe String)
+heldField ps dkw c i (Just name) =
+  throwP
+    (diag
+       (spanT dkw)
+       ("`deriving` cannot reach the `"
+        ^ name
+        ^ "` inside field "
+        ^ debug i
+        ^ " of `"
+        ^ c.text
+        ^ "`: a derived instance calls itself only on a field that is `"
+        ^ String.join (name :: ps) " "
+        ^ "`; write the instances of `"
+        ^ name
+        ^ "` by hand"))
+heldField ps dkw c i Nothing = pure Nothing
+
 fieldOwn : Array CST.Token
-         -> String
+         -> List String
          -> List String
          -> CST.Token
          -> CST.Token
          -> Int
          -> CST.Expr
-         -> P Bool
-fieldOwn ts name ps dkw c i e =
-  if ownType name ps (unparen e) then pure True
-  else if mentionsFrom ts name (CST.firstE e).ix (CST.lastE e).ix
-  then throwP
-      (diag
-         (spanT dkw)
-         ("`deriving` cannot reach the `"
-          ^ name
-          ^ "` inside field "
-          ^ debug i
-          ^ " of `"
-          ^ c.text
-          ^ "`: a derived instance calls itself only on a field that is `"
-          ^ String.join (name :: ps) " "
-          ^ "`; write the instances of `"
-          ^ name
-          ^ "` by hand"))
-  else pure False
+         -> P (Maybe String)
+fieldOwn ts grp ps dkw c i e = case ownIn grp ps (unparen e) of
+  Just g -> pure (Just g)
+  Nothing -> heldField ps dkw c i (mentionedIn ts grp e)
 
 fieldsOwn : Array CST.Token
-          -> String
+          -> List String
           -> List String
           -> CST.Token
           -> CST.Token
           -> Int
           -> List CST.Expr
-          -> P (List Bool)
-fieldsOwn ts name ps dkw c i [] = pure Nil
-fieldsOwn ts name ps dkw c i (e :: es) = do
-  own <- fieldOwn ts name ps dkw c i e
-  rest <- fieldsOwn ts name ps dkw c (i + 1) es
+          -> P (List (Maybe String))
+fieldsOwn ts grp ps dkw c i [] = pure Nil
+fieldsOwn ts grp ps dkw c i (e :: es) = do
+  own <- fieldOwn ts grp ps dkw c i e
+  rest <- fieldsOwn ts grp ps dkw c (i + 1) es
   pure (own :: rest)
 
 derivedCon : Array CST.Token
-           -> String
+           -> List String
            -> List String
            -> CST.Token
            -> CST.Expr
            -> P (List DerivedCon)
-derivedCon ts name ps dkw (ECon c args) = do
-  own <- fieldsOwn ts name ps dkw c 1 args
+derivedCon ts grp ps dkw (ECon c args) = do
+  own <- fieldsOwn ts grp ps dkw c 1 args
   pure [{ tag = c.text, own = own }]
-derivedCon ts name ps dkw _ = pure Nil
+derivedCon ts grp ps dkw _ = pure Nil
 
--- | `deriving` and the theories: their instances, each after the type
+type DerivingOf =
+  { deriver : Deriver, theories : List (Pair Derived CST.Token) }
+
+derivingOf : List String
+           -> CST.Token
+           -> List CST.Expr
+           -> Maybe (Pair CST.Token CST.Expr)
+           -> Maybe CST.DAlts
+           -> CST.Token
+           -> CST.Expr
+           -> P DerivingOf
+derivingOf grp name params universe alts dkw what = do
+  ks <- derivedTheories what
+  derivingAlts dkw (CST.altsOf alts)
+  derivingUniverse universe
+  ps <- traverseP derivingParam params
+  ts <- pGets (\s -> s.toks)
+  cons <- traverseP (derivedCon ts grp ps dkw) (CST.altsOf alts)
+  pure
+      { deriver =
+          { name = name.text
+          , params = ps
+          , shape = OfData (List.concatMap (\c -> c) cons)
+          }
+      , theories = ks
+      }
+
 derivingL : CST.Token
           -> List CST.Expr
           -> Maybe (Pair CST.Token CST.Expr)
@@ -3650,20 +3715,8 @@ derivingL : CST.Token
           -> P (List Item)
 derivingL name params universe alts Nothing = pure Nil
 derivingL name params universe alts (Just (MkPair dkw what)) = do
-  ks <- derivedTheories what
-  derivingAlts dkw (CST.altsOf alts)
-  derivingUniverse universe
-  ps <- traverseP derivingParam params
-  ts <- pGets (\s -> s.toks)
-  cons <- traverseP (derivedCon ts name.text ps dkw) (CST.altsOf alts)
-  pure
-      (List.concatMap
-         (derivedItems
-            { name = name.text
-            , params = ps
-            , shape = OfData (List.concatMap (\c -> c) cons)
-            })
-         (inDerivedOrder ks))
+  o <- derivingOf [name.text] name params universe alts dkw what
+  pure (List.concatMap (derivedItems o.deriver) (inDerivedOrder o.theories))
 
 fieldDeclName : Params.Spanned
                 (Presyntax.FieldDecl Presyntax.Expr Presyntax.Expr)
@@ -4078,14 +4131,15 @@ mutualOut ksp bsp m k defs =
     (mutualKnot (At (EVar m) ksp) k bsp (rightsOf defs)
      :: List.concatMap (mutualPublic k) defs)
 
--- | `mutual` and its definitions
-mutualL : Lw -> CST.Token -> List CST.Decl -> P (List Item)
-mutualL r kw ds = case firstSig ds of
+-- | the block's definitions by equations
+mutualFunsL : Lw -> CST.Token -> List CST.Decl -> P (List Item)
+mutualFunsL r kw [] = pure Nil
+mutualFunsL r kw ds = case firstSig ds of
   Nothing ->
     throwP
       (diag
          (spanT kw)
-         "a `mutual` block holds definitions, each a signature and its equations")
+         "a `mutual` block holds definitions, each a signature and its equations, and types, each a `data` or a record `type`")
   Just f1 -> do
     items <- mutualItems r (Presyntax.knotName f1) ds
     case List.mapMaybe id (List.map unevenDiag (mutualDefs items)) of
@@ -4098,6 +4152,319 @@ mutualL r kw ds = case firstSig ds of
              (Presyntax.knotType f1)
              (Presyntax.knotName f1)
              (mutualDefs items))
+
+derivedLocal : Derived -> String
+derivedLocal DerivedEquality = equalLocal
+derivedLocal DerivedOrder = compareLocal
+derivedLocal DerivedHash = hashLocal
+derivedLocal DerivedDebug = "debug#deriving"
+
+helperName : Derived -> String -> String
+helperName k t = derivedLocal k ^ "#" ^ t
+
+knotHelper : Params.Span -> String -> Derived -> String -> Presyntax.Expr
+knotHelper sp knot k t =
+  Presyntax.app (dVar sp knot) [At (EProject (helperName k t)) sp]
+
+helperType : Params.Span
+           -> Deriver
+           -> Presyntax.Expr
+           -> String
+           -> Presyntax.Expr
+           -> Presyntax.Expr
+helperType sp d th pre fn =
+  typeParamsOver sp d.params (instanceArgsOver sp th pre d.params fn)
+
+helperOf : Params.Span
+         -> Deriver
+         -> Derived
+         -> Presyntax.Expr
+         -> List (Params.Spanned (Presyntax.Equation Presyntax.Expr))
+         -> MutualDef
+helperOf sp d k ty eqns =
+  { name = helperName k d.name
+  , span = sp
+  , ty = ty
+  , eqns = eqns
+  , whole = sp
+  }
+
+helperDef : String -> Deriver -> Pair Derived CST.Token -> MutualDef
+helperDef knot d (MkPair DerivedEquality t) =
+  helperOf
+    (spanT t)
+    d
+    DerivedEquality
+    (helperType
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Equality")
+       "eq"
+       (dArrow
+          (spanT t)
+          (dSelf (spanT t) d)
+          (dArrow
+             (spanT t)
+             (dSelf (spanT t) d)
+             (dVar (spanT t) "builtin.Bool"))))
+    (equalEqns (spanT t) (knotHelper (spanT t) knot DerivedEquality) d.shape)
+helperDef knot d (MkPair DerivedOrder t) =
+  helperOf
+    (spanT t)
+    d
+    DerivedOrder
+    (helperType
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Order")
+       "ord"
+       (dArrow
+          (spanT t)
+          (dSelf (spanT t) d)
+          (dArrow
+             (spanT t)
+             (dSelf (spanT t) d)
+             (dLib (spanT t) "prelude.Ordering"))))
+    (compareEqns
+       (spanT t)
+       (knotHelper (spanT t) knot DerivedOrder)
+       (At
+          (ELocal (byRank (spanT t)) (rankDecls d (spanT t) d.shape))
+          (spanT t))
+       d.shape)
+helperDef knot d (MkPair DerivedHash t) =
+  helperOf
+    (spanT t)
+    d
+    DerivedHash
+    (helperType
+       (spanT t)
+       d
+       (dHashing (spanT t) "std.hashmap.Hash")
+       "hash"
+       (dArrow (spanT t) (dSelf (spanT t) d) (At (EWord IntWord) (spanT t))))
+    (hashEqns (spanT t) (knotHelper (spanT t) knot DerivedHash) d.shape)
+helperDef knot d (MkPair DerivedDebug t) =
+  helperOf
+    (spanT t)
+    d
+    DerivedDebug
+    (helperType
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Debug")
+       "shows"
+       (dArrow (spanT t) (dSelf (spanT t) d) (At (EWord StringWord) (spanT t))))
+    (writtenEqns
+       (spanT t)
+       (knotHelper (spanT t) knot DerivedDebug)
+       (helperName DerivedDebug d.name)
+       d.shape)
+
+fieldIs : Params.Span -> String -> String -> Presyntax.Expr
+fieldIs sp field x = At (EStruct [At (SetField field sp (dVar sp x)) sp]) sp
+
+helperInstance : Deriver -> Pair Derived CST.Token -> List Item
+helperInstance d (MkPair DerivedEquality t) =
+  instanceItems
+    (spanT t)
+    ("instanceEquality" ^ d.name)
+    (instanceTypeOf
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Equality")
+       (dLib (spanT t) "prelude.Equality")
+       "eq")
+    (fieldIs (spanT t) "equal" (helperName DerivedEquality d.name))
+helperInstance d (MkPair DerivedOrder t) =
+  instanceItems
+    (spanT t)
+    ("instanceOrder" ^ d.name)
+    (instanceTypeOf
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Order")
+       (dLib (spanT t) "prelude.Order")
+       "ord")
+    (Presyntax.app
+       (dLib (spanT t) "prelude.orderByCompare")
+       [ At
+         (ENamed
+            "eq"
+            (Presyntax.app
+               (dVar (spanT t) ("instanceEquality" ^ d.name))
+               (List.map (equalityOfOrder (spanT t)) d.params)))
+         (spanT t)
+       , dVar (spanT t) (helperName DerivedOrder d.name)
+       ])
+helperInstance d (MkPair DerivedHash t) =
+  instanceItems
+    (spanT t)
+    ("instanceHash" ^ d.name)
+    (instanceTypeOf
+       (spanT t)
+       d
+       (dHashing (spanT t) "std.hashmap.Hash")
+       (dHashing (spanT t) "std.hashmap.Hash")
+       "hash")
+    (fieldIs (spanT t) "hash" (helperName DerivedHash d.name))
+helperInstance d (MkPair DerivedDebug t) =
+  instanceItems
+    (spanT t)
+    ("instanceDebug" ^ d.name)
+    (instanceTypeOf
+       (spanT t)
+       d
+       (dLib (spanT t) "prelude.Debug")
+       (dLib (spanT t) "prelude.Debug")
+       "shows")
+    (fieldIs (spanT t) "debug" (helperName DerivedDebug d.name))
+
+ownsOf : DerivedShape -> List String
+ownsOf (OfData cons) =
+  List.concatMap (\(c : DerivedCon) -> List.mapMaybe id c.own) cons
+ownsOf (OfRecord xs) = Nil
+
+derivesIn : List DerivingOf -> String -> Derived -> Bool
+derivesIn os g k =
+  List.any
+    (\(o : DerivingOf) -> o.deriver.name == g && hasDerived k o.theories)
+    os
+
+reachedDerives : List DerivingOf
+               -> DerivingOf
+               -> Pair Derived CST.Token
+               -> String
+               -> P Unit
+reachedDerives os o k g =
+  if derivesIn os g (fst k) then pure MkUnit
+  else throwP
+      (diag
+         (spanT (snd k))
+         ("`"
+          ^ o.deriver.name
+          ^ "` derives `"
+          ^ (snd k).text
+          ^ "` and has a field of `"
+          ^ g
+          ^ "`, which does not: derive it for `"
+          ^ g
+          ^ "` too, or write their instances by hand"))
+
+derivesReached : List DerivingOf -> DerivingOf -> P Unit
+derivesReached os o = do
+  done <-
+    traverseP
+      (\k -> traverseP (reachedDerives os o k) (ownsOf o.deriver.shape))
+      o.theories
+  pure MkUnit
+
+blockDeriving : List String -> CST.Decl -> P (List DerivingOf)
+blockDeriving grp (DData kw name params universe alts (Just (MkPair dkw what))) = do
+  o <- derivingOf grp name params universe alts dkw what
+  pure [o]
+blockDeriving grp _ = pure Nil
+
+recordsApart : Array CST.Token -> List String -> CST.Decl -> P Unit
+recordsApart ts grp (DType kw name params eq body (Just (MkPair dkw what))) = do
+  done <- traverseP (\g -> recordOwn ts g dkw (unparen body)) grp
+  pure MkUnit
+recordsApart ts grp _ = pure MkUnit
+
+underived : CST.Decl -> CST.Decl
+underived (DData kw name params universe alts derived) =
+  DData kw name params universe alts Nothing
+underived d = d
+
+derivedPairs : DerivingOf -> List (Pair Deriver (Pair Derived CST.Token))
+derivedPairs o = List.map (\k -> MkPair o.deriver k) (inDerivedOrder o.theories)
+
+knotDerived : Params.Span -> List DerivingOf -> List Item
+knotDerived bsp os = case List.concatMap derivedPairs os of
+  [] -> Nil
+  MkPair d1 (MkPair k1 t1) :: rest ->
+    List.append
+      (mutualOut
+         (spanT t1)
+         bsp
+         (Presyntax.knotType (helperName k1 d1.name))
+         (Presyntax.knotName (helperName k1 d1.name))
+         (List.map
+            (\p ->
+               Right
+                 (helperDef
+                    (Presyntax.knotName (helperName k1 d1.name))
+                    (fst p)
+                    (snd p)))
+            (List.concatMap derivedPairs os)))
+      (List.concatMap
+         (\p -> helperInstance (fst p) (snd p))
+         (List.concatMap derivedPairs os))
+
+typeDeclName : CST.Decl -> List String
+typeDeclName (DData kw name params universe alts derived) = [name.text]
+typeDeclName (DType kw name params eq body derived) = [name.text]
+typeDeclName _ = Nil
+
+dataDeclName : CST.Decl -> List String
+dataDeclName (DData kw name params universe alts derived) = [name.text]
+dataDeclName _ = Nil
+
+isTypeDecl : CST.Decl -> Bool
+isTypeDecl d = not (List.null (typeDeclName d))
+
+typeDefine : Item -> Bool
+typeDefine (Whole (At (DeclDefine _ _ _ _ _) _)) = True
+typeDefine _ = False
+
+recordBody : CST.Token -> CST.Expr -> P Unit
+recordBody kw (Braces _ _ _ _) = pure MkUnit
+recordBody kw e =
+  throwP
+    (diag
+       (spanTE kw (CST.lastE e).end)
+       "a `type` of a `mutual` block is a record type, `{ x : A, ... }`")
+
+recordTypeOnly : CST.Decl -> P Unit
+recordTypeOnly (DType kw name params eq body derived) =
+  recordBody kw (unparen body)
+recordTypeOnly d = pure MkUnit
+
+-- | the block's types: their names, then each defined, then what each
+-- | derives
+mutualTypesL : Lw -> CST.Token -> List CST.Decl -> P (List Item)
+mutualTypesL r kw [] = pure Nil
+mutualTypesL r kw ds = do
+  checked <- traverseP recordTypeOnly ds
+  ts <- pGets (\s -> s.toks)
+  apart <- traverseP (recordsApart ts (List.concatMap typeDeclName ds)) ds
+  os <-
+    traverseP
+      (blockDeriving (List.concatMap dataDeclName ds))
+      ds
+  reached <-
+    traverseP
+      (derivesReached (List.concatMap (\o -> o) os))
+      (List.concatMap (\o -> o) os)
+  items <- block r.decl (List.map underived ds)
+  pure
+      (Whole (At (DeclMutual (List.concatMap typeDeclName ds)) (spanT kw))
+       :: List.append
+         (List.keepIf typeDefine (List.concatMap (\x -> x) items))
+         (List.append
+            (List.keepIf
+               (\it -> not (typeDefine it))
+               (List.concatMap (\x -> x) items))
+            (knotDerived
+               (spanTE kw (lastDEnd ds kw.end))
+               (List.concatMap (\o -> o) os))))
+
+-- | `mutual` and its types and definitions, the types first
+mutualL : Lw -> CST.Token -> List CST.Decl -> P (List Item)
+mutualL r kw ds = do
+  types <- mutualTypesL r kw (List.keepIf isTypeDecl ds)
+  funs <- mutualFunsL r kw (List.keepIf (\d -> not (isTypeDecl d)) ds)
+  pure (List.append types funs)
 
 -- | a declaration, lowered: what it is before signatures meet equations
 declL : Lw -> CST.Decl -> P (List Item)
@@ -4160,10 +4527,10 @@ prescanGo ts k inMutual acc = case Array.index ts k of
       if t.first && t.col == 0 && t.kind == "kw" && t.text == "mutual"
       then prescanGo ts (k + 1) True acc
       else if t.first
-              && t.col == 0
+              && (t.col == 0 || inMutual)
               && t.kind == "kw"
               && List.elem t.text ["data", "type", "theory", "instance"]
-      then prescanGo ts (k + 1) False (u.text :: acc)
+      then prescanGo ts (k + 1) (inMutual && t.col > 0) (u.text :: acc)
       else if t.first
               && (t.col == 0 || inMutual)
               && (t.kind == "var" || t.kind == "con")
