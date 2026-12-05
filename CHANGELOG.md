@@ -8,6 +8,7 @@
 - boc: `with rs := BOC.awaitAll acts do ...` awaits the acts all at once, each outside every behaviour as `await`'s, and runs the body once every one has come to its value, `rs` what they came to in the order of `acts`; with cowns bound before it, a behaviour on them. "Fetch these and collect the answers" is a `with` of two lines.
 - std.http.router: `served address routes notFound` serves routes in one call -- compiled, the address listened on, the listener closed on SIGINT or SIGTERM -- and comes to `Right ()` once listening, or to an `Unserved` (the conflicts, or why it could not listen). A hello server's `main` is four lines.
 - std.http: `html status text` and `redirect location` (`303` unless `status :=` says otherwise) answer a request; `form r` and `formValue key r` read a urlencoded form posted. `BodyIs` and `headerIn`, the request reader's own, are no longer exported.
+- check: `assertThrows ERR c` fails the test unless `c` throws an `ERR`, and gives back what it threw, for the test to look at (rackunit's `check-exn`).
 
 ## 0.7.0
 

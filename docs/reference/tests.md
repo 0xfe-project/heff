@@ -66,8 +66,10 @@ A test is a top-level definition of type `Test`, from `import check`.
 - `property NAME body` runs `body` a hundred times. `forAll` draws a
   value from a generator (`import generator as Generator`).
 - `group NAME tests` puts tests under a name.
-- `assertEqual`, `assert` and `failure` check; `label` counts the runs it
-  is in; `skip WHY` says a test cannot run here, and is counted apart.
+- `assertEqual`, `assert` and `failure` check; `assertThrows ERR c`
+  fails unless `c` throws an `ERR`, and gives back what it threw;
+  `label` counts the runs it is in; `skip WHY` says a test cannot run
+  here, and is counted apart.
 
 A property that fails is shrunk to a small counterexample, which is
 printed with the seed to run it again (`--seed N`). The default seed is
