@@ -31,11 +31,12 @@ GEN ?= 60 1##    sanitize, tsan: HEFF_GEN of test/backends.hf, N SEED: programs 
 RUN ?=##         test, golden: heff test's --run, the tests run (all when empty)
 TARGETS ?=##     native: zig targets, e.g. "x86_64-linux-musl aarch64-macos"
 BENCH ?=##       bench: bench/run.mjs's arguments, e.g. "--runs 5 pure"
+V ?=##           version: the release's version, X.Y.Z
 
 .NOTPARALLEL:
 .PHONY: help build build-seed boot native release test test-compiler test-lsp \
   test-backends test-fixpoint test-asan check golden sanitize tsan fmt \
-  fmt-check aliases aliases-check api bat bat-check zed-grammar zed-grammar-check vsix install install-all bench clean
+  fmt-check aliases aliases-check api bat bat-check zed-grammar zed-grammar-check zed-rev version vsix install install-all bench clean
 
 help: ## this list
 	@echo "make TARGET [VARIABLE=VALUE...]"
@@ -137,6 +138,12 @@ zed-grammar-check: zed-grammar ## is the parser made from grammar.js as it is, a
 	git diff --exit-code -- editors/tree-sitter-heff/src
 	cd editors/tree-sitter-heff && find ../../lib ../../src ../../examples ../../app -name '*.hf' -not -path '*/.heff/*' \
 	  | tree-sitter parse --quiet --stat --paths /dev/stdin
+
+zed-rev: ## Zed's extension.toml names the last commit of editors/tree-sitter-heff, for Zed to read the grammar at
+	$(NODE) scripts/version.mjs rev
+
+version: ## every file's version V, Zed's grammar rev, and CHANGELOG's Unreleased as V released today
+	$(NODE) scripts/version.mjs set $(V)
 
 # (npm ci where the packages are not installed, or the lock changed:
 # npm keeps its own lock, of what it installed, in node_modules/)

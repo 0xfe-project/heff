@@ -11,8 +11,9 @@ writes it.
 The highlighting is the tree-sitter grammar of
 [`editors/tree-sitter-heff`](../tree-sitter-heff/grammar.js), which Zed
 reads from git: from this repository at the commit `extension.toml`
-names (`[grammars.heff]`'s `rev`).  After changing the grammar, commit
-it, then name that commit there.
+names (`[grammars.heff]`'s `rev`): the grammar's last commit, set by
+`make version` at each release, or by `make zed-rev` once a grammar
+change is pushed.
 
 The server is a heff executable, run as `heff lsp --stdio`: the one
 `lsp.heff.binary.path` names, else the `heff` on the `PATH`, else the heff

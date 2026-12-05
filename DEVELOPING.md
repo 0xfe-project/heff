@@ -89,10 +89,12 @@ home, so the heff in it finds its library and its version beside its
 The same source, by the same zig, makes the same archives, byte for
 byte: the entries
 sorted by path, of no owner, of time 0 (1980-01-01 in a zip, its
-first) and of mode 755 or 644.  A tag `vX.Y.Z` pushed to GitHub runs
-`.github/workflows/release.yml`, which checks that the tag is the
-version, makes the release and the VS Code extension, tries each
-archive where there is a runner for it, and publishes them.
+first) and of mode 755 or 644.  `make version V=X.Y.Z` writes the
+version into every file that holds it, points Zed at the grammar's last
+commit, and dates CHANGELOG's Unreleased section.  A tag `vX.Y.Z` pushed
+to GitHub runs `.github/workflows/release.yml`, which checks all of
+that against the tag, makes the release and the VS Code extension, tries
+each archive where there is a runner for it, and publishes them.
 
 `make clean` removes what the builds and the tests made under `.heff/`,
 keeping the caches (`vN/`, `bN/`, the parts zig built in `out/heff.o/`
@@ -217,6 +219,7 @@ queries over `editors/tree-sitter-heff`, a tree-sitter grammar written
 for it ([its README](editors/zed/README.md)).  The grammar is lines of
 tokens, as the VS Code grammar sees them; after changing `grammar.js`,
 `make zed-grammar` makes `src/parser.c` again (Zed reads it from git, at
-the commit `extension.toml` names), and `make zed-grammar-check` fails
+the commit `extension.toml` names, which `make zed-rev` and `make
+version` set to the grammar's last commit), and `make zed-grammar-check` fails
 where it is not made from `grammar.js`, or where a `.hf` file here does
 not read.
