@@ -96,6 +96,7 @@ export default defineConfig({
             'reference/commands',
             'reference/tests',
             'reference/benchmarks',
+            'reference/concurrency',
             'reference/providers',
           ],
         },

@@ -175,7 +175,7 @@ What a `with` like `withProcess` holds lives as long as the program can
 reach it. When its body ends, the `with` lets go of its hold:
 
 - where it held the thing alone, the thing is ended there;
-- where the body gave it to another, a thread spawned in the body
+- where the body gave it to another, a behaviour spawned in the body
   given the `With s r` by value, it is ended once the last holder
   lets go of it. The `with` does not wait.
 
@@ -184,7 +184,7 @@ A thing that fails to end, now or later, is not thrown to the
 outside every custodian's `with`, that is the program's failure: it is
 printed and the program ends, as with an uncaught failure.
 
-So a thread can use a command or a connection after the `with` that
+So a behaviour can use a command or a connection after the `with` that
 made it has ended. On the C backend "lets go" is the runtime's count of
 references, so a thing is ended as soon as its last holder is done
 with it. JavaScript keeps no such count; a `with` there lets go of its
@@ -251,7 +251,9 @@ served l = do
   another's body too.
 - `with k := Custodian.contained do` is the same, and `k` contains its
   failures (below).
-- `Custodian.manage c stop` gives it something to run at its shutdown;
+- `Custodian.manage c stop` gives it something to run at its shutdown,
+  not as the `with` of `c` ends: a block that wants it run then calls
+  `Custodian.shutdown c` last;
 - `Custodian.make` makes a custodian under the one it is made in;
   `Custodian.under c`, one under `c`, shut down with it;
 - `Custodian.shutdown c` ends the things in its custody, runs

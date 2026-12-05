@@ -9,6 +9,8 @@
 - std.http.router: `served address routes notFound` serves routes in one call -- compiled, the address listened on, the listener closed on SIGINT or SIGTERM -- and comes to `Right ()` once listening, or to an `Unserved` (the conflicts, or why it could not listen). A hello server's `main` is four lines.
 - std.http: `html status text` and `redirect location` (`303` unless `status :=` says otherwise) answer a request; `form r` and `formValue key r` read a urlencoded form posted. `BodyIs` and `headerIn`, the request reader's own, are no longer exported.
 - check: `assertThrows ERR c` fails the test unless `c` throws an `ERR`, and gives back what it threw, for the test to look at (rackunit's `check-exn`).
+- co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists: their API pages show what a program uses, not the helpers behind it (bench's runner, progress's drawing, wire's readers of each type, parallel's test fixture). Nothing hidden was used outside its module.
+- A reference page on concurrency: which of boc, custodian, stream, generator, parallel, remote and std.reactor to reach for, and Racket's threads, channels, `sync`, custodians, `parameterize` and `dynamic-wind` in heff's terms. Leaving a custody `with` does not shut its custodian down, said at `manage`; "thread" is "behaviour" where boc runs what was a thread.
 
 ## 0.7.0
 
