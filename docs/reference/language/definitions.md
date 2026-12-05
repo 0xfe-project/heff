@@ -247,10 +247,14 @@ which tags the type has is not looked at there.
 Four ways, each for its own case:
 
 - Absence is a result: a `Maybe`. `Array.index`, `List.head`, a map's
-  `lookup`, `parseInt` give `Nothing`.
+  `lookup`, `parseInt` give `Nothing`, and so does `Array.set` out of
+  range: an update at an index is safe by default.
 - A precondition the caller broke abandons with words:
   `abandonWith "Array.set: index 5 out of range for length 3"`, naming
-  the function and the values. It is contained: a boc behaviour or a
+  the function and the values. A function that may abandon so says it
+  in its name or its module's: `array.unsafe`'s `Unsafe.set` and
+  `Unsafe.index` are for an index known in range, giving the array or
+  the element itself, abandoning out of range. It is contained: a boc behaviour or a
   router's batch that abandons is lost alone, said on stderr, and the
   others go on; in a plain `main` the program says it and exits 1.
   Fuel's limit, a test's runner and the language server catch it as

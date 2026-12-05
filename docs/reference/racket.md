@@ -65,9 +65,11 @@ A module is imported by a name where its names are the prelude's or
   `String.replace "a" "b" s`, where Racket's `string-prefix?` takes the
   string first.
 - Arrays, maps and sets are values: `Array.set`, `HashMap.insert` give a
-  new one, written in place where nothing else holds the old. An
-  `Array.set` out of range abandons with words, as `vector-set!` raises
-  `exn:fail:contract`; `Array.trySet` gives `Nothing` instead.
+  new one, written in place where nothing else holds the old.
+  `Array.set` out of range gives `Nothing`: it is a `Maybe (Array a)`.
+  `vector-set!`'s own, raising `exn:fail:contract` out of range, is
+  `Unsafe.set` (`import array.unsafe as Unsafe`), which abandons with
+  words and gives the array itself.
 - `==` is the type's `Equality` (Racket's `equal?`); there is no `eq?`.
 - A broken precondition is `abandonWith "why"`, Racket's
   `exn:fail:contract`: a behaviour or a router's batch is lost alone, a
@@ -199,8 +201,8 @@ A module is imported by a name where its names are the prelude's or
 | `make-vector` | `Array.replicate n x` |
 | `build-vector` | `Array.generate n f` |
 | `vector-length` | `Array.length` |
-| `vector-ref` | `Array.index xs i` (a `Maybe`) |
-| `vector-set!` | `Array.set xs i x`, a new array |
+| `vector-ref` | `Array.index xs i` (a `Maybe`); `Unsafe.index xs i` |
+| `vector-set!` | `Unsafe.set xs i x`, a new array; `Array.set xs i x` (a `Maybe`) |
 | `vector-fill!` | `Array.fill xs x` |
 | `vector-copy` of a range | `Array.slice xs i j` |
 | `vector-append` | `Array.append` |
