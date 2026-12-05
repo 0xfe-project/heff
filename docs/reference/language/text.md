@@ -46,16 +46,16 @@ bytes), but a string may hold any bytes, such as what a file gave, or
 
 ## Interpolation
 
-`\(e)` in a string literal inserts the expression `e`, which must be a
-`String`: `"n = \(debug n)!"` is `"n = " ^ (debug n : String) ^ "!"`.
-Any other type is an error there, unless a `Coe` instance turns it into
-a `String`. A string pattern cannot interpolate.
+`\(e)` in a string literal inserts the expression `e` as `show` makes it
+text: `"n = \(n)!"` is `"n = " ^ show n ^ "!"`. A string is inserted as
+it is, without quotes; a type with no `Show` instance is an error there.
+A string pattern cannot interpolate.
 
 ```haskell
 -- | >>> report "pens" 2
 -- | "2 pens: [pens!]"
 report : String -> Int -> String
-report what n = "\(debug n) \(what): [\(what ^ "!")]"
+report what n = "\(n) \(what): [\(what ^ "!")]"
 ```
 
 ## Operations

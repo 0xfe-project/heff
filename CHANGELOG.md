@@ -4,7 +4,7 @@
 
 ### Language
 
-- String interpolation: `"n = \(e)!"` is `"n = " ^ (e : String) ^ "!"`; `\(` no longer stands for `(`.
+- String interpolation: `"n = \(n)"` is `"n = " ^ show n`; `\(` no longer stands for `(`.
 
 ### Standard library
 
