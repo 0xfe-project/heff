@@ -27,7 +27,7 @@
 
 ### Documentation
 
-- `heff doc` writes each signature as HTML: every name in it links to the page and entry of its definition, and holds its signature, which the site shows on hover (every use of the same name on the page lit up with it). The API pages' signatures are coloured by heff's own reading of them.
+- `heff doc` writes code as HTML, its names linked to the entry of their definition and holding their type, which the site shows on hover (every use of the same name on the page lit up with it): each signature, `Type` and the type variables it binds among them, and the code of the doc comments, an example checked as the module it would be (a local's type, a `do` block's binding's), a doc test read in the module's scope. `--pages ROOT` does so for the Markdown pages under ROOT, their blocks of a page one module (a block indented in a list a fragment, read in that module's scope), into DIR/code.json, by which the site shows the tutorial's and the reference's code so. The code's colours are calmer, its letters heavier, on a light band. The `do` reference's examples import what they use.
 - A reference page, Coming from Racket: `racket/base`, `racket/list` and `racket/string` names, vectors, hash tables and exceptions, and where heff's behave differently.
 - A reference page on concurrency: which of boc, custodian, stream, generator, parallel, remote and std.reactor to reach for, and Racket's threads, channels, `sync`, custodians, `parameterize` and `dynamic-wind` in heff's terms. Leaving a custody `with` does not shut its custodian down, said at `manage`; "thread" is "behaviour" where boc runs what was a thread.
 

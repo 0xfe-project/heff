@@ -3,19 +3,19 @@ module heff.build.docpages
 import co
 import heff.build.commands as Commands
 import heff.build.driver as Driver
+import heff.build.highlight as Highlight
+import heff.build.load as Load
 import heff.build.query as Query
 import heff.build.session as Session
 import heff.build.testing as Testing
 import heff.elab.params as Params
 import heff.lsp.report as Report
-import heff.syntax.fmt.lex as Lex
-import heff.syntax.format as Format
 import heff.util.files as Files
 import heff.util.hostpath as HostPath
 import std.filesystem
-import std.html as HTML
 import std.io
 import std.ordmap as OrdMap
+import json as JSON
 import std.path as Path
 import std.process
 import std.progress as Progress
@@ -76,55 +76,6 @@ docAbove c Nothing = ""
 part : String -> String
 part text = if strEq (trim text) "" then "" else trim text ^ "\n\n"
 
-opWord : Int -> String
-opWord b =
-  if b == 60 then "lt"
-  else if b == 62 then "gt"
-  else if b == 43 then "plus"
-  else if b == 45 then "minus"
-  else if b == 42 then "star"
-  else if b == 47 then "slash"
-  else if b == 61 then "eq"
-  else if b == 58 then "colon"
-  else if b == 46 then "dot"
-  else if b == 124 then "bar"
-  else if b == 38 then "amp"
-  else if b == 94 then "caret"
-  else if b == 36 then "dollar"
-  else if b == 33 then "bang"
-  else if b == 63 then "question"
-  else if b == 126 then "tilde"
-  else if b == 37 then "percent"
-  else if b == 64 then "at"
-  else if b == 35 then "hash"
-  else if b == 92 then "backslash"
-  else debug b
-
-nameStart : Int -> Bool
-nameStart b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
-
--- | >>> anchorOf "foldMap"
--- | "foldMap"
--- | >>> anchorOf "<+>"
--- | "op-lt-plus-gt"
--- | >>> anchorOf "::"
--- | "op-colon-colon"
-anchorOf : String -> String
-anchorOf x =
-  if nameStart (byteAt x 0) then x
-  else "op-"
-    ^ joinWith
-      "-"
-      (List.map (\i -> opWord (byteAt x i)) (List.range 0 (strLength x - 1)))
-
-laidOut : Driver.Checked -> String -> String
-laidOut c sig =
-  trim
-    (either
-       (\why -> sig)
-       (\out -> out)
-       (Format.formatIn c.fixities (trim sig ^ "\n")))
-
 punctuation : Int -> Bool
 punctuation b =
   (b >= 33 && b <= 47)
@@ -143,201 +94,335 @@ headingByte x i =
 -- | "\\<\\*\\>"
 headingText : String -> String
 headingText x =
-  if nameStart (byteAt x 0) then x
+  if Highlight.nameStart (byteAt x 0) then x
   else joinWith
       ""
       (List.map (\i -> headingByte x i) (List.range 0 (strLength x - 1)))
 
--- | >>> pagePath "std.path"
--- | "std/path.md"
-pagePath : String -> String
-pagePath m = joinWith "/" (split "." m) ^ ".md"
+spacesIn : String -> Int -> Int
+spacesIn l i =
+  if i < strLength l && byteAt l i == 32 then spacesIn l (i + 1) else i
 
-type Target = { module : String, name : String, sig : String }
+dedented : Int -> String -> String
+dedented n l =
+  strSlice l (if spacesIn l 0 < n then spacesIn l 0 else n) (strLength l)
 
-ownTargets : Driver.Checked
-           -> OrdMap.OrdMap String Target
-           -> Driver.Own
-           -> OrdMap.OrdMap String Target
-ownTargets c m o = case Driver.signatureOf c o of
-  Just sig ->
-    OrdMap.insert
-      m
-      o.key
-      { module = c.module, name = o.name, sig = laidOut c sig }
-  Nothing -> m
+fenceOpens : String -> Bool
+fenceOpens l = List.elem (trim l) ["```haskell", "```heff"]
 
-targetsOf : List Driver.Checked -> OrdMap.OrdMap String Target
-targetsOf cs =
-  List.foldl
-    (\m (c : Driver.Checked) ->
-       List.foldl (ownTargets c) m (Driver.exposedOwn c))
-    OrdMap.empty
-    cs
+data Chunk = Prose String | Fence Int String
 
--- | >>> hrefTo "std.path" { module = "std.list", name = "map", sig = "" }
--- | "../std/list.md#map"
--- | >>> hrefTo "prelude" { module = "std.list", name = "<+>", sig = "" }
--- | "std/list.md#op-lt-plus-gt"
--- | >>> hrefTo "std.list" { module = "std.list", name = "map", sig = "" }
--- | "#map"
-hrefTo : String -> Target -> String
-hrefTo from t =
-  if strEq from t.module then "#" ^ anchorOf t.name
-  else joinWith "" (List.map (\s -> "../") (List.drop 1 (split "." from)))
-    ^ pagePath t.module
-    ^ "#"
-    ^ anchorOf t.name
+type Scan = { chunks : List Chunk, open : Maybe (Pair Int (List String)) }
 
-type Lookup =
-  { c : Driver.Checked
-  , own : String
-  , targets : OrdMap.OrdMap String Target
-  , bound : List String
-  }
+scanIn : Scan -> String -> Maybe (Pair Int (List String)) -> Scan
+scanIn s l Nothing =
+  if fenceOpens l then { s | open = Just (MkPair (spacesIn l 0) Nil) }
+  else { s | chunks = Prose l :: s.chunks }
+scanIn s l (Just (MkPair n ls)) =
+  if strEq (trim l) "```"
+  then { chunks = Fence n (joinWith "\n" (List.reverse ls)) :: s.chunks
+       , open = Nothing
+       }
+  else { s | open = Just (MkPair n (dedented n l :: ls)) }
 
-nextIs : String -> List Lex.Tok -> Bool
-nextIs x (t :: _) = strEq t.text x
-nextIs x [] = False
+scanClosed : Scan -> List Chunk
+scanClosed { chunks = cs, open = Just (MkPair n ls) } =
+  Fence n (joinWith "\n" (List.reverse ls)) :: cs
+scanClosed { chunks = cs, open = Nothing } = cs
 
-binders : String -> List Lex.Tok -> List String
-binders prev [] = Nil
-binders prev (t :: rest) =
-  if strEq t.kind "var"
-     && List.elem prev ["{", "{{", "(", ","]
-     && nextIs ":" rest
-  then t.text :: binders t.text rest
-  else binders t.text rest
+-- | >>> List.length (chunksOf "a\n```haskell\nx = 1\n```\nb")
+-- | 3
+chunksOf : String -> List Chunk
+chunksOf text =
+  List.reverse
+    (scanClosed
+       (List.foldl
+          (\s l -> scanIn s l s.open)
+          { chunks = Nil, open = Nothing }
+          (split "\n" text)))
 
-headParams : List Lex.Tok -> List String
-headParams (k :: n :: rest) =
-  if strEq k.kind "kw" && List.elem k.text ["data", "type", "theory"]
-  then List.map
-      (\(t : Lex.Tok) -> t.text)
-      (List.takeWhile (\(t : Lex.Tok) -> strEq t.kind "var") rest)
-  else Nil
-headParams _ = Nil
+fenceText : Chunk -> Maybe String
+fenceText (Fence n t) = Just t
+fenceText (Prose l) = Nothing
 
-keyOf : Lookup -> Lex.Tok -> Maybe String
-keyOf l t =
-  if List.elem t.kind ["var", "con", "sym"] && not (List.elem t.text l.bound)
-  then OrdMap.lookup l.c.top.globals.aliases t.text
+chunkText : (String -> String) -> Chunk -> String
+chunkText f (Prose l) = l
+chunkText f (Fence n t) = joinWith "" (List.replicate n " ") ^ f t
+
+isDocTest : String -> Bool
+isDocTest t = startsWith ">>>" (trim t)
+
+nameEnd : String -> Int -> Int
+nameEnd s i =
+  if i < strLength s && not (byteAt s i == 32) && not (byteAt s i == 40)
+  then nameEnd s (i + 1)
+  else i
+
+claimLine : String -> Maybe String
+claimLine l =
+  if startsWith "module " l
+  then (let rest = trim (strSlice l 7 (strLength l))
+        in Just (strSlice rest 0 (nameEnd rest 0)))
   else Nothing
 
-attr : String -> String -> String
-attr name value = " " ^ name ^ "=\"" ^ HTML.escape value ^ "\""
+-- | >>> claimOf "-- x\nmodule hello.todo (Todo)\n"
+-- | Just "hello.todo"
+claimOf : String -> Maybe String
+claimOf text = List.head (List.mapMaybe claimLine (split "\n" text))
 
-hoverOf : Lookup -> String -> String -> String
-hoverOf l k text = case OrdMap.lookup l.targets k of
-  Just t -> t.sig
-  Nothing -> case Driver.signatureOf l.c { name = text, key = k } of
-    Just sig -> laidOut l.c sig
-    Nothing -> ""
+type Group = { path : String, blocks : List String, fragments : List String }
 
-refHtml : Lookup -> String -> Lex.Tok -> String -> String
-refHtml l k t text = case OrdMap.lookup l.targets k of
-  Just target ->
-    "<a class=\"hf-ref hf-"
-    ^ t.kind
-    ^ "\""
-    ^ attr "href" (hrefTo l.c.module target)
-    ^ attr "data-key" k
-    ^ attr "data-sig" target.sig
-    ^ ">"
-    ^ HTML.escape text
-    ^ "</a>"
+headerLine : String -> Bool
+headerLine l =
+  strEq (trim l) ""
+  || startsWith "--" (trim l)
+  || startsWith "import " l
+  || startsWith "module " l
+
+headerOnly : String -> Bool
+headerOnly b = List.all headerLine (split "\n" b)
+
+firstCode : List String -> String
+firstCode [] = ""
+firstCode (l :: ls) =
+  if strEq (trim l) "" || startsWith "--" (trim l) then firstCode ls else l
+
+startsAnew : Group -> String -> Bool
+startsAnew g b =
+  startsWith "import " (firstCode (split "\n" b))
+  && not (List.all headerOnly g.blocks)
+
+unclaimed : List Group -> String
+unclaimed gs = "snippet" ^ debug (List.length gs)
+
+groupsStep : (String -> String) -> List Group -> Chunk -> List Group
+groupsStep pathOf gs (Prose l) = gs
+groupsStep pathOf [] (Fence n b) =
+  if n > 0
+  then [{ path = pathOf (unclaimed []), blocks = Nil, fragments = [b] }]
+  else [ { path = pathOf (fromMaybe (unclaimed []) (claimOf b))
+         , blocks = [b]
+         , fragments = Nil
+         }
+       ]
+groupsStep pathOf (g :: gs) (Fence n b) = case claimOf b of
+  Just m -> { path = pathOf m, blocks = [b], fragments = Nil } :: g :: gs
   Nothing ->
-    "<span class=\"hf-ref hf-"
-    ^ t.kind
-    ^ "\""
-    ^ attr "data-key" k
-    ^ attr "data-sig" (hoverOf l k text)
-    ^ ">"
-    ^ HTML.escape text
-    ^ "</span>"
+    if n > 0 then { g | fragments = b :: g.fragments } :: gs
+    else if startsAnew g b
+    then { path = pathOf (unclaimed (g :: gs)), blocks = [b], fragments = Nil }
+      :: g
+      :: gs
+    else { g | blocks = b :: g.blocks } :: gs
 
-plainHtml : String -> Lex.Tok -> String -> String
-plainHtml kind t text =
-  "<span class=\""
-  ^ kind
-  ^ "hf-"
-  ^ t.kind
-  ^ "\">"
-  ^ HTML.escape text
-  ^ "</span>"
+-- | >>> List.length (groupsOf (\m -> m) [Fence 0 "import co\n\nf : Int\nf = 1", Fence 0 "g : Int\ng = f", Fence 0 "import co\n\nh : Int\nh = 2"])
+-- | 2
+-- | >>> List.length (groupsOf (\m -> m) [Fence 0 "module a", Fence 0 "import co", Fence 0 "f : Int\nf = 1"])
+-- | 1
+-- | >>> List.map (\(g : Group) -> List.length g.fragments) (groupsOf (\m -> m) [Fence 0 "f : Int\nf = 1", Fence 2 "let x = f"])
+-- | [1]
+groupsOf : (String -> String) -> List Chunk -> List Group
+groupsOf pathOf blocks =
+  List.reverse
+    (List.map
+       (\(g : Group) ->
+          { g
+          | blocks = List.reverse g.blocks
+          , fragments = List.reverse g.fragments
+          })
+       (List.foldl (groupsStep pathOf) Nil blocks))
 
-tokenHtml : Lookup -> String -> Lex.Tok -> String
-tokenHtml l src t = case keyOf l t of
-  Just k ->
-    if strEq k l.own then plainHtml "hf-def " t (strSlice src t.start t.end)
-    else refHtml l k t (strSlice src t.start t.end)
-  Nothing -> plainHtml "" t (strSlice src t.start t.end)
+groupSource : Group -> String
+groupSource g = joinWith "\n\n" g.blocks ^ "\n"
 
-codeHtml : Lookup -> String -> List Lex.Tok -> Int -> String
-codeHtml l src [] at = HTML.escape (strSlice src at (strLength src))
-codeHtml l src (t :: rest) at =
-  if strEq t.kind "eof" then codeHtml l src Nil at
-  else HTML.escape (strSlice src at t.start)
-    ^ tokenHtml l src t
-    ^ codeHtml l src rest t.end
+readVirtual : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> List Group
+            -> String
+            -> Co e (Maybe String)
+readVirtual gs p = case List.find (\(g : Group) -> strEq g.path p) gs of
+  Just g -> pure (Just (groupSource g))
+  Nothing -> Files.readFile p
 
--- (a `pre` with no `code` in it, so that the site does not take it for a
--- block of code to colour as it colours the others)
-sigHtml : Driver.Checked
-        -> OrdMap.OrdMap String Target
-        -> String
-        -> String
-        -> String
-sigHtml c targets own sig =
-  let toks = (Lex.lex sig).tokens
-  in "<pre class=\"heff-code\">"
-  ^ codeHtml
-    { c = c
-    , own = own
-    , targets = targets
-    , bound = List.append (binders "" toks) (headParams toks)
-    }
-    sig
-    toks
-    0
-  ^ "</pre>"
+groupChecked : {e : HFunctor}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> List Group
+             -> Group
+             -> Co e (Maybe Driver.Checked)
+groupChecked gs g = do
+  h <- Commands.hostNow
+  l <- Load.loadProgramWith (readVirtual gs) h g.path
+  cs <- Session.cachedProgram l
+  pure (Driver.lastChecked cs)
 
-entryOf : OrdMap.OrdMap String Target
-        -> Driver.Checked
-        -> Driver.Own
-        -> Maybe String
-entryOf targets c o = case Driver.signatureOf c o of
-  Just sig ->
-    Just
-      ("## "
-       ^ headingText o.name
-       ^ " {#"
-       ^ anchorOf o.name
-       ^ "}\n\n"
-       ^ sigHtml c targets o.key (laidOut c sig)
-       ^ "\n\n"
-       ^ part (docAbove c (List.lookup o.name c.top.spans)))
-  Nothing -> Nothing
+blocksAt : Highlight.Checked -> List String -> Int -> List (Pair String String)
+blocksAt k [] at = Nil
+blocksAt k (b :: bs) at =
+  MkPair b (Highlight.checkedHtml k at (at + strLength b))
+  :: blocksAt k bs (at + strLength b + 2)
+
+lexicalOf : Highlight.Ctx -> List String -> List (Pair String String)
+lexicalOf x bs = List.map (\b -> MkPair b (Highlight.lexicalHtml x b)) bs
+
+lexicalAll : Highlight.Ctx -> Group -> List (Pair String String)
+lexicalAll x g = lexicalOf x (List.append g.blocks g.fragments)
+
+groupHtml : Highlight.Ctx
+          -> Group
+          -> Maybe Driver.Checked
+          -> List (Pair String String)
+groupHtml x g (Just c) =
+  if List.null c.decls then lexicalAll { x | c = c } g
+  else List.append
+      (blocksAt (Highlight.checkedOf { x | c = c }) g.blocks 0)
+      (lexicalOf { x | c = c } g.fragments)
+groupHtml x g Nothing = lexicalAll x g
+
+virtualPath : String -> String -> String
+virtualPath cwd m = cwd ^ "/" ^ joinWith "/" (split "." m) ^ ".hf"
+
+groupsHtml : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> Highlight.Ctx
+           -> List Group
+           -> List Group
+           -> Int
+           -> Co e (List (Pair String String))
+groupsHtml x gs [] i = pure Nil
+groupsHtml x gs (g :: rest) i = do
+  c <- groupChecked gs g
+  more <- groupsHtml x gs rest (i + 1)
+  pure
+      (List.append
+         (groupHtml { x | block = x.block ^ "-" ^ debug i } g c)
+         more)
+
+blocksHtml : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> Highlight.Ctx
+           -> List Chunk
+           -> Co e (List (Pair String String))
+blocksHtml x blocks = do
+  cwd <- Commands.cwdNow
+  let gs = groupsOf (virtualPath cwd) blocks
+  groupsHtml x gs gs 0
+
+checkedFence : Chunk -> Bool
+checkedFence (Fence n t) = not (isDocTest t)
+checkedFence (Prose l) = False
+
+docRendered : {e : HFunctor}
+            -> {{sys : process <: e}}
+            -> {{disk : filesystem <: e}}
+            -> Highlight.Ctx
+            -> String
+            -> Co e String
+docRendered x text = do
+  let chunks = chunksOf text
+  done <-
+    blocksHtml
+      x
+      (List.keepIf checkedFence chunks)
+  pure
+      (joinWith
+         "\n"
+         (List.map
+            (chunkText
+               (\b ->
+                  fromMaybe (Highlight.lexicalHtml x b) (List.lookup b done)))
+            chunks))
+
+entryWith : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> Highlight.Ctx
+          -> Driver.Own
+          -> Maybe String
+          -> Co e (Maybe String)
+entryWith x o (Just sig) = do
+  doc <-
+    docRendered
+      { x | block = Highlight.anchorOf o.name }
+      (docAbove x.c (List.lookup o.name x.c.top.spans))
+  pure
+      (Just
+         ("## "
+          ^ headingText o.name
+          ^ " {#"
+          ^ Highlight.anchorOf o.name
+          ^ "}\n\n"
+          ^ Highlight.lexicalHtml
+            { x | own = o.key, block = Highlight.anchorOf o.name ^ "-sig" }
+            (Highlight.laidOut x.c sig)
+          ^ "\n\n"
+          ^ part doc))
+entryWith x o Nothing = pure Nothing
+
+entriesOf : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> Highlight.Ctx
+          -> List Driver.Own
+          -> Co e String
+entriesOf x [] = pure ""
+entriesOf x (o :: os) = do
+  entry <- entryWith x o (Driver.signatureOf x.c o)
+  more <- entriesOf x os
+  pure (fromMaybe "" entry ^ more)
 
 frontMatter : String -> String
 frontMatter title = "---\ntitle: " ^ title ^ "\n---\n\n"
 
-page : OrdMap.OrdMap String Target -> Driver.Checked -> String
-page targets c =
-  trim
-    (frontMatter c.module
-     ^ part (headerComment c.source)
-     ^ joinWith
-       ""
-       (List.mapMaybe (\o -> entryOf targets c o) (Driver.exposedOwn c)))
-  ^ "\n"
+type Known =
+  { targets : OrdMap.OrdMap String Highlight.Target
+  , modules : OrdMap.OrdMap String String
+  }
+
+knownOf : List Driver.Checked -> Known
+knownOf cs =
+  { targets = Highlight.targetsOf cs
+  , modules =
+      List.foldl
+        (\m (c : Driver.Checked) ->
+           OrdMap.insert m c.module (firstSentence (headerComment c.source)))
+        OrdMap.empty
+        cs
+  }
+
+moduleCtx : Known -> Driver.Checked -> Highlight.Ctx
+moduleCtx k c =
+  { c = c
+  , targets = k.targets
+  , from = c.module
+  , toPages = Highlight.upToPages c.module
+  , own = ""
+  , block = "h"
+  , owns = OrdMap.empty
+  , modules = k.modules
+  , imports = OrdMap.empty
+  , runs = OrdMap.empty
+  }
+
+page : {e : HFunctor}
+     -> {{sys : process <: e}}
+     -> {{disk : filesystem <: e}}
+     -> Known
+     -> Driver.Checked
+     -> Co e String
+page k c = do
+  header <- docRendered (moduleCtx k c) (headerComment c.source)
+  entries <- entriesOf (moduleCtx k c) (Driver.exposedOwn c)
+  pure (trim (frontMatter c.module ^ part header ^ entries) ^ "\n")
 
 indexLine : Driver.Checked -> String
 indexLine c =
   "- [`"
   ^ c.module
   ^ "`]("
-  ^ pagePath c.module
+  ^ Highlight.pagePath c.module
   ^ ")"
   ^ (if strEq (headerComment c.source) "" then ""
      else ": " ^ firstSentence (headerComment c.source))
@@ -427,18 +512,161 @@ docPagesWritten : {e : HFunctor}
                 -> {{disk : filesystem <: e}}
                 -> {{prog : Progress.progress <: e}}
                 -> Progress.Task
-                -> OrdMap.OrdMap String Target
+                -> Known
                 -> String
                 -> List Driver.Checked
                 -> Co e Unit
-docPagesWritten w targets dir [] = pure MkUnit
-docPagesWritten w targets dir (c :: rest) = do
+docPagesWritten w k dir [] = pure MkUnit
+docPagesWritten w k dir (c :: rest) = do
   st <- Commands.styleNow
-  docPageWritten
-      (HostPath.join st dir (pagePath c.module))
-      (page targets c)
+  text <- page k c
+  docPageWritten (HostPath.join st dir (Highlight.pagePath c.module)) text
   Progress.complete w
-  docPagesWritten w targets dir rest
+  docPagesWritten w k dir rest
+
+pagesPrinted : {e : HFunctor}
+             -> {{io : stdio <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> Known
+             -> List Driver.Checked
+             -> Co e Unit
+pagesPrinted k [] = pure MkUnit
+pagesPrinted k (c :: rest) = do
+  text <- page k c
+  write (if List.null rest then text else text ^ "\n")
+  pagesPrinted k rest
+
+mdFilesIn : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> String
+          -> List String
+          -> List String
+          -> Co e (List String)
+mdFilesIn out [] acc = pure (List.reverse acc)
+mdFilesIn out (p :: rest) acc = do
+  names <- Files.readDirectory p
+  st <- Commands.styleNow
+  case names of
+    Just ns ->
+      mdFilesIn
+        out
+        (List.append
+           (List.map
+              (\n -> HostPath.join st p n)
+              (List.keepIf
+                 (\n -> not (startsWith "." n || strEq n "node_modules"))
+                 (List.sortOn (\n -> n) ns)))
+           rest)
+        acc
+    Nothing ->
+      if endsWith ".md" p && not (startsWith out p)
+      then mdFilesIn out rest (p :: acc)
+      else mdFilesIn out rest acc
+
+mdPage : {e : HFunctor}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> Highlight.Ctx
+       -> String
+       -> String
+       -> String
+       -> Co e (Pair String JSON.Json)
+mdPage x out root path = do
+  st <- Commands.styleNow
+  text <- Files.readFile path
+  let blocks = chunksOf (fromMaybe "" text)
+  done <-
+    blocksHtml
+      { x
+      | toPages =
+          fromMaybe "" (HostPath.relative st (HostPath.dirname st path) out)
+          ^ "/"
+      , block = "p"
+      }
+      blocks
+  pure
+      (MkPair
+         (fromMaybe path (HostPath.relative st root path))
+         (JSON.obj (List.map (\(MkPair b h) -> JSON.kv b (JSON.jstr h)) done)))
+
+mdPages : {e : HFunctor}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{prog : Progress.progress <: e}}
+        -> Progress.Task
+        -> Highlight.Ctx
+        -> String
+        -> String
+        -> List String
+        -> Co e (List (Pair String JSON.Json))
+mdPages w x out root [] = pure Nil
+mdPages w x out root (p :: ps) = do
+  one <- mdPage x out root p
+  Progress.complete w
+  more <- mdPages w x out root ps
+  pure (one :: more)
+
+scopeOf : {e : HFunctor}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> List Driver.Checked
+        -> Co e (Maybe Driver.Checked)
+scopeOf cs = do
+  cwd <- Commands.cwdNow
+  let g : Group =
+    { path = virtualPath cwd "snippet", blocks = [""], fragments = Nil }
+  c <- groupChecked [g] g
+  pure (case c of
+    Just _ -> c
+    Nothing -> List.head cs)
+
+pagesCode : {e : HFunctor}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{prog : Progress.progress <: e}}
+          -> Known
+          -> List Driver.Checked
+          -> String
+          -> String
+          -> Co e Unit
+pagesCode k cs out root = do
+  st <- Commands.styleNow
+  scope <- scopeOf cs
+  files <- mdFilesIn out [root] Nil
+  case scope of
+    Just c -> do
+      w <-
+        Progress.start Progress.root "rendering pages' code" (List.length files)
+      pages <-
+        mdPages
+          w
+          { c = c
+          , targets = k.targets
+          , from = ""
+          , toPages = ""
+          , own = ""
+          , block = ""
+          , owns = OrdMap.empty
+          , modules = k.modules
+          , imports = OrdMap.empty
+          , runs = OrdMap.empty
+          }
+          out
+          root
+          files
+      Progress.end w
+      docPageWritten
+          (HostPath.join st out "code.json")
+          (JSON.stringify (JSON.obj pages))
+      print
+          ("heff doc: the code of "
+           ^ debug (List.length files)
+           ^ " pages, in "
+           ^ HostPath.join st out "code.json")
+    Nothing -> pure MkUnit
 
 docWritten : {e : HFunctor}
            -> {{io : stdio <: e}}
@@ -446,14 +674,14 @@ docWritten : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> {{prog : Progress.progress <: e}}
            -> Maybe String
+           -> Maybe String
            -> List Driver.Checked
            -> Co e Unit
-docWritten Nothing cs =
-  write (joinWith "\n" (List.map (page (targetsOf cs)) cs))
-docWritten (Just dir) cs = do
+docWritten Nothing pages cs = pagesPrinted (knownOf cs) cs
+docWritten (Just dir) pages cs = do
   st <- Commands.styleNow
   w <- Progress.start Progress.root "writing pages" (List.length cs + 1)
-  docPagesWritten w (targetsOf cs) dir cs
+  docPagesWritten w (knownOf cs) dir cs
   docPageWritten (HostPath.join st dir "index.md") (indexPage cs)
   Progress.end w
   print
@@ -461,6 +689,9 @@ docWritten (Just dir) cs = do
        ^ debug (List.length cs)
        ^ " pages and their index, in "
        ^ dir)
+  case pages of
+    Just root -> pagesCode (knownOf cs) cs dir root
+    Nothing -> pure MkUnit
 
 docCmd : {e : HFunctor}
        -> {{io : stdio <: e}}
@@ -469,12 +700,13 @@ docCmd : {e : HFunctor}
        -> {{rep : Report.report <: e}}
        -> {{prog : Progress.progress <: e}}
        -> Maybe String
+       -> Maybe String
        -> List String
        -> Co e Unit
-docCmd out given = do
+docCmd out pages given = do
   files <- docFiles given
   chk <- Progress.start Progress.root "checking modules" (List.length files)
   cs <- docChecked chk files Nil
   Progress.end chk
-  docWritten out cs
+  docWritten out pages cs
   if List.length cs < List.length files then exit 1 else pure MkUnit

@@ -1,0 +1,734 @@
+module heff.build.highlight
+
+import heff.build.driver as Driver
+import heff.build.query as Query
+import heff.elab.environment as Environment
+import heff.elab.locals as Locals
+import heff.elab.params as Params
+import heff.syntax.fmt.lex as Lex
+import heff.syntax.format as Format
+import heff.syntax.surfaceprint as SurfacePrint
+import std.html as HTML
+import std.ordmap as OrdMap
+
+opWord : Int -> String
+opWord b =
+  if b == 60 then "lt"
+  else if b == 62 then "gt"
+  else if b == 43 then "plus"
+  else if b == 45 then "minus"
+  else if b == 42 then "star"
+  else if b == 47 then "slash"
+  else if b == 61 then "eq"
+  else if b == 58 then "colon"
+  else if b == 46 then "dot"
+  else if b == 124 then "bar"
+  else if b == 38 then "amp"
+  else if b == 94 then "caret"
+  else if b == 36 then "dollar"
+  else if b == 33 then "bang"
+  else if b == 63 then "question"
+  else if b == 126 then "tilde"
+  else if b == 37 then "percent"
+  else if b == 64 then "at"
+  else if b == 35 then "hash"
+  else if b == 92 then "backslash"
+  else debug b
+
+nameStart : Int -> Bool
+nameStart b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+-- | >>> anchorOf "foldMap"
+-- | "foldMap"
+-- | >>> anchorOf "<+>"
+-- | "op-lt-plus-gt"
+-- | >>> anchorOf "::"
+-- | "op-colon-colon"
+anchorOf : String -> String
+anchorOf x =
+  if nameStart (byteAt x 0) then x
+  else "op-"
+    ^ joinWith
+      "-"
+      (List.map (\i -> opWord (byteAt x i)) (List.range 0 (strLength x - 1)))
+
+-- | >>> pagePath "std.path"
+-- | "std/path.md"
+pagePath : String -> String
+pagePath m = joinWith "/" (split "." m) ^ ".md"
+
+-- | >>> upToPages "std.path"
+-- | "../"
+-- | >>> upToPages "prelude"
+-- | ""
+upToPages : String -> String
+upToPages m = joinWith "" (List.map (\s -> "../") (List.drop 1 (split "." m)))
+
+laidOut : Driver.Checked -> String -> String
+laidOut c sig =
+  trim
+    (either
+       (\why -> sig)
+       (\out -> out)
+       (Format.formatIn c.fixities (trim sig ^ "\n")))
+
+type Target = { module : String, name : String, sig : String }
+
+ownTargets : Driver.Checked
+           -> OrdMap.OrdMap String Target
+           -> Driver.Own
+           -> OrdMap.OrdMap String Target
+ownTargets c m o = case Driver.signatureOf c o of
+  Just sig ->
+    OrdMap.insert
+      m
+      o.key
+      { module = c.module, name = o.name, sig = laidOut c sig }
+  Nothing -> m
+
+targetsOf : List Driver.Checked -> OrdMap.OrdMap String Target
+targetsOf cs =
+  List.foldl
+    (\m (c : Driver.Checked) ->
+       List.foldl (ownTargets c) m (Driver.exposedOwn c))
+    OrdMap.empty
+    cs
+
+siteUrl : String
+siteUrl = "https://dannypsnl.github.io/heff/"
+
+-- | >>> builtinPage "Int8"
+-- | Just "reference/language/numbers/#types"
+builtinPage : String -> Maybe String
+builtinPage x =
+  if strEq x "Type" then Just "reference/language/arguments/#implicit-arguments"
+  else if List.elem
+            x
+            [ "Int"
+            , "Int8"
+            , "Int16"
+            , "Int32"
+            , "Int64"
+            , "UInt8"
+            , "UInt16"
+            , "UInt32"
+            , "UInt64"
+            , "Float32"
+            , "Float64"
+            ]
+  then Just "reference/language/numbers/#types"
+  else if strEq x "String" then Just "reference/language/text/#strings"
+  else if strEq x "Rune" then Just "reference/language/text/#runes"
+  else if strEq x "Array" then Just "reference/library/collections/"
+  else Nothing
+
+type Ctx =
+  { c : Driver.Checked
+  , targets : OrdMap.OrdMap String Target
+  , from : String
+  , toPages : String
+  , own : String
+  , block : String
+  , owns : OrdMap.OrdMap String String
+  , modules : OrdMap.OrdMap String String
+  , imports : OrdMap.OrdMap Int (Pair String Int)
+  , runs : OrdMap.OrdMap Int (Pair String Int)
+  }
+
+type Mark =
+  { cls : String
+  , key : String
+  , sig : String
+  , href : String
+  , id : String
+  , end : Int
+  }
+
+isClaim : Lex.Tok -> Bool
+isClaim t = strEq t.kind "var" && strEq t.text "module" && t.first
+
+plainMark : Lex.Tok -> Mark
+plainMark t =
+  { cls = if isClaim t then "hf-kw" else "hf-" ^ t.kind
+  , key = ""
+  , sig = ""
+  , href = ""
+  , id = ""
+  , end = 0
+  }
+
+attrIf : String -> String -> String
+attrIf name value =
+  if strEq value "" then "" else " " ^ name ^ "=\"" ^ HTML.escape value ^ "\""
+
+markHtml : Mark -> String -> String
+markHtml m text =
+  (if strEq m.href "" then "<span" else "<a" ^ attrIf "href" m.href)
+  ^ attrIf "class" m.cls
+  ^ attrIf "id" m.id
+  ^ attrIf "data-key" m.key
+  ^ attrIf "data-sig" m.sig
+  ^ ">"
+  ^ HTML.escape text
+  ^ (if strEq m.href "" then "</span>" else "</a>")
+
+hrefIn : Ctx -> Target -> String
+hrefIn x t =
+  if strEq x.from t.module then "#" ^ anchorOf t.name
+  else x.toPages ^ pagePath t.module ^ "#" ^ anchorOf t.name
+
+signatureIn : Ctx -> String -> String -> String
+signatureIn x k text = case Driver.signatureOf x.c { name = text, key = k } of
+  Just sig -> laidOut x.c sig
+  Nothing -> ""
+
+ownMark : Ctx -> Lex.Tok -> String -> String -> String -> Mark
+ownMark x t k name text =
+  { cls = "hf-" ^ t.kind ^ " hf-ref"
+  , key = k
+  , sig = signatureIn x k text
+  , href = "#def-" ^ anchorOf name
+  , id = ""
+  , end = 0
+  }
+
+targetMark : Ctx -> Lex.Tok -> String -> String -> Mark
+targetMark x t k text = case OrdMap.lookup x.targets k of
+  Just target ->
+    { cls = "hf-" ^ t.kind ^ " hf-ref"
+    , key = k
+    , sig = target.sig
+    , href = hrefIn x target
+    , id = ""
+    , end = 0
+    }
+  Nothing ->
+    { cls = "hf-" ^ t.kind ^ " hf-ref"
+    , key = k
+    , sig = signatureIn x k text
+    , href = ""
+    , id = ""
+    , end = 0
+    }
+
+globalMark : Ctx -> Lex.Tok -> String -> String -> Mark
+globalMark x t k text =
+  if strEq k x.own
+  then { cls = "hf-" ^ t.kind ^ " hf-def"
+       , key = ""
+       , sig = ""
+       , href = ""
+       , id = ""
+       , end = 0
+       }
+  else case OrdMap.lookup x.owns k of
+    Just name -> ownMark x t k name text
+    Nothing -> targetMark x t k text
+
+-- | >>> builtinWords "UInt16"
+-- | "UInt16, a fixed-width unsigned integer: 16 bits, 0 to 65535."
+builtinWords : String -> String
+builtinWords x =
+  if strEq x "Type"
+  then "Type, the type of types: an argument `{a : Type}` is a type, inferred where it is used."
+  else if strEq x "Int"
+  then "Int, an integer of any size: it grows instead of overflowing."
+  else if strEq x "Float64" then "Float64, an IEEE 754 double."
+  else if strEq x "Float32" then "Float32, an IEEE 754 single."
+  else if strEq x "Int8"
+  then "Int8, a fixed-width integer, two's complement: 8 bits, -128 to 127."
+  else if strEq x "Int16"
+  then "Int16, a fixed-width integer, two's complement: 16 bits, -32768 to 32767."
+  else if strEq x "Int32"
+  then "Int32, a fixed-width integer, two's complement: 32 bits."
+  else if strEq x "Int64"
+  then "Int64, a fixed-width integer, two's complement: 64 bits."
+  else if strEq x "UInt8"
+  then "UInt8, a fixed-width unsigned integer: 8 bits, 0 to 255."
+  else if strEq x "UInt16"
+  then "UInt16, a fixed-width unsigned integer: 16 bits, 0 to 65535."
+  else if strEq x "UInt32"
+  then "UInt32, a fixed-width unsigned integer: 32 bits."
+  else if strEq x "UInt64"
+  then "UInt64, a fixed-width unsigned integer: 64 bits."
+  else if strEq x "String"
+  then "String, bytes: a literal is UTF-8, but a string may hold any bytes."
+  else if strEq x "Rune" then "Rune, a Unicode code point: 'a', not an Int."
+  else if strEq x "Array" then "Array, a sequence indexed by position, from 0."
+  else x
+
+builtinMark : Lex.Tok -> Mark
+builtinMark t = case builtinPage t.text of
+  Just page ->
+    { cls = "hf-kw hf-ref"
+    , key = "builtin:" ^ t.text
+    , sig = builtinWords t.text
+    , href = siteUrl ^ page
+    , id = ""
+    , end = 0
+    }
+  Nothing -> plainMark t
+
+moduleMark : Ctx -> Lex.Tok -> Pair String Int -> Mark
+moduleMark x t (MkPair m end) =
+  { cls = "hf-module hf-ref"
+  , key = "module:" ^ m
+  , sig = case OrdMap.lookup x.modules m of
+      Just "" -> "module " ^ m
+      Just summary -> "module " ^ m ^ "\n\n" ^ summary
+      Nothing -> "module " ^ m
+  , href = case OrdMap.lookup x.modules m of
+      Just _ -> if strEq m x.from then "" else x.toPages ^ pagePath m
+      Nothing -> ""
+  , id = ""
+  , end = end
+  }
+
+isKw : String -> Lex.Tok -> Bool
+isKw word t = strEq t.kind "kw" && strEq t.text word
+
+dottedRun : Int -> List Lex.Tok -> Pair (List Lex.Tok) (List Lex.Tok)
+dottedRun end (t :: rest) =
+  if strEq t.kind "field" && t.start == end
+  then (let r : Pair (List Lex.Tok) (List Lex.Tok) = dottedRun t.end rest
+        in MkPair (t :: fst r) (snd r))
+  else MkPair Nil (t :: rest)
+dottedRun end [] = MkPair Nil Nil
+
+marked : OrdMap.OrdMap Int (Pair String Int)
+       -> String
+       -> List Lex.Tok
+       -> OrdMap.OrdMap Int (Pair String Int)
+marked m name [] = m
+marked m name (t :: ts) =
+  OrdMap.insert m t.start (MkPair name (fromMaybe t (List.last ts)).end)
+
+aliasIn : OrdMap.OrdMap Int (Pair String Int)
+        -> String
+        -> List Lex.Tok
+        -> Pair (OrdMap.OrdMap Int (Pair String Int)) (List Lex.Tok)
+aliasIn m name (a :: x :: rest) =
+  if isKw "as" a then MkPair (OrdMap.insert m x.start (MkPair name x.end)) rest
+  else MkPair m (a :: x :: rest)
+aliasIn m name rest = MkPair m rest
+
+runPart : Lex.Tok -> String
+runPart t =
+  if strEq t.kind "field" && not (startsWith "." t.text) then "." ^ t.text
+  else t.text
+
+nameOfRun : List Lex.Tok -> String
+nameOfRun ts = joinWith "" (List.map runPart ts)
+
+importedRun : OrdMap.OrdMap Int (Pair String Int)
+            -> List Lex.Tok
+            -> List Lex.Tok
+            -> Pair (OrdMap.OrdMap Int (Pair String Int)) (List Lex.Tok)
+importedRun m run rest =
+  aliasIn (marked m (nameOfRun run) run) (nameOfRun run) rest
+
+-- | >>> List.map snd (OrdMap.toList (importsIn OrdMap.empty (Lex.lex "import std.http.sse as SSE\nimport co\n").tokens))
+-- | [MkPair "std.http.sse" 19, MkPair "std.http.sse" 26, MkPair "co" 36]
+importsIn : OrdMap.OrdMap Int (Pair String Int)
+          -> List Lex.Tok
+          -> OrdMap.OrdMap Int (Pair String Int)
+importsIn m (i :: n :: rest) =
+  if isKw "import" i || isClaim i
+  then (let run : Pair (List Lex.Tok) (List Lex.Tok) = dottedRun n.end rest
+        in (let r : Pair (OrdMap.OrdMap Int (Pair String Int)) (List Lex.Tok) =
+              importedRun m (n :: fst run) (snd run)
+            in importsIn (fst r) (snd r)))
+  else importsIn m (n :: rest)
+importsIn m _ = m
+
+runsIn : OrdMap.OrdMap Int (Pair String Int)
+       -> List Lex.Tok
+       -> OrdMap.OrdMap Int (Pair String Int)
+runsIn m [] = m
+runsIn m (t :: rest) =
+  if List.elem t.kind ["var", "con"]
+  then (let run : Pair (List Lex.Tok) (List Lex.Tok) = dottedRun t.end rest
+        in runsIn
+          (if List.null (fst run) then m
+           else OrdMap.insert
+               m
+               t.start
+               (MkPair
+                  (nameOfRun (t :: fst run))
+                  (fromMaybe t (List.last (fst run))).end))
+          (snd run))
+  else runsIn m rest
+
+type Bound = { name : String, ty : String }
+
+isOpen : Lex.Tok -> Bool
+isOpen t = strEq t.kind "punct" && List.elem t.text ["{", "{{", "(", "["]
+
+isClose : Lex.Tok -> Bool
+isClose t = strEq t.kind "punct" && List.elem t.text ["}", "}}", ")", "]"]
+
+closeAt : Int -> Int -> List Lex.Tok -> Int
+closeAt d last [] = last
+closeAt d last (t :: rest) =
+  if d == 0 && (isClose t || strEq t.text ",") then t.start
+  else if isClose t then closeAt (d - 1) t.end rest
+  else if isOpen t then closeAt (d + 1) t.end rest
+  else closeAt d t.end rest
+
+namesThen : List Lex.Tok -> Pair (List String) (List Lex.Tok)
+namesThen [] = MkPair Nil Nil
+namesThen (t :: rest) =
+  if strEq t.kind "var"
+  then (let r : Pair (List String) (List Lex.Tok) = namesThen rest
+        in MkPair (t.text :: fst r) (snd r))
+  else MkPair Nil (t :: rest)
+
+boundAfter : String -> Pair (List String) (List Lex.Tok) -> List Bound
+boundAfter src (MkPair names (colon :: after)) =
+  if not (List.null names) && strEq colon.text ":"
+  then List.map
+      (\x ->
+         { name = x
+         , ty = trim (strSlice src colon.end (closeAt 0 colon.end after))
+         })
+      names
+  else Nil
+boundAfter src _ = Nil
+
+startsBinders : Lex.Tok -> Bool
+startsBinders t = isOpen t || strEq t.kind "punct" && strEq t.text ","
+
+boundIn : String -> List Lex.Tok -> List Bound
+boundIn src [] = Nil
+boundIn src (t :: rest) =
+  if startsBinders t
+  then List.append (boundAfter src (namesThen rest)) (boundIn src rest)
+  else boundIn src rest
+
+headParams : List Lex.Tok -> List Bound
+headParams (k :: n :: rest) =
+  if strEq k.kind "kw" && List.elem k.text ["data", "type", "theory"]
+  then List.map
+      (\(t : Lex.Tok) -> { name = t.text, ty = "" })
+      (List.takeWhile (\(t : Lex.Tok) -> strEq t.kind "var") rest)
+  else Nil
+headParams _ = Nil
+
+boundOf : String -> List Lex.Tok -> List Bound
+boundOf src toks = List.append (headParams toks) (boundIn src toks)
+
+boundMark : Ctx -> Bound -> Mark
+boundMark x b =
+  { cls = "hf-var hf-ref hf-bound"
+  , key = x.block ^ ":" ^ b.name
+  , sig = if strEq b.ty "" then b.name else b.name ^ " : " ^ b.ty
+  , href = ""
+  , id = ""
+  , end = 0
+  }
+
+aliasFound : Ctx -> Lex.Tok -> String -> Maybe String -> Mark
+aliasFound x t text (Just k) = globalMark x t k text
+aliasFound x t text Nothing = plainMark t
+
+runFound : Ctx -> Lex.Tok -> String -> Int -> Maybe String -> Mark
+runFound x t full end (Just k) = { globalMark x t k full | end = end }
+runFound x t full end Nothing =
+  aliasFound x t t.text (OrdMap.lookup x.c.top.globals.aliases t.text)
+
+aliasMark : Ctx -> Lex.Tok -> String -> Mark
+aliasMark x t text =
+  if List.elem t.kind ["var", "con", "sym"]
+  then case OrdMap.lookup x.runs t.start of
+    Just (MkPair full end) ->
+      runFound x t full end (OrdMap.lookup x.c.top.globals.aliases full)
+    Nothing ->
+      aliasFound x t text (OrdMap.lookup x.c.top.globals.aliases t.text)
+  else plainMark t
+
+boundOr : Ctx -> Lex.Tok -> String -> Maybe Bound -> Mark
+boundOr x t text (Just b) = boundMark x b
+boundOr x t text Nothing = aliasMark x t text
+
+importedOr : Ctx -> List Bound -> Lex.Tok -> String -> Mark
+importedOr x bound t text =
+  if strEq t.kind "kw" then builtinMark t
+  else if strEq t.kind "var"
+  then boundOr x t text (List.find (\(b : Bound) -> strEq b.name t.text) bound)
+  else aliasMark x t text
+
+lexicalMark : Ctx -> List Bound -> Lex.Tok -> String -> Mark
+lexicalMark x bound t text = case OrdMap.lookup x.imports t.start of
+  Just m -> moduleMark x t m
+  Nothing -> importedOr x bound t text
+
+data Piece = PTok Lex.Tok | PCmt Lex.Cmt
+
+pieceStart : Piece -> Int
+pieceStart (PTok t) = t.start
+pieceStart (PCmt m) = m.start
+
+pieceEnd : Piece -> Int
+pieceEnd (PTok t) = t.end
+pieceEnd (PCmt m) = m.end
+
+mergedPieces : List Lex.Tok -> List Lex.Cmt -> List Piece
+mergedPieces [] ms = List.map PCmt ms
+mergedPieces ts [] = List.map PTok ts
+mergedPieces (t :: ts) (m :: ms) =
+  if t.start < m.start then PTok t :: mergedPieces ts (m :: ms)
+  else PCmt m :: mergedPieces (t :: ts) ms
+
+piecesOf : String -> List Piece
+piecesOf src =
+  let lexed = Lex.lex src
+  in mergedPieces
+    (List.keepIf (\(t : Lex.Tok) -> not (strEq t.kind "eof")) lexed.tokens)
+    lexed.comments
+
+markEnd : Lex.Tok -> Mark -> Int
+markEnd t m = if m.end > t.end then m.end else t.end
+
+pieceUpTo : (Lex.Tok -> String -> Mark) -> String -> Piece -> Int
+pieceUpTo markOf src (PTok t) =
+  markEnd t (markOf t (strSlice src t.start t.end))
+pieceUpTo markOf src (PCmt c) = c.end
+
+pieceHtml : (Lex.Tok -> String -> Mark) -> String -> Piece -> String
+pieceHtml markOf src (PTok t) =
+  markHtml
+    (markOf t (strSlice src t.start t.end))
+    (strSlice src t.start (markEnd t (markOf t (strSlice src t.start t.end))))
+pieceHtml markOf src (PCmt m) =
+  "<span class=\"hf-cmt\">"
+  ^ HTML.escape (strSlice src m.start m.end)
+  ^ "</span>"
+
+rangeParts : (Lex.Tok -> String -> Mark)
+           -> String
+           -> List Piece
+           -> Int
+           -> Int
+           -> List String
+           -> List String
+rangeParts markOf src [] at to acc = HTML.escape (strSlice src at to) :: acc
+rangeParts markOf src (p :: ps) at to acc =
+  if pieceStart p < at then rangeParts markOf src ps at to acc
+  else if pieceEnd p > to then HTML.escape (strSlice src at to) :: acc
+  else rangeParts
+      markOf
+      src
+      ps
+      (pieceUpTo markOf src p)
+      to
+      (pieceHtml markOf src p
+       :: HTML.escape (strSlice src at (pieceStart p))
+       :: acc)
+
+rangeHtml : (Lex.Tok -> String -> Mark)
+          -> String
+          -> List Piece
+          -> Int
+          -> Int
+          -> String
+rangeHtml markOf src pieces from to =
+  "<pre class=\"heff-code\">"
+  ^ joinWith "" (List.reverse (rangeParts markOf src pieces from to Nil))
+  ^ "</pre>"
+
+-- (a `pre` with no `code` in it, so that the site does not take it for a
+-- block of code to colour as it colours the others)
+lexicalHtml : Ctx -> String -> String
+lexicalHtml x src =
+  let lexed = Lex.lex src
+  in rangeHtml
+    (lexicalMark
+       { x
+       | imports = importsIn OrdMap.empty lexed.tokens
+       , runs = runsIn OrdMap.empty lexed.tokens
+       }
+       (boundOf src lexed.tokens))
+    src
+    (piecesOf src)
+    0
+    (strLength src)
+
+type Seen =
+  { infos : OrdMap.OrdMap Int Environment.Info
+  , locals : OrdMap.OrdMap Int Int
+  , types : OrdMap.OrdMap Int String
+  , defs : OrdMap.OrdMap Int Driver.Own
+  }
+
+dottedName : String -> Int -> Bool
+dottedName s i =
+  if i >= strLength s then True
+  else (Query.isNameChar (byteAt s i) || byteAt s i == 46)
+    && dottedName s (i + 1)
+
+-- | >>> namedBy "Instant.unixSeconds" "unixSeconds"
+-- | True
+-- | >>> namedBy "do x <- f" "bind"
+-- | False
+namedBy : String -> String -> Bool
+namedBy text name =
+  dottedName text 0
+  && endsWith (fromMaybe name (List.last (split "." name))) text
+
+infoKept : Driver.Checked -> Environment.Info -> Bool
+infoKept c i =
+  (Query.infoLen i <= strLength i.name + 1
+   || namedBy (strSlice c.source i.span.start i.span.end) i.name)
+  && Query.writtenAt c.source i
+
+infosAt : Driver.Checked -> OrdMap.OrdMap Int Environment.Info
+infosAt c =
+  List.foldl
+    (\m (i : Environment.Info) -> OrdMap.insert m i.span.start i)
+    OrdMap.empty
+    (List.sortOn
+       (\(i : Environment.Info) -> 0 - Query.infoLen i)
+       (List.keepIf (infoKept c) c.top.infos))
+
+localsAt : Driver.Checked -> OrdMap.OrdMap Int Int
+localsAt c =
+  List.foldl
+    (\m (l : Locals.Local) ->
+       List.foldl
+         (\m2 (sp : Params.Span) -> OrdMap.insert m2 sp.start l.binder.start)
+         (OrdMap.insert m l.binder.start l.binder.start)
+         l.uses)
+    OrdMap.empty
+    (Locals.locals c.decls).locals
+
+defAt : Driver.Checked
+      -> OrdMap.OrdMap Int Driver.Own
+      -> Pair String Params.Span
+      -> OrdMap.OrdMap Int Driver.Own
+defAt c m (MkPair name sp) = case List.find
+    (\(o : Driver.Own) -> strEq o.name name)
+    c.own of
+  Just o -> OrdMap.insert m (Query.nameIn c.source name sp).start o
+  Nothing -> m
+
+typeLine : Environment.Info -> String
+typeLine i = SurfacePrint.named i.name ^ " : " ^ i.ty MkUnit
+
+typeOfUse : OrdMap.OrdMap Int Environment.Info
+          -> OrdMap.OrdMap Int String
+          -> Pair Int Int
+          -> OrdMap.OrdMap Int String
+typeOfUse infos m (MkPair use binder) = case OrdMap.lookup infos use of
+  Just i -> case i.key of
+    Nothing -> OrdMap.insert m binder (typeLine i)
+    Just _ -> m
+  Nothing -> m
+
+seenIn : Driver.Checked -> Seen
+seenIn c =
+  { infos = infosAt c
+  , locals = localsAt c
+  , types =
+      List.foldl
+        (typeOfUse (infosAt c))
+        OrdMap.empty
+        (List.reverse (OrdMap.toList (localsAt c)))
+  , defs = List.foldl (defAt c) OrdMap.empty c.top.spans
+  }
+
+ownsOf : Driver.Checked -> OrdMap.OrdMap String String
+ownsOf c =
+  List.foldl
+    (\m (o : Driver.Own) -> OrdMap.insert m o.key o.name)
+    OrdMap.empty
+    c.own
+
+orTypeLine : Environment.Info -> Mark -> Mark
+orTypeLine i m = if strEq m.sig "" then { m | sig = typeLine i } else m
+
+keyedMark : Ctx
+          -> Seen
+          -> Lex.Tok
+          -> String
+          -> Environment.Info
+          -> String
+          -> Mark
+keyedMark x seen t text i k =
+  if i.member
+  then { cls = "hf-" ^ t.kind ^ " hf-ref"
+       , key = k ^ "." ^ i.name
+       , sig = typeLine i
+       , href = ""
+       , id = ""
+       , end = 0
+       }
+  else orTypeLine i (globalMark x t k text)
+
+localMark : Ctx -> Seen -> Lex.Tok -> Int -> Mark
+localMark x seen t binder =
+  { cls = "hf-" ^ t.kind ^ " hf-ref hf-bound"
+  , key = x.block ^ "@" ^ debug binder
+  , sig = fromMaybe t.text (OrdMap.lookup seen.types binder)
+  , href = ""
+  , id = ""
+  , end = 0
+  }
+
+infoMark : Ctx -> Seen -> Lex.Tok -> String -> Environment.Info -> Mark
+infoMark x seen t text i = case i.key of
+  Just k ->
+    { keyedMark x seen t (strSlice x.c.source t.start i.span.end) i k
+    | end = i.span.end
+    }
+  Nothing ->
+    { localMark x seen t (fromMaybe t.start (OrdMap.lookup seen.locals t.start))
+    | sig = typeLine i
+    , end = i.span.end
+    }
+
+unseenMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
+unseenMark x seen bound t text = case OrdMap.lookup seen.locals t.start of
+  Just binder -> localMark x seen t binder
+  Nothing -> lexicalMark x bound t text
+
+defMark : Ctx -> Lex.Tok -> String -> Driver.Own -> Mark
+defMark x t text o =
+  { cls = "hf-" ^ t.kind ^ " hf-ref hf-def"
+  , key = o.key
+  , sig = signatureIn x o.key o.name
+  , href = ""
+  , id = "def-" ^ anchorOf o.name
+  , end = 0
+  }
+
+seenMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
+seenMark x seen bound t text = case OrdMap.lookup seen.defs t.start of
+  Just o -> defMark x t text o
+  Nothing -> case OrdMap.lookup seen.infos t.start of
+    Just i -> infoMark x seen t text i
+    Nothing -> unseenMark x seen bound t text
+
+checkedMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
+checkedMark x seen bound t text = case OrdMap.lookup x.imports t.start of
+  Just m -> moduleMark x t m
+  Nothing -> seenMark x seen bound t text
+
+type Checked =
+  { ctx : Ctx, seen : Seen, bound : List Bound, pieces : List Piece }
+
+checkedOf : Ctx -> Checked
+checkedOf x =
+  { ctx =
+      { x
+      | owns = ownsOf x.c
+      , imports = importsIn OrdMap.empty (Lex.lex x.c.source).tokens
+      , runs = runsIn OrdMap.empty (Lex.lex x.c.source).tokens
+      }
+  , seen = seenIn x.c
+  , bound = boundOf x.c.source (Lex.lex x.c.source).tokens
+  , pieces = piecesOf x.c.source
+  }
+
+checkedHtml : Checked -> Int -> Int -> String
+checkedHtml k from to =
+  rangeHtml (checkedMark k.ctx k.seen k.bound) k.ctx.c.source k.pieces from to
