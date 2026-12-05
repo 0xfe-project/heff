@@ -250,7 +250,7 @@ Four ways, each for its own case:
   `lookup`, `parseInt` give `Nothing`, and so does `Array.set` out of
   range: an update at an index is safe by default.
 - A precondition the caller broke abandons with words:
-  `abandonWith "Array.set: index 5 out of range for length 3"`, naming
+  `abandonWith "Unsafe.set: index 5 out of range for length 3"`, naming
   the function and the values. A function that may abandon so says it
   in its name or its module's: `array.unsafe`'s `Unsafe.set` and
   `Unsafe.index` are for an index known in range, giving the array or
