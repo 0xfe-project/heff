@@ -44,78 +44,6 @@ runSyn (MkSyn f) e = f e
 runChk : Chk -> ElabEnv -> Value.Ty -> Elab Memoed.El
 runChk (MkChk f) e a = f e a
 
-anyWithIndex : {a : Type} -> (Int -> a -> Bool) -> List a -> Bool
-anyWithIndex f xs =
-  List.any (\(ix : Pair Int a) -> f (fst ix) (snd ix)) (List.indexed xs)
-
-type Mentions =
-  { el : Int -> Syntax.Tm -> Bool
-  , ty : Int -> Syntax.Ty -> Bool
-  , var : Int -> Int -> Bool
-  }
-
-armMentions : Mentions
-            -> Int
-            -> Pair String (Pair (Array String) Syntax.Tm)
-            -> Bool
-armMentions r d (MkPair tag (MkPair xs b)) = r.el (d + Array.length xs) b
-
-fieldMentions : Mentions -> Int -> Pair String Syntax.Tm -> Bool
-fieldMentions r d (MkPair k v) = r.el d v
-
-variantMentions : Mentions -> Int -> Pair String (Array Syntax.Ty) -> Bool
-variantMentions r d (MkPair k args) = List.any (r.ty d) (Array.toList args)
-
-mentionsTermF : Mentions -> Int -> Syntax.Tm -> Bool
-mentionsTermF r d (SLocal i) = r.var d i
-mentionsTermF r d (SCode a) = r.ty d a
-mentionsTermF r d (SApp f a) = r.el d f || r.el d a
-mentionsTermF r d (SLam dd (MkAbs x b)) = r.ty d dd || r.el (d + 1) b
-mentionsTermF r d (SLam dd (AbsConst b)) = r.ty d dd || r.el d b
-mentionsTermF r d (SCons dct) = List.any (fieldMentions r d) (Dict.toList dct)
-mentionsTermF r d (SProj e l) = r.el d e
-mentionsTermF r d (STag x argv) = List.any (r.el d) (Array.toList argv)
-mentionsTermF r d (SMatch e cs) =
-  r.el d e || List.any (armMentions r d) (Dict.toList cs)
-mentionsTermF r d (SSpecialize e l v) = r.el d e || r.el d v
-mentionsTermF r d (SIs e) = r.el d e
-mentionsTermF r d (SRec e) = r.el d e
-mentionsTermF r d (SFix dd (MkAbs x b)) = r.ty d dd || r.el (d + 1) b
-mentionsTermF r d (SFix dd (AbsConst b)) = r.ty d dd || r.el d b
-mentionsTermF r d (SImplicit x e) = r.el d e
-mentionsTermF r d (SMetaApp m ix ty) = r.ty d ty
-mentionsTermF r d t = False
-
-mentionsTypeF : Mentions -> Int -> Syntax.Ty -> Bool
-mentionsTypeF r d (SDecode e) = r.el d e
-mentionsTypeF r d (SFunction level dom (MkAbs x b) implicit dflt) =
-  r.ty d dom || r.ty (d + 1) b
-mentionsTypeF r d (SFunction level dom (AbsConst b) implicit dflt) =
-  r.ty d dom || r.ty d b
-mentionsTypeF r d (SRecord level ft ds) =
-  anyWithIndex (\i ty -> r.ty (d + i) ty) (Array.toList ft.values)
-mentionsTypeF r d (SSum vs) = List.any (variantMentions r d) (Dict.toList vs)
-mentionsTypeF r d (SIsTy a) = r.ty d a
-mentionsTypeF r d (SPrimArray a) = r.ty d a
-mentionsTypeF r d t = False
-
-mentions : Mentions
-mentions =
-  { el = \d t -> mentionsTermF mentions d t
-  , ty = \d t -> mentionsTypeF mentions d t
-  , var = \d i -> i >= d
-  }
-
-mentionsLocal : Int -> Mentions
-mentionsLocal k =
-  { el = \d t -> mentionsTermF (mentionsLocal k) d t
-  , ty = \d t -> mentionsTypeF (mentionsLocal k) d t
-  , var = \d i -> i == d + k
-  }
-
-mentionsInner : Syntax.Ty -> Bool
-mentionsInner t = mentions.ty 0 t
-
 type Default = { chk : Chk, span : Params.Span }
 
 withScope : ElabEnv -> Scope -> ElabEnv
@@ -1301,7 +1229,7 @@ insertImplicits e sp m ty0 = do
 
 closedImplicit : Params.Span -> Memoed.El -> Syntax.Tm -> Elab Memoed.El
 closedImplicit sp m stx =
-  if mentions.el 0 stx
+  if Syntax.mentions.el 0 stx
   then failWith
       sp
       45
@@ -2266,7 +2194,7 @@ heldInScope mc _ _ = Nil
 
 namesLevel : ElabEnv -> Value.MetaCtx -> Int -> Value.Ty -> Bool
 namesLevel e mc l t =
-  (mentionsLocal (e.scope.len - 1 - l)).ty
+  (Syntax.mentionsLocal (e.scope.len - 1 - l)).ty
     0
     (Unify.zonkTy mc (Readback.readbTy e.scope.len (Value.forceTy mc t)))
 
@@ -2409,12 +2337,11 @@ resultAfter t k = do
   if k <= 0
   then pure (if isImplicitPi ft then Nothing else Just ft)
   else case Value.behavior ft of
-    LikeFunction level dom cod Expl -> case Value.cloName cod of
-      Nothing ->
-        resultAfter
+    LikeFunction level dom cod Expl ->
+      if Value.cloDepends cod then pure Nothing
+      else resultAfter
           (Value.nom (Value.appClo cod (\u -> Value.errorHole dom)))
           (k - 1)
-      Just _ -> pure Nothing
     _ -> pure Nothing
 
 unifiedFirst : ElabEnv -> Params.Span -> Value.Ty -> Value.Ty -> Elab Bool
@@ -2948,7 +2875,7 @@ type Formed =
 
 namesBefore : Params.Span -> Int -> Memoed.El -> Syntax.Tm -> Elab Memoed.El
 namesBefore sp i m stx =
-  if mentions.el i stx
+  if Syntax.mentions.el i stx
   then failWith
       sp
       43
@@ -3267,7 +3194,7 @@ introFields e it done vs settings (MkPair x fieldC :: rest) = case fieldC vs of
 namedFrom : List Made -> Int -> Int -> Bool
 namedFrom [] i j = False
 namedFrom (m :: rest) i j =
-  (m.dflt && (mentionsLocal (i - 1 - j)).el 0 m.el.stx)
+  (m.dflt && (Syntax.mentionsLocal (i - 1 - j)).el 0 m.el.stx)
   || namedFrom rest (i + 1) j
 
 boundFields : List Made -> List Bool
@@ -3452,7 +3379,7 @@ fieldTyAt len capture fieldTypes i before j =
         (j + 1)
   else case (Dict.at fieldTypes i) (LChunkSnoc capture before) of
     MkField fty fvalue ->
-      if mentionsInner (Readback.readbTy (len + i) fty) then Nothing
+      if Syntax.mentionsInner (Readback.readbTy (len + i) fty) then Nothing
       else Just fty
 
 fieldTyApart : Int
