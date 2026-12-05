@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Standard library
+
+- std.cli: `readCommand k words` reads the words of a program that is one command, `k`, its name the program's: what they are read as, its help for `--help` (`usage: greet [--name NAME] [--loud]`, the name once), or what is wrong and how it is called. The examples' terms and the splitting's own names (`longNamed`, `distance`, `Splitter`, ...) are no longer exported.
+- boc: `with rs := BOC.awaitAll acts do ...` awaits the acts all at once, each outside every behaviour as `await`'s, and runs the body once every one has come to its value, `rs` what they came to in the order of `acts`; with cowns bound before it, a behaviour on them. "Fetch these and collect the answers" is a `with` of two lines.
+
 ## 0.7.0
 
 Released 2026-12-02.
