@@ -92,6 +92,10 @@ A module is imported by a name where its names are the prelude's or
 | `floor` | `floor` (to an `Int`) |
 | `round`, `ceiling` | `Math.round`, `Math.ceil` |
 | `sqrt`, `expt` | `sqrt`, `Math.pow` (of `Float64`) |
+| `(log x b)` | `Math.logBase b x` |
+| exact rationals, `3/4` | `import std.rational as Rational`: `Rational.over 3 4` |
+| `(random lo hi)` | `Random.between r lo hi`, `hi` included |
+| `current-seconds` | `Instant.unixSeconds` of std.time's `now` |
 | `quotient`, `remainder` | none; `/` and `%` are `floor/` and `modulo` |
 | `number->string` | `showInt`, `showFloat`, `show` |
 | `string->number` | `parseInt`, `parseFloat` (a `Maybe`) |
@@ -217,7 +221,7 @@ A module is imported by a name where its names are the prelude's or
 | Racket | heff |
 |---|---|
 | `hash`, `make-immutable-hash` | `HashMap.fromList [MkPair k v, ...]`, `HashMap.empty` |
-| `hash-ref` | `HashMap.lookup m k` (a `Maybe`); with a default, `fromMaybe d (HashMap.lookup m k)` |
+| `hash-ref` | `HashMap.lookup m k` (a `Maybe`); with a default, `HashMap.lookupOr m k d` |
 | `hash-set` | `HashMap.insert m k v` |
 | `hash-remove` | `HashMap.delete m k` |
 | `hash-update` | `HashMap.update m k v f`, `f new old` where `k` is bound; `HashMap.alter` |
@@ -226,6 +230,16 @@ A module is imported by a name where its names are the prelude's or
 | `hash-keys`, `hash-values`, `hash->list` | `HashMap.keys`, `HashMap.values`, `HashMap.toList` |
 | `for` over a hash | `for p in m`, each a `Pair` |
 | a hash with keys in order | `std.ordmap`, the same names |
+
+## Files and custodians
+
+| Racket | heff |
+|---|---|
+| `open-output-file` with `#:exists` | `File.open (access := Write { exists = ... }) path`, `exists` one of std.file's `Exists`: `Truncate`, `Replace`, `Append`, ... |
+| `find-files` | `findFiles root holds` of std.filesystem |
+| `make-custodian` | `Custodian.make`, `Custodian.under c` |
+| `custodian-shutdown-all` | `Custodian.shutdown c` |
+| `(parameterize ([current-custodian c]) ...)` | `Custodian.custodied c (...)` |
 
 ## Exceptions
 
