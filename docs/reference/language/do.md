@@ -5,11 +5,12 @@ title: do
 ```haskell
 import co
 import std.io
+import string as String
 
 echo : {e : HFunctor} -> {{io : stdio <: e}} -> Co e Unit
 echo = do
   input <- readStdin
-  let n = strLength input
+  let n = String.length input
   print ("read " ^ debug n ^ " bytes")
 ```
 
@@ -45,7 +46,7 @@ sumEvens xs = run do
 firstLong : List String -> Maybe String
 firstLong ws = run do
   for w in ws do
-    if strLength w > 3 then return (Just w)
+    if String.length w > 3 then return (Just w)
   Nothing
 ```
 

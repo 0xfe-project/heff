@@ -14,6 +14,7 @@ module app.hello.main
 import co
 import hello.todo
 import std.io
+import string as String
 
 printTodos : {e : HFunctor} -> {{io : stdio <: e}} -> List Todo -> Co e Unit
 printTodos [] = pure MkUnit
@@ -61,7 +62,7 @@ loadTodos : {e : HFunctor}
           -> Co e (List Todo)
 loadTodos path = do
   text <- readFile path
-  pure (List.map todo (lines text))
+  pure (List.map todo (String.lines text))
 ```
 
 `loadTodos` reads the file at `path`, a `Path`, and makes each of its
