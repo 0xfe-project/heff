@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Language
+
+- A module's export list can name an instance it imports, `module m (HashMap.instanceHashString)`; its importers then have it in scope as if `m` declared it.
+
 ### Standard library
 
+- std.hashtable exports std.hashmap's `Hash` instances: a table of strings or integers needs no `import std.hashmap`.
 - Breaking: strings' operations are `string`'s, `import string as String`: `String.length`, `slice`, `byteAt`, `fromByte`, `runes`, `fromRunes`, `runeAt` (and its type, `String.RuneAt`), `indexOf`, `contains`, `startsWith`, `endsWith`, `split`, `join` (was `joinWith`), `lines`, `unlines`, `words`, `unwords`, `trim`, `foldBytes`, `mapBytes` and `mapRunes`, beside what string had. The prelude has none of them; it keeps `^`, a string's `==`, `<` and `compare`, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`, and the primitives (`strLength`, `strSlice`, ...), each saying its `String` name. `strFind` is string's own: `String.indexOf` gives a `Maybe`.
 - Breaking: the prelude has an export list. Its helpers (`compareString`, `compareFloat`, the `utf8`/`utf16` readers behind a binary's segments, `bitsHasBytesAt`, `codePointOf`, ...) are its own; the primitives, `isScalarValue`, the `unsafe*` encoders and the names a desugaring reaches by name (`typeOf`, `inferred`, `leaveScope`, `iterateOf`, `idBind`, `idPure`, `compareInt`) stay. Every name it exposes has doc text.
 - Breaking: `Array.set`, `modify`, `swap` and `removeAt` give a `Maybe (Array a)`, `Nothing` out of range; they gave the array as it was. In place still where nothing else holds the array. The new `array.unsafe` (`import array.unsafe as Unsafe`) has `Unsafe.set`, `modify`, `swap`, `removeAt` and `index`, for an index known in range: they give the array, or the element, itself, and out of range abandon with words (`Unsafe.set: index 5 out of range for length 3`). Slice bounds and `insertAt` still clamp. The prelude's `abandonWith why` abandons as `abandon` does, saying why: on stderr as `heff: why` where nothing catches it, and in a boc behaviour or a router's batch, lost alone, the others going on. Every precondition that abandoned says why now (`Math.power` below 0, `Random.below` and `between`), and `arrayIndex` out of range its index and length; std.ordmap's, std.period's and std.instant's invariants panic, naming themselves. The rule is in the reference: absence a `Maybe`, a broken precondition `abandonWith`, a failure to handle a throw, `panic` for invariants.

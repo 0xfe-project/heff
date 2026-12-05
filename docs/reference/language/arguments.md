@@ -100,7 +100,11 @@ An instance is in scope:
 
 - in the definitions after it;
 - in the modules that import its module, by name or by alias;
+- in the modules that import one whose
+  [export list](modules.md#exports) names it;
 - not in the modules that import those.
+
+The same instance reached by two of these is one instance.
 
 The prelude's instances are in scope everywhere.
 
