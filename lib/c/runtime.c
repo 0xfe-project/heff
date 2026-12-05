@@ -5233,6 +5233,41 @@ HEFF_FN __attribute__((noinline, cold)) V heff_arr_out_of(const char *f, int64_t
 // (... read)
 #define heff_arr_out(r, i) heff_arr_out_of("arrayIndex", (r)->n, i)
 
+// (`f` given what is not a word, or `k` bits at bit `at` of `len`,
+// abandoned, saying so)
+HEFF_FN __attribute__((noinline, cold)) V heff_bits_out(const char *f, V o, V n, int64_t len) {
+  char words[200];
+  if (!IS_INT(o) || !IS_INT(n))
+    snprintf(words, sizeof words, "%s: a position or a size past a word, of %lld bits", f, (long long)len);
+  else if (INT_OF(n) < 0 || INT_OF(n) > 64)
+    snprintf(words, sizeof words, "%s: size %lld, out of range 0 to 64", f, (long long)INT_OF(n));
+  else
+    snprintf(words, sizeof words, "%s: %lld bits at bit %lld out of range for %lld bits", f, (long long)INT_OF(n), (long long)INT_OF(o), (long long)len);
+  return heff_abandon_text(words);
+}
+
+// (the `n` bits from bit `o` of `len`, out of them: abandoned, saying
+// so)
+HEFF_FN __attribute__((noinline, cold)) V heff_slice_out(V o, V n, int64_t len) {
+  char words[200];
+  if (!IS_INT(o) || !IS_INT(n))
+    snprintf(words, sizeof words, "bitsSlice: a position or a size past a word, of %lld bits", (long long)len);
+  else
+    snprintf(words, sizeof words, "bitsSlice: %lld bits at bit %lld out of range for %lld bits", (long long)INT_OF(n), (long long)INT_OF(o), (long long)len);
+  return heff_abandon_text(words);
+}
+
+// (`f` of a width neither 64 nor 32, or of no whole bytes, abandoned,
+// saying so)
+HEFF_FN __attribute__((noinline, cold)) V heff_width_out(const char *f, V n, const char *wanted) {
+  char words[160];
+  if (IS_INT(n))
+    snprintf(words, sizeof words, "%s: size %lld, %s", f, (long long)INT_OF(n), wanted);
+  else
+    snprintf(words, sizeof words, "%s: a size past a word, %s", f, wanted);
+  return heff_abandon_text(words);
+}
+
 // (whether an index is in range)
 #define heff_arr_in(r, i) (IS_INT(i) && (uint64_t)INT_OF(i) < (uint64_t)(r)->n)
 
@@ -6013,7 +6048,7 @@ HEFF_FN V heff_bytesLength(V a) { return heff_strLength(a); }
 HEFF_FAST V heff_bytesAt_lent(V a, V i, int give) {
   Str *x = (Str *)a;
   int64_t k = INT_OF(i);
-  if (!IS_INT(i) || k < 0 || k >= x->len) return heff_abandon();
+  if (!IS_INT(i) || k < 0 || k >= x->len) return heff_arr_out_of("bytesAt", x->len, i);
   V r = MK_INT(x->p[k]);
   HEFF_GIVEN(give, 0, a);
   return r;
@@ -6121,7 +6156,7 @@ HEFF_FN uint64_t heff_bits_of_int(V v, int64_t n, int64_t flags) {
 HEFF_FAST V heff_bytesIntAt_lent(V a, V o, V n, V f, int give) {
   Str *x = (Str *)a;
   int64_t at = INT_OF(o), bits = INT_OF(n);
-  if (!IS_INT(o) || !IS_INT(n) || at < 0 || bits < 0 || bits > 64 || at + bits > x->len * 8) return heff_abandon();
+  if (!IS_INT(o) || !IS_INT(n) || at < 0 || bits < 0 || bits > 64 || at + bits > x->len * 8) return heff_bits_out("bytesIntAt", o, n, x->len * 8);
   V r = heff_bits_int(x->p, at, bits, INT_OF(f));
   HEFF_GIVEN(give, 0, a);
   return r;
@@ -6132,7 +6167,7 @@ HEFF_FN V heff_bytesIntAt(V a, V o, V n, V f) { return heff_bytesIntAt_lent(a, o
 // bytes)
 HEFF_FN V heff_bytesOfInt(V n, V f, V v) {
   int64_t bits = INT_OF(n);
-  if (!IS_INT(n) || bits < 0 || bits > 64 || (bits & 7)) return heff_abandon();
+  if (!IS_INT(n) || bits < 0 || bits > 64 || (bits & 7)) return heff_width_out("bytesOfInt", n, "not a multiple of 8 from 0 to 64");
   uint64_t w = heff_bits_of_int(v, bits, INT_OF(f));
   heff_drop(v);
   Str *s = heff_bytes_new(bits >> 3);
@@ -6199,7 +6234,7 @@ HEFF_FN V heff_bitsLength(V a) {
 HEFF_FN V heff_bitsIntAt(V a, V o, V n, V f) {
   Str *x = (Str *)a;
   int64_t at = INT_OF(o), bits = INT_OF(n);
-  if (!IS_INT(o) || !IS_INT(n) || at < 0 || bits < 0 || bits > 64 || at + bits > HEFF_BITS_LEN(x)) return heff_abandon();
+  if (!IS_INT(o) || !IS_INT(n) || at < 0 || bits < 0 || bits > 64 || at + bits > HEFF_BITS_LEN(x)) return heff_bits_out("bitsIntAt", o, n, HEFF_BITS_LEN(x));
   V r = heff_bits_int(x->p, at, bits, INT_OF(f));
   heff_drop(a);
   return r;
@@ -6208,7 +6243,7 @@ HEFF_FN V heff_bitsIntAt(V a, V o, V n, V f) {
 // (the integer `v`, its low `n` bits, 0 to 64, as bits)
 HEFF_FN V heff_bitsOfInt(V n, V f, V v) {
   int64_t bits = INT_OF(n);
-  if (!IS_INT(n) || bits < 0 || bits > 64) return heff_abandon();
+  if (!IS_INT(n) || bits < 0 || bits > 64) return heff_width_out("bitsOfInt", n, "out of range 0 to 64");
   uint64_t w = heff_bits_of_int(v, bits, INT_OF(f));
   heff_drop(v);
   Str *s = heff_bits_new(bits);
@@ -6235,7 +6270,7 @@ HEFF_FN V heff_bitsConcat(V l) {
 HEFF_FN V heff_bitsSlice(V a, V o, V n) {
   Str *x = (Str *)a;
   int64_t at = INT_OF(o), m = INT_OF(n);
-  if (!IS_INT(o) || !IS_INT(n) || at < 0 || m < 0 || at + m > HEFF_BITS_LEN(x)) return heff_abandon();
+  if (!IS_INT(o) || !IS_INT(n) || at < 0 || m < 0 || at + m > HEFF_BITS_LEN(x)) return heff_slice_out(o, n, HEFF_BITS_LEN(x));
   Str *s = heff_bits_new(m);
   heff_bits_copy(s->s, 0, x->p, at, m);
   heff_drop(a);
@@ -6255,7 +6290,7 @@ HEFF_FN V heff_bitsOfBytes(V a) {
 
 HEFF_FN V heff_bitsBytes(V a) {
   Str *x = (Str *)a;
-  if (x->h.tag) return heff_abandon();
+  if (x->h.tag) return heff_width_out("bitsBytes", MK_INT(HEFF_BITS_LEN(x)), "not whole bytes");
   if (heff_alone(&x->h)) { x->h.kind = K_BYT; return a; }
   Str *s = heff_bytes_new(x->len);
   if (x->len) memcpy(s->s, x->p, (size_t)x->len);
@@ -6289,7 +6324,7 @@ HEFF_FN V heff_floatBits(V n, V x) {
     if (g != g) u = 0x7fc00000u; else memcpy(&u, &g, 4);
     return heff_int_u64(u);
   }
-  return heff_abandon();
+  return heff_width_out("floatBits", n, "neither 64 nor 32");
 }
 
 // (the `Float64` whose bits, of 64 or of 32, are those of `v`)
@@ -6299,7 +6334,7 @@ HEFF_FN V heff_floatOfBits(V n, V v) {
   heff_drop(v);
   if (bits == 64) { double d; memcpy(&d, &u, 8); return heff_flt(d); }
   if (bits == 32) { uint32_t w = (uint32_t)u; float g; memcpy(&g, &w, 4); return heff_flt((double)g); }
-  return heff_abandon();
+  return heff_width_out("floatOfBits", n, "neither 64 nor 32");
 }
 
 // (the `Float64` nearest the decimal `strSlice s i j`, or the `Float32`
@@ -6309,7 +6344,7 @@ HEFF_FAST V heff_floatOfDecimal_lent(V w, V s, V i, V j, int give) {
   int64_t m, b = heff_str_range(x, i, j, &m), bits = INT_OF(w);
   double d = bits == 64 || bits == 32 ? heff_float_of_decimal((const char *)x->p + b, m, (int)bits) : 0;
   HEFF_GIVEN(give, 1, s);
-  if (bits != 64 && bits != 32) return heff_abandon();
+  if (bits != 64 && bits != 32) return heff_width_out("floatOfDecimal", w, "neither 64 nor 32");
   return heff_flt(d);
 }
 HEFF_FN V heff_floatOfDecimal(V w, V s, V i, V j) { return heff_floatOfDecimal_lent(w, s, i, j, 2); }
