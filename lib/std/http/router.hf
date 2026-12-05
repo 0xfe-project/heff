@@ -5,6 +5,34 @@
 -- state too, its requests put in the route's slot and taken a batch
 -- at a time.  Import it by a name, `import std.http.router as Router`.
 --
+-- `served` serves routes on an address until the program is asked to
+-- end (Ctrl-C, SIGTERM):
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import std.http as HTTP
+-- import std.http.router as Router
+-- import std.io
+-- import std.net as Net
+-- import std.signal as Signal
+-- import std.time as Time
+--
+-- -- | `GET /hello/NAME`
+-- hello : HTTP.ServerRequest -> String -> HTTP.Response
+-- hello r name = HTTP.plain 200 ("hello, " ^ name ^ "\n")
+--
+-- main : Co (BOC.boc <+> Net.net <+> Time.time <+> Signal.signals <+> stdio) Unit
+-- main = do
+--   r <- Router.served
+--          { host = "127.0.0.1", port = 8080 }
+--          (Router.get ("hello" / Router.string) hello)
+--          (\r -> HTTP.plain 404 "no such page\n")
+--   either (\err -> printErr (show err)) (\u -> pure ()) r
+-- ```
+--
+-- A service of routes on a state, its cowns, registers them:
+--
 -- ```haskell
 -- import array as Array
 -- import boc as BOC
@@ -219,6 +247,9 @@ module std.http.router
   , compiled
   , serving
   , dispatch
+  , Unserved(..)
+  , instanceShowUnserved
+  , served
   )
 
 import array as Array
@@ -228,9 +259,13 @@ import co
 import exception
 import int as Int
 import regex as Regex
+import resource
 import std.hashmap as HashMap
 import std.http as HTTP
 import std.http.bocserver as BocServer
+import std.net as Net
+import std.signal as Signal
+import std.time as Time
 import stream as Stream
 
 -- Paths
@@ -1826,6 +1861,65 @@ dispatch (MkRouter root leaves routes delivers) notFound r respond =
          segs
          leaf.refused
          leaf.methods
+
+-- Served
+--------------------------------------------------------------------------------
+
+-- | Why routes were not served: they conflict, or their address was not
+-- | listened on.
+data Unserved = Conflicting (List Conflict) | NotListening Net.NetError
+
+-- | Said, each conflict, or why the address was not listened on.
+instance instanceShowUnserved : Show Unserved
+instanceShowUnserved = { show = said }
+  where
+  said : Unserved -> String
+  said (Conflicting cs) = joinWith "; " (List.map show cs)
+  said (NotListening err) = "cannot listen: " ^ show err
+
+-- (the router's requests served on `l`, until a signal to end comes:
+-- the listener closed then)
+servedOn : {e : HFunctor}
+         -> {s : Type}
+         -> {{bc : BOC.boc <: e}}
+         -> {{nt : Net.net <: e}}
+         -> {{clock : Time.time <: e}}
+         -> {{sg : Signal.signals <: e}}
+         -> Router e
+         -> (HTTP.ServerRequest -> HTTP.Response)
+         -> With s Net.TcpListener
+         -> Co e Unit
+servedOn router notFound l = do
+  BocServer.serve Empty l (dispatch router notFound)
+  with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
+    _ <- Net.closeListener l
+    pure ()
+
+-- | The routes served on `address`, in one call: compiled, the address
+-- | listened on, each request answered by its route, or by `notFound`'s
+-- | response.  Once the program is asked to end (Ctrl-C, SIGINT; or
+-- | SIGTERM, as `kill` and a service manager ask), the listener is
+-- | closed, and the program ends once the connections open then are
+-- | done.  It comes to `Right ()` as soon as the server is listening, or
+-- | to why it is not, before anything is listened on where the routes
+-- | conflict.  `compiled`, `Net.withListener` and `BocServer.serve` are
+-- | the same in parts, for a server that is stopped otherwise.
+served : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{clock : Time.time <: e}}
+       -> {{sg : Signal.signals <: e}}
+       -> Net.Address
+       -> Routes e
+       -> (HTTP.ServerRequest -> HTTP.Response)
+       -> Co e (Either Unserved Unit)
+served address rs notFound = do
+  routed <- compiled rs
+  case routed of
+    Left cs -> pure (Left (Conflicting cs))
+    Right router -> do
+      listened <- Net.withListener address 128 (servedOn router notFound)
+      pure (either (\err -> Left (NotListening err)) Right listened)
 
 -- The tests'
 --------------------------------------------------------------------------------
