@@ -43,3 +43,5 @@
 
 ["," ";"] @punctuation.delimiter
 ["(" ")" "[" "]" "b[" "{" "}"] @punctuation.bracket
+
+(interpolation ["\\(" ")"] @punctuation.special)

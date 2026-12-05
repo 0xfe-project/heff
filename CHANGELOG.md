@@ -5,6 +5,7 @@
 ### Language
 
 - A module's export list can name an instance it imports, `module m (HashMap.instanceHashString)`; its importers then have it in scope as if `m` declared it.
+- String interpolation: `"n = \(n)"` is `"n = " ^ show n`; `\(` no longer stands for `(`.
 
 ### Standard library
 

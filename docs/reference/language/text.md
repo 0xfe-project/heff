@@ -39,10 +39,24 @@ bytes), but a string may hold any bytes, such as what a file gave, or
 
 - A string literal is in double quotes, and can be a pattern.
 - Its escapes are `\n`, `\t`, `\r`, `\u{...}` (a code point, in UTF-8),
-  `\xHH` (one byte), and `\` before any other character, which is that
-  character: `\"`, `\\`.
+  `\xHH` (one byte), and `\` before any other character but `(`, which is
+  that character: `\"`, `\\`.
 
 `debug "hi"` is `"\"hi\""`; `show "hi"` is `"hi"`.
+
+## Interpolation
+
+`\(e)` in a string literal inserts the expression `e` as `show` makes it
+text: `"n = \(n)!"` is `"n = " ^ show n ^ "!"`. A string is inserted as
+it is, without quotes; a type with no `Show` instance is an error there.
+A string pattern cannot interpolate.
+
+```haskell
+-- | >>> report "pens" 2
+-- | "2 pens: [pens!]"
+report : String -> Int -> String
+report what n = "\(n) \(what): [\(what ^ "!")]"
+```
 
 ## Operations
 

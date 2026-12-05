@@ -148,10 +148,11 @@ module.exports = grammar({
     string: ($) =>
       seq(
         '"',
-        repeat(choice($._string_content, $.escape)),
+        repeat(choice($._string_content, $.escape, $.interpolation)),
         token.immediate('"'),
       ),
-    escape: (_) => token.immediate(/\\(u\{[0-9A-Fa-f]+\}|x[0-9A-Fa-f]{2}|.)/),
+    escape: (_) => token.immediate(/\\(u\{[0-9A-Fa-f]+\}|x[0-9A-Fa-f]{2}|[^(])/),
+    interpolation: ($) => seq(alias(token.immediate("\\("), "\\("), repeat($._item), ")"),
 
     rune: (_) => /'([^'\\\n]|\\u\{[0-9A-Fa-f]+\}|\\x[0-9A-Fa-f]{2}|\\.)'/,
   },
