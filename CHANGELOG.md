@@ -4,6 +4,7 @@
 
 ### Standard library
 
+- Breaking: `Array.set`, `modify`, `swap` and `removeAt` out of range abandon with words (`Array.set: index 5 out of range for length 3`); they gave the array as it was. `trySet`, `tryModify`, `trySwap` and `tryRemoveAt` give `Nothing` instead. Slice bounds and `insertAt` still clamp. The prelude's `abandonWith why` abandons as `abandon` does, saying why: on stderr as `heff: why` where nothing catches it, and in a boc behaviour or a router's batch, lost alone, the others going on. Every precondition that abandoned says why now (`Math.power` below 0, `Random.below` and `between`, `Period.addToDate` and `addToTime`, `bytesSized`, `bitsSized`, the UTF encoders), and `arrayIndex` out of range its index and length; std.ordmap's, std.period's and std.instant's invariants panic, naming themselves. The rule is in the reference: absence a `Maybe`, a broken precondition `abandonWith`, a failure to handle a throw, `panic` for invariants.
 - std.tzdb: `today` and `localNow`, the date and the date and time of day now in the system's zone, in one call.
 - std.instant: `unixSeconds`, `fromUnixSeconds`, `unixMilliseconds` and `fromUnixMilliseconds`; std.duration: `toSeconds` and `toMilliseconds`, rounded down.
 - std.filesystem: `readLines`, a file's lines as std.file's `readLine` reads them; `appendFile`, a string written at a file's end; `writeFileBytes`, `writeFile` of `Bytes`.

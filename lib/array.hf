@@ -13,6 +13,12 @@
 -- time is copied a few times, not once a push.  `pop` and `removeAt` take
 -- an element off, the room kept, and `reserve` makes room ahead.
 --
+-- An index names an element or a gap.  `set`, `modify`, `swap` and
+-- `removeAt` name an element, which must be there: out of range, they
+-- abandon, saying so (`trySet` and the like give `Nothing` instead).
+-- `index` reads one, `Nothing` out of range.  `slice`'s bounds and
+-- `insertAt` name a gap, clamped to the ends.
+--
 -- ```haskell
 -- import array as Array
 --
@@ -55,13 +61,16 @@ module array
   , instanceIterateArray
   , index
   , set
+  , trySet
   , generate
   , replicate
   , fromList
   , toList
   , empty
   , modify
+  , tryModify
   , swap
+  , trySwap
   , fill
   , slice
   , append
@@ -70,6 +79,7 @@ module array
   , reserve
   , insertAt
   , removeAt
+  , tryRemoveAt
   , map
   , foldl
   , foldr
@@ -133,16 +143,36 @@ index : {a : Type} -> Array a -> Int -> Maybe a
 index xs i =
   if 0 <= i && i < arrayLength xs then Just (arrayIndex xs i) else Nothing
 
--- | Another array, with `x` at `i`; out of range, the array as it is.
--- | Written in place where nothing else holds the array, else a copy.
+-- | Another array, with `x` at `i`: an element there, from 0 below the
+-- | length; out of range, abandoned, saying so (`Array.set: index 2 out
+-- | of range for length 2`).  Written in place where nothing else holds
+-- | the array, else a copy.
 -- | >>> arrayToList (set (arrayFromList [1, 2]) 0 7)
 -- | [7, 2]
--- | >>> arrayToList (set (arrayFromList [1, 2]) 2 7)
--- | [1, 2]
--- | >>> arrayToList (set (arrayFromList [1, 2]) -1 7)
--- | [1, 2]
+-- | >>> arrayToList (set (arrayFromList [1, 2]) 1 7)
+-- | [1, 7]
 set : {a : Type} -> Array a -> Int -> a -> Array a
 set = arraySet
+
+-- (`f` given `i`, out of range of `xs`: abandoned, saying so)
+outOfRange : {a b : Type} -> String -> Array a -> Int -> b
+outOfRange f xs i =
+  abandonWith
+    ("Array."
+     ^ f
+     ^ ": index "
+     ^ intShow i
+     ^ " out of range for length "
+     ^ intShow (arrayLength xs))
+
+-- | `set`, but out of range `Nothing`, not abandoned.
+-- | >>> trySet (arrayFromList [1, 2]) 1 7
+-- | Just [1, 7]
+-- | >>> trySet (arrayFromList [1, 2]) 2 7
+-- | Nothing
+trySet : {a : Type} -> Array a -> Int -> a -> Maybe (Array a)
+trySet xs i x =
+  if 0 <= i && i < arrayLength xs then Just (arraySet xs i x) else Nothing
 
 -- | `n` elements, the one at `i` being `f i`.
 generate : {a : Type} -> Int -> (Int -> a) -> Array a
@@ -170,29 +200,53 @@ toList = arrayToList
 empty : {a : Type} -> Array a
 empty = arrayGenerate 0 (\_ -> abandon)
 
--- | The element at `i` made `f` of it; out of range, the array as it is.
+-- | The element at `i` made `f` of it; out of range, abandoned, saying
+-- | so, as `set` is.
 -- | >>> toList (modify (fromList [1, 2, 3]) 1 (\x -> x * 10))
 -- | [1, 20, 3]
--- | >>> toList (modify (fromList [1, 2, 3]) 3 (\x -> x * 10))
--- | [1, 2, 3]
+-- | >>> toList (modify (fromList [1, 2, 3]) 2 (\x -> x * 10))
+-- | [1, 2, 30]
 modify : {a : Type} -> Array a -> Int -> (a -> a) -> Array a
 modify xs i f =
   if 0 <= i && i < arrayLength xs then arraySet xs i (f (arrayIndex xs i))
-  else xs
+  else outOfRange "modify" xs i
 
--- | The elements at `i` and `j` swapped; either out of range, the array
--- | as it is.
+-- | `modify`, but out of range `Nothing`, not abandoned.
+-- | >>> tryModify (fromList [1, 2, 3]) 3 (\x -> x * 10)
+-- | Nothing
+tryModify : {a : Type} -> Array a -> Int -> (a -> a) -> Maybe (Array a)
+tryModify xs i f =
+  if 0 <= i && i < arrayLength xs
+  then Just (arraySet xs i (f (arrayIndex xs i)))
+  else Nothing
+
+-- (the elements at `i` and `j` of `xs`, both in range, swapped)
+swapped : {a : Type} -> Array a -> Int -> Int -> Array a
+swapped xs i j =
+  let x = arrayIndex xs i
+  in let y = arrayIndex xs j
+  in arraySet (arraySet xs i y) j x
+
+-- | The elements at `i` and `j` swapped; either out of range,
+-- | abandoned, saying so, as `set` is.
 -- | >>> toList (swap (fromList ["a", "b", "c"]) 0 2)
 -- | ["c", "b", "a"]
--- | >>> toList (swap (fromList ["a", "b", "c"]) 0 3)
+-- | >>> toList (swap (fromList ["a", "b", "c"]) 1 1)
 -- | ["a", "b", "c"]
 swap : {a : Type} -> Array a -> Int -> Int -> Array a
 swap xs i j =
+  if not (0 <= i && i < arrayLength xs) then outOfRange "swap" xs i
+  else if not (0 <= j && j < arrayLength xs) then outOfRange "swap" xs j
+  else swapped xs i j
+
+-- | `swap`, but either out of range `Nothing`, not abandoned.
+-- | >>> trySwap (fromList ["a", "b", "c"]) 0 3
+-- | Nothing
+trySwap : {a : Type} -> Array a -> Int -> Int -> Maybe (Array a)
+trySwap xs i j =
   if 0 <= i && i < arrayLength xs && 0 <= j && j < arrayLength xs
-  then let x = arrayIndex xs i
-       in let y = arrayIndex xs j
-       in arraySet (arraySet xs i y) j x
-  else xs
+  then Just (swapped xs i j)
+  else Nothing
 
 -- | Each element `x`.
 -- | >>> toList (fill (fromList [1, 2, 3]) 0)
@@ -204,9 +258,10 @@ fill xs x = fillFrom 0 xs
   fillFrom i ys =
     if i < arrayLength ys then fillFrom (i + 1) (arraySet ys i x) else ys
 
--- | The elements from `i` up to `j`, `j` not among them, each where it is
--- | clamped to them, and a negative one counted from the end, as a
--- | string's slice is.
+-- | The elements from `i` up to `j`, `j` not among them.  `i` and `j`
+-- | are gaps between elements, not elements: a negative one is counted
+-- | from the end, and one past either end is clamped to it, never
+-- | abandoned, as a string's slice is.
 -- | >>> List.map toList [slice (fromList [1, 2, 3, 4]) 1 3, slice (fromList [1, 2, 3, 4]) 2 9, slice (fromList [1, 2, 3, 4]) -1 4]
 -- | [[2, 3], [3, 4], [4]]
 slice : {a : Type} -> Array a -> Int -> Int -> Array a
@@ -253,8 +308,9 @@ pop xs =
 reserve : {a : Type} -> Array a -> Int -> Array a
 reserve = arrayReserve
 
--- | `x` put in at `i` -- clamped to them, from 0 up to the length -- the
--- | elements from there one further on.  In place where nothing else
+-- | `x` put in at `i`, a gap between elements, the elements from there
+-- | one further on: `i` past either end is clamped to it, from 0 up to
+-- | the length, never abandoned.  In place where nothing else
 -- | holds the array and it has room.
 -- | >>> toList (insertAt (fromList ["a", "c"]) 1 "b")
 -- | ["a", "b", "c"]
@@ -264,14 +320,23 @@ insertAt : {a : Type} -> Array a -> Int -> a -> Array a
 insertAt = arrayInsertAt
 
 -- | The element at `i` taken out, those after it one nearer; out of
--- | range, the array as it is.  In place where nothing else holds the
--- | array, its room kept, as `pop` keeps it.
+-- | range, abandoned, saying so, as `set` is.  In place where nothing
+-- | else holds the array, its room kept, as `pop` keeps it.
 -- | >>> toList (removeAt (fromList ["a", "b", "c"]) 1)
 -- | ["a", "c"]
--- | >>> toList (removeAt (fromList ["a", "b"]) 2)
--- | ["a", "b"]
+-- | >>> toList (removeAt (fromList ["a", "b"]) 1)
+-- | ["a"]
 removeAt : {a : Type} -> Array a -> Int -> Array a
 removeAt = arrayRemoveAt
+
+-- | `removeAt`, but out of range `Nothing`, not abandoned.
+-- | >>> tryRemoveAt (fromList ["a", "b"]) 0
+-- | Just ["b"]
+-- | >>> tryRemoveAt (fromList ["a", "b"]) 2
+-- | Nothing
+tryRemoveAt : {a : Type} -> Array a -> Int -> Maybe (Array a)
+tryRemoveAt xs i =
+  if 0 <= i && i < arrayLength xs then Just (arrayRemoveAt xs i) else Nothing
 
 -- | Each element, `f` of it: another array.
 -- | >>> toList (map (\x -> x * 2) (fromList [1, 2]))

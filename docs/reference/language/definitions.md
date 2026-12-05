@@ -242,6 +242,30 @@ which tags the type has is not looked at there.
 | W0358 | an arm the matches around rule out |
 | W0359 | an arm, or an equation, the ones above match every value of |
 
+## When a function cannot answer
+
+Four ways, each for its own case:
+
+- Absence is a result: a `Maybe`. `Array.index`, `List.head`, a map's
+  `lookup`, `parseInt` give `Nothing`.
+- A precondition the caller broke abandons with words:
+  `abandonWith "Array.set: index 5 out of range for length 3"`, naming
+  the function and the values. It is contained: a boc behaviour or a
+  router's batch that abandons is lost alone, said on stderr, and the
+  others go on; in a plain `main` the program says it and exits 1.
+  Fuel's limit, a test's runner and the language server catch it as
+  any abandon.
+- A failure the caller is to handle, I/O or a parse with a reason, is
+  an `exception` throw.
+- `panic` is for what cannot happen, an invariant of the code's own,
+  and for the runtime's failures: the program ends at once.
+
+`abandon`, the keyword, is control: it says nothing, and is caught
+where `abandonWith` is.
+
+`byteAt`'s `-1` and `runeAt`'s width 0 are the end of the string, what a
+scanner stops at, as a port's end of input is: not an error.
+
 ## Order
 
 A definition sees the definitions above it, and itself. A name defined

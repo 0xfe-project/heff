@@ -66,11 +66,14 @@ A module is imported by a name where its names are the prelude's or
   string first.
 - Arrays, maps and sets are values: `Array.set`, `HashMap.insert` give a
   new one, written in place where nothing else holds the old. An
-  `Array.set` out of range gives the array as it was.
+  `Array.set` out of range abandons with words, as `vector-set!` raises
+  `exn:fail:contract`; `Array.trySet` gives `Nothing` instead.
 - `==` is the type's `Equality` (Racket's `equal?`); there is no `eq?`.
-- `panic` ends the program and cannot be caught. What a caller is to
-  handle is thrown with `exception`'s `throw`, and its type says what is
-  thrown.
+- A broken precondition is `abandonWith "why"`, Racket's
+  `exn:fail:contract`: a behaviour or a router's batch is lost alone, a
+  plain `main` exits 1. `panic` ends the program and cannot be caught.
+  What a caller is to handle is thrown with `exception`'s `throw`, and
+  its type says what is thrown.
 
 ## racket/base
 
@@ -94,7 +97,7 @@ A module is imported by a name where its names are the prelude's or
 | `void` | `MkUnit` |
 | `displayln` | std.io's `print`, in a `do` block of `Co stdio` |
 | `format`, `printf` | none: `"n = " ^ showInt n` |
-| `error`, `raise` | `panic` (ends the program) or `throw` |
+| `error`, `raise` | `abandonWith` (a broken precondition), `throw`, or `panic` (ends the program) |
 
 ## racket/list
 
