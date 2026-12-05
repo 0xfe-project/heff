@@ -91,13 +91,14 @@ milliseconds.
 ```haskell
 import std.localdate as LocalDate
 import std.period as Period
+import std.period.unsafe as Unsafe
 
 dueText : Maybe LocalDate.LocalDate -> String
 dueText Nothing = "not a date"
 dueText (Just d) =
   show (LocalDate.plusDays d 30)
   ^ ", a month on: "
-  ^ show (Period.addToDate d (Period.months 1))
+  ^ show (Unsafe.addToDate d (Period.months 1))
 
 -- | >>> due "2024-01-31"
 -- | "2024-03-01, a month on: 2024-02-29"
@@ -109,7 +110,10 @@ A `Duration` is exact: `Duration.days 1` is always 24 hours. A `Period`
 counts on the calendar: a month from January 31 is the last day of
 February, and a day in a time zone may be 23 or 25 hours long where the
 clocks change. Add a `Duration` to an `Instant`, and a `Period` to a
-`LocalDate` or a `LocalDateTime`.
+`LocalDate` or a `LocalDateTime`. A date has no time of day to move:
+`Period.addToDate` of a period with hours is `Nothing`, and
+`std.period.unsafe`'s, for a period known to fit, as `Period.months 1`
+is, gives the date itself.
 
 ## Time zones
 

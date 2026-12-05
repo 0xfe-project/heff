@@ -248,17 +248,28 @@ Four ways, each for its own case:
 
 - Absence is a result: a `Maybe`. `Array.index`, `List.head`, a map's
   `lookup`, `parseInt` give `Nothing`, and so does `Array.set` out of
-  range: an update at an index is safe by default.
+  range: an update at an index is safe by default. So do `bytesSized`
+  and `bitsSized` of a size past the length, `utf8Bytes`, `utf16Bytes`
+  and `utf32Bytes` of what is no Unicode scalar value, and
+  `Period.addToDate` of a period with hours and `Period.addToTime` of
+  one with days.
 - A precondition the caller broke abandons with words:
   `abandonWith "Unsafe.set: index 5 out of range for length 3"`, naming
   the function and the values. A function that may abandon so says it
-  in its name or its module's: `array.unsafe`'s `Unsafe.set` and
-  `Unsafe.index` are for an index known in range, giving the array or
-  the element itself, abandoning out of range. It is contained: a boc behaviour or a
-  router's batch that abandons is lost alone, said on stderr, and the
-  others go on; in a plain `main` the program says it and exits 1.
-  Fuel's limit, a test's runner and the language server catch it as
-  any abandon.
+  in its name or its module's: a module's `unsafe` beside it has the
+  same names, for an argument known to fit, giving the value itself
+  and abandoning where it does not. `array.unsafe`'s `Unsafe.set` and
+  `Unsafe.index` are for an index known in range; `bytes.unsafe`'s
+  `bytesSized` and `bits.unsafe`'s `bitsSized` for a size known within
+  the length; `rune.unsafe`'s `utf8Bytes`, `utf16Bytes` and
+  `utf32Bytes` for a code point known to be a scalar value; and
+  `std.period.unsafe`'s `addToDate` and `addToTime` for a period known
+  to fit. A binary's segments are these: `x::binary-size(n)` of fewer
+  bytes abandons as `Unsafe.bytesSized` does. It is contained: a boc
+  behaviour or a router's batch that abandons is lost alone, said on
+  stderr, and the others go on; in a plain `main` the program says it
+  and exits 1. Fuel's limit, a test's runner and the language server
+  catch it as any abandon.
 - A failure the caller is to handle, I/O or a parse with a reason, is
   an `exception` throw.
 - `panic` is for what cannot happen, an invariant of the code's own,
