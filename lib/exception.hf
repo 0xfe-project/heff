@@ -1,19 +1,51 @@
 -- For failing and recovering: `throw` abandons the rest of the
 -- computation with a word of why (an `err`: a message, a diagnostic),
 -- and `recover` hears it.  `Catch` holds computations, so it is made where
--- it is, not lifted (parallel.hf says the same): both operations take
+-- it is, not lifted (as parallel's operations are): both operations take
 -- the evidence `exception err <: e`.  What happens to the world a throw
 -- abandons -- kept, or rolled back -- is nowhere in here: it is each
 -- handler's to say.
+--
+-- A function that may fail says so in its type, by the evidence, and is
+-- run to an `Either` by `attempt` within a world, or by `runException`
+-- where nothing else is done:
+--
+-- ```haskell
+-- import co
+-- import exception
+--
+-- parsed : {e : HFunctor} -> {{ev : exception String <: e}} -> String -> Co e Int
+-- parsed s = case parseInt s of
+--   Just n -> pure n
+--   Nothing -> throw ("not a number: " ^ s)
+--
+-- -- | >>> total ["1", "2"]
+-- -- | Right 3
+-- -- | >>> total ["1", "x"]
+-- -- | Left "not a number: x"
+-- total : List String -> Either String Int
+-- total xs = runException String (do
+--   let mut sum = 0
+--   for x in xs do
+--     n <- parsed x
+--     sum := sum + n
+--   return sum)
+-- ```
+--
+-- A `do` block's `try ... catch (m : String) -> ...` is `recover`; the
+-- type at `catch` says which `err` it hears.
 
 module exception
 
 import co
 
+-- | The operations: `Throw` why, and `Catch` a computation with what to
+-- | do if it throws.
 data ExceptionF err (m : Type -> Type) x = Throw err | Catch (m x) (err -> m x)
 
 -- | For failing with why, an `err` (a message, a diagnostic), and
--- | recovering from it.
+-- | recovering from it: in a world, `exception err <+> e`; asked for by
+-- | a function, the evidence `exception err <: e`.
 exception : (err : Type) -> HFunctor
 exception err =
   { f = ExceptionF err
@@ -25,7 +57,30 @@ exception err =
       Catch c h -> Catch (nt c) (\s -> nt (h s))
   }
 
--- | Abandon the rest, with a word of why.
+-- | A handler of `exception err` alone: a throw no `recover` hears is
+-- | `Left` what was thrown, and nothing else is done.
+caught : (err : Type) -> Handler (exception err)
+caught err =
+  { M = \x -> Either err x
+  , ret = \x -> Right x
+  , bind = \m k -> either (\s -> Left s) k m
+  , malg = \p -> case p of
+      Throw s -> Left s
+      Catch c h -> either h (\x -> Right x) c
+  }
+
+-- | `c`, which throws and does nothing else, run: `Right` what it comes
+-- | to, or `Left` what was thrown and heard by no `recover`.  So a pure
+-- | function may throw and still give a plain `Either`, outside any
+-- | world.
+-- | >>> runException String (pure 1)
+-- | Right 1
+runException : (err : Type) -> {a : Type} -> Co (exception err) a -> Either err a
+runException err c = handle (caught err) c
+
+-- | Abandon the rest, with a word of why (Racket's `raise`).
+-- | >>> runException String (bind (throw "no") (\x -> pure (x + 1)))
+-- | Left "no"
 throw : {err : Type}
       -> {e : HFunctor}
       -> {a : Type}
@@ -38,6 +93,11 @@ throw = \{err} {e} {a} s -> op (ev ((Throw s : ExceptionF err (Co e) a))) val
 -- | (a `do` block's `try ... catch` is this).  (Which `err` that is is
 -- | found from `h`'s type: a handler that does not look at it says it,
 -- | `(h : String -> Co e a)`, there being no search for evidence.)
+-- | Racket's `with-handlers`.
+-- | >>> runException String (recover (throw "no") (\m -> pure (strLength m)))
+-- | Right 2
+-- | >>> runException String (recover (pure 1) (\m -> pure 0))
+-- | Right 1
 recover : {err : Type}
         -> {e : HFunctor}
         -> {a : Type}
@@ -48,15 +108,16 @@ recover : {err : Type}
 recover = \{err} {e} {a} c h ->
     op (ev ((Catch c h : ExceptionF err (Co e) a))) val
 
--- Division that throws
---------------------------------------------------------------------------------
-
 -- | What `divOrThrow` and `modOrThrow` throw: the divisor was zero.
 data DivByZero = MkDivByZero
 
 -- | `x / y`, but by zero a throw, not 0 (the prelude's division is
 -- | total): for a caller that would hear of it.  Whether the divisor is
 -- | zero is the type's to say (`IsZero`).
+-- | >>> runException DivByZero (divOrThrow 7 2)
+-- | Right 3
+-- | >>> runException DivByZero (divOrThrow 7 0)
+-- | Left MkDivByZero
 divOrThrow : {a : Type}
            -> {e : HFunctor}
            -> {{div : Division a}}
@@ -69,6 +130,8 @@ divOrThrow x y =
   if z.isZero y then throw (MkDivByZero : DivByZero) else pure (div.div x y)
 
 -- | `x % y`, but by zero a throw, not `x`.
+-- | >>> runException DivByZero (modOrThrow 7 0)
+-- | Left MkDivByZero
 modOrThrow : {a : Type}
            -> {e : HFunctor}
            -> {{mod : Remainder a}}
@@ -80,11 +143,6 @@ modOrThrow : {a : Type}
 modOrThrow x y =
   if z.isZero y then throw (MkDivByZero : DivByZero) else pure (mod.mod x y)
 
--- Heard at last
---------------------------------------------------------------------------------
-
--- (a computation of the world whose answer is what it comes to, or what
--- was thrown, as a functor)
 triedFunctor : (err : Type) -> (e : HFunctor) -> RawFunctor
 triedFunctor err e =
   { f = \x -> Co e (Either err x)
@@ -120,9 +178,12 @@ attempted err e =
 -- | `c`, its throws heard: `Right` what it comes to, or `Left` what was
 -- | thrown and heard by no `recover` (remote's calls that came to
 -- | no answer, for one).
+-- | >>> runException String (attempt DivByZero (divOrThrow 1 0))
+-- | Right (Left MkDivByZero)
 attempt : (err : Type)
         -> {e : HFunctor}
         -> {a : Type}
         -> Co (exception err <+> e) a
         -> Co e (Either err a)
 attempt err c = handle (attempted err e) c
+
