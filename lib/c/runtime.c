@@ -5231,7 +5231,7 @@ HEFF_FN __attribute__((noinline, cold)) V heff_arr_out_of(const char *f, int64_t
 }
 
 // (... read)
-#define heff_arr_out(r, i) heff_arr_out_of("arrayIndex", (r)->n, i)
+#define heff_arr_out(r, i) heff_arr_out_of("Unsafe.index", (r)->n, i)
 
 // (`f` given what is not a word, or `k` bits at bit `at` of `len`,
 // abandoned, saying so)
@@ -5624,7 +5624,7 @@ HEFF_FN __attribute__((noinline)) int heff_own_set(Arr *r, int64_t k) {
 
 HEFF_FN __attribute__((noinline)) V heff_arr_set_slow(V a, V i, V x) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) return heff_arr_out_of("Array.set", r->n, i);
+  if (!heff_arr_in(r, i)) return heff_arr_out_of("Unsafe.set", r->n, i);
   int64_t k = INT_OF(i);
 #ifdef HEFF_THREADS
   if (heff_owned(heff_rc(&r->h)) && heff_own_set(r, k)) {
@@ -5712,7 +5712,7 @@ HEFF_FAST V heff_arraySetOwnedIn(V a, V i, V x) {
 // (... out of range, abandoned, saying so)
 HEFF_FAST V heff_arraySetOwned(V a, V i, V x) {
   Arr *r = (Arr *)a;
-  if (!HEFF_LIKELY(heff_arr_in(r, i))) return heff_arr_out_of("Array.set", r->n, i);
+  if (!HEFF_LIKELY(heff_arr_in(r, i))) return heff_arr_out_of("Unsafe.set", r->n, i);
   return heff_arraySetOwnedIn(a, i, x);
 }
 
@@ -5725,7 +5725,7 @@ HEFF_FAST V heff_arraySetOwned(V a, V i, V x) {
   HEFF_FAST V heff_arraySetOwned_##S(V a, V i, T x) {                          \
     Arr *r = (Arr *)a;                                                         \
     if (HEFF_LIKELY(heff_arr_in(r, i))) HEFF_ARR_AT(r, T)[INT_OF(i)] = x;      \
-    else return heff_arr_out_of("Array.set", r->n, i);                         \
+    else return heff_arr_out_of("Unsafe.set", r->n, i);                         \
     return a;                                                                  \
   }                                                                            \
   HEFF_FAST V heff_arraySetOwnedIn_##S(V a, V i, T x) {                        \
@@ -5958,7 +5958,7 @@ HEFF_FN V heff_arrayInsertAt(V a, V i, V x) {
 // shrinks the room)
 HEFF_FN __attribute__((noinline)) V heff_arr_remove_slow(V a, V i) {
   Arr *r = (Arr *)a;
-  if (!heff_arr_in(r, i)) return heff_arr_out_of("Array.removeAt", r->n, i);
+  if (!heff_arr_in(r, i)) return heff_arr_out_of("Unsafe.removeAt", r->n, i);
   int64_t n = r->n, k = INT_OF(i);
   if (!heff_alone(&r->h)) return (V)heff_arr_spread(a, k, 1, 0, n - 1, HEFF_ARR_KIND(r));
   if (HEFF_ARR_KIND(r) == HEFF_ARR_V) heff_drop(r->a[k]);
