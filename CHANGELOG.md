@@ -25,6 +25,7 @@
 
 ### Documentation
 
+- `heff doc` writes each signature as HTML: every name in it links to the page and entry of its definition, and holds its signature, which the site shows on hover (every use of the same name on the page lit up with it). The API pages' signatures are coloured by heff's own reading of them.
 - A reference page, Coming from Racket: `racket/base`, `racket/list` and `racket/string` names, vectors, hash tables and exceptions, and where heff's behave differently.
 - A reference page on concurrency: which of boc, custodian, stream, generator, parallel, remote and std.reactor to reach for, and Racket's threads, channels, `sync`, custodians, `parameterize` and `dynamic-wind` in heff's terms. Leaving a custody `with` does not shut its custodian down, said at `manage`; "thread" is "behaviour" where boc runs what was a thread.
 

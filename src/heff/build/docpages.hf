@@ -8,11 +8,14 @@ import heff.build.session as Session
 import heff.build.testing as Testing
 import heff.elab.params as Params
 import heff.lsp.report as Report
+import heff.syntax.fmt.lex as Lex
 import heff.syntax.format as Format
 import heff.util.files as Files
 import heff.util.hostpath as HostPath
 import std.filesystem
+import std.html as HTML
 import std.io
+import std.ordmap as OrdMap
 import std.path as Path
 import std.process
 import std.progress as Progress
@@ -145,39 +148,189 @@ headingText x =
       ""
       (List.map (\i -> headingByte x i) (List.range 0 (strLength x - 1)))
 
--- the anchor is given, `{#anchor}`, so that a link to the entry stays
--- as the name is
-entryOf : Driver.Checked -> Driver.Own -> Maybe String
-entryOf c o = case Driver.signatureOf c o of
+-- | >>> pagePath "std.path"
+-- | "std/path.md"
+pagePath : String -> String
+pagePath m = joinWith "/" (split "." m) ^ ".md"
+
+type Target = { module : String, name : String, sig : String }
+
+ownTargets : Driver.Checked
+           -> OrdMap.OrdMap String Target
+           -> Driver.Own
+           -> OrdMap.OrdMap String Target
+ownTargets c m o = case Driver.signatureOf c o of
+  Just sig ->
+    OrdMap.insert
+      m
+      o.key
+      { module = c.module, name = o.name, sig = laidOut c sig }
+  Nothing -> m
+
+targetsOf : List Driver.Checked -> OrdMap.OrdMap String Target
+targetsOf cs =
+  List.foldl
+    (\m (c : Driver.Checked) ->
+       List.foldl (ownTargets c) m (Driver.exposedOwn c))
+    OrdMap.empty
+    cs
+
+-- | >>> hrefTo "std.path" { module = "std.list", name = "map", sig = "" }
+-- | "../std/list.md#map"
+-- | >>> hrefTo "prelude" { module = "std.list", name = "<+>", sig = "" }
+-- | "std/list.md#op-lt-plus-gt"
+-- | >>> hrefTo "std.list" { module = "std.list", name = "map", sig = "" }
+-- | "#map"
+hrefTo : String -> Target -> String
+hrefTo from t =
+  if strEq from t.module then "#" ^ anchorOf t.name
+  else joinWith "" (List.map (\s -> "../") (List.drop 1 (split "." from)))
+    ^ pagePath t.module
+    ^ "#"
+    ^ anchorOf t.name
+
+type Lookup =
+  { c : Driver.Checked
+  , own : String
+  , targets : OrdMap.OrdMap String Target
+  , bound : List String
+  }
+
+nextIs : String -> List Lex.Tok -> Bool
+nextIs x (t :: _) = strEq t.text x
+nextIs x [] = False
+
+binders : String -> List Lex.Tok -> List String
+binders prev [] = Nil
+binders prev (t :: rest) =
+  if strEq t.kind "var"
+     && List.elem prev ["{", "{{", "(", ","]
+     && nextIs ":" rest
+  then t.text :: binders t.text rest
+  else binders t.text rest
+
+headParams : List Lex.Tok -> List String
+headParams (k :: n :: rest) =
+  if strEq k.kind "kw" && List.elem k.text ["data", "type", "theory"]
+  then List.map
+      (\(t : Lex.Tok) -> t.text)
+      (List.takeWhile (\(t : Lex.Tok) -> strEq t.kind "var") rest)
+  else Nil
+headParams _ = Nil
+
+keyOf : Lookup -> Lex.Tok -> Maybe String
+keyOf l t =
+  if List.elem t.kind ["var", "con", "sym"] && not (List.elem t.text l.bound)
+  then OrdMap.lookup l.c.top.globals.aliases t.text
+  else Nothing
+
+attr : String -> String -> String
+attr name value = " " ^ name ^ "=\"" ^ HTML.escape value ^ "\""
+
+hoverOf : Lookup -> String -> String -> String
+hoverOf l k text = case OrdMap.lookup l.targets k of
+  Just t -> t.sig
+  Nothing -> case Driver.signatureOf l.c { name = text, key = k } of
+    Just sig -> laidOut l.c sig
+    Nothing -> ""
+
+refHtml : Lookup -> String -> Lex.Tok -> String -> String
+refHtml l k t text = case OrdMap.lookup l.targets k of
+  Just target ->
+    "<a class=\"hf-ref hf-"
+    ^ t.kind
+    ^ "\""
+    ^ attr "href" (hrefTo l.c.module target)
+    ^ attr "data-key" k
+    ^ attr "data-sig" target.sig
+    ^ ">"
+    ^ HTML.escape text
+    ^ "</a>"
+  Nothing ->
+    "<span class=\"hf-ref hf-"
+    ^ t.kind
+    ^ "\""
+    ^ attr "data-key" k
+    ^ attr "data-sig" (hoverOf l k text)
+    ^ ">"
+    ^ HTML.escape text
+    ^ "</span>"
+
+plainHtml : String -> Lex.Tok -> String -> String
+plainHtml kind t text =
+  "<span class=\""
+  ^ kind
+  ^ "hf-"
+  ^ t.kind
+  ^ "\">"
+  ^ HTML.escape text
+  ^ "</span>"
+
+tokenHtml : Lookup -> String -> Lex.Tok -> String
+tokenHtml l src t = case keyOf l t of
+  Just k ->
+    if strEq k l.own then plainHtml "hf-def " t (strSlice src t.start t.end)
+    else refHtml l k t (strSlice src t.start t.end)
+  Nothing -> plainHtml "" t (strSlice src t.start t.end)
+
+codeHtml : Lookup -> String -> List Lex.Tok -> Int -> String
+codeHtml l src [] at = HTML.escape (strSlice src at (strLength src))
+codeHtml l src (t :: rest) at =
+  if strEq t.kind "eof" then codeHtml l src Nil at
+  else HTML.escape (strSlice src at t.start)
+    ^ tokenHtml l src t
+    ^ codeHtml l src rest t.end
+
+-- (a `pre` with no `code` in it, so that the site does not take it for a
+-- block of code to colour as it colours the others)
+sigHtml : Driver.Checked
+        -> OrdMap.OrdMap String Target
+        -> String
+        -> String
+        -> String
+sigHtml c targets own sig =
+  let toks = (Lex.lex sig).tokens
+  in "<pre class=\"heff-code\">"
+  ^ codeHtml
+    { c = c
+    , own = own
+    , targets = targets
+    , bound = List.append (binders "" toks) (headParams toks)
+    }
+    sig
+    toks
+    0
+  ^ "</pre>"
+
+entryOf : OrdMap.OrdMap String Target
+        -> Driver.Checked
+        -> Driver.Own
+        -> Maybe String
+entryOf targets c o = case Driver.signatureOf c o of
   Just sig ->
     Just
       ("## "
        ^ headingText o.name
        ^ " {#"
        ^ anchorOf o.name
-       ^ "}\n\n```haskell\n"
-       ^ laidOut c sig
-       ^ "\n```\n\n"
+       ^ "}\n\n"
+       ^ sigHtml c targets o.key (laidOut c sig)
+       ^ "\n\n"
        ^ part (docAbove c (List.lookup o.name c.top.spans)))
   Nothing -> Nothing
 
 frontMatter : String -> String
 frontMatter title = "---\ntitle: " ^ title ^ "\n---\n\n"
 
-page : Driver.Checked -> String
-page c =
+page : OrdMap.OrdMap String Target -> Driver.Checked -> String
+page targets c =
   trim
     (frontMatter c.module
      ^ part (headerComment c.source)
      ^ joinWith
        ""
-       (List.mapMaybe (\o -> entryOf c o) (Driver.exposedOwn c)))
+       (List.mapMaybe (\o -> entryOf targets c o) (Driver.exposedOwn c)))
   ^ "\n"
-
--- | >>> pagePath "std.path"
--- | "std/path.md"
-pagePath : String -> String
-pagePath m = joinWith "/" (split "." m) ^ ".md"
 
 indexLine : Driver.Checked -> String
 indexLine c =
@@ -274,17 +427,18 @@ docPagesWritten : {e : HFunctor}
                 -> {{disk : filesystem <: e}}
                 -> {{prog : Progress.progress <: e}}
                 -> Progress.Task
+                -> OrdMap.OrdMap String Target
                 -> String
                 -> List Driver.Checked
                 -> Co e Unit
-docPagesWritten w dir [] = pure MkUnit
-docPagesWritten w dir (c :: rest) = do
+docPagesWritten w targets dir [] = pure MkUnit
+docPagesWritten w targets dir (c :: rest) = do
   st <- Commands.styleNow
   docPageWritten
       (HostPath.join st dir (pagePath c.module))
-      (page c)
+      (page targets c)
   Progress.complete w
-  docPagesWritten w dir rest
+  docPagesWritten w targets dir rest
 
 docWritten : {e : HFunctor}
            -> {{io : stdio <: e}}
@@ -294,11 +448,12 @@ docWritten : {e : HFunctor}
            -> Maybe String
            -> List Driver.Checked
            -> Co e Unit
-docWritten Nothing cs = write (joinWith "\n" (List.map page cs))
+docWritten Nothing cs =
+  write (joinWith "\n" (List.map (page (targetsOf cs)) cs))
 docWritten (Just dir) cs = do
   st <- Commands.styleNow
   w <- Progress.start Progress.root "writing pages" (List.length cs + 1)
-  docPagesWritten w dir cs
+  docPagesWritten w (targetsOf cs) dir cs
   docPageWritten (HostPath.join st dir "index.md") (indexPage cs)
   Progress.end w
   print
