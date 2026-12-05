@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Standard library
+
+- `Array` has `Equality`, `Order` (element by element, as `List`) and `Debug` (`fromList [1, 2]`) instances: arrays compare with `==` and `<` and print in tests.
+- list: `dropIf` (`keepIf` the other way round), `sortBy` (a comparison giving an `Ordering`), `groupOn` (neighbours of an equal key), `indexOf` (of an equal element), `minimumOn` and `maximumOn` (by a key), and `generate` (`f 0` to `f (n - 1)`).
+- exception: `runException err c`, a computation that only throws run to a plain `Either`, so a pure function may throw and be tested outside a world; and its handler, `caught`.
+- Docs and examples for the everyday entries of the prelude, list, rune and exception that had none; list, array and prelude examples show lists as `[1, 2]`.
+
+### Documentation
+
+- A reference page, Coming from Racket: `racket/base`, `racket/list` and `racket/string` names, vectors, hash tables and exceptions, and where heff's behave differently.
+
 ## 0.7.0
 
 Released 2026-12-02.
