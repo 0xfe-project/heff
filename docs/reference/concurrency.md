@@ -135,22 +135,3 @@ acts were awaited in. No shutdown stops a behaviour.
   page's `fetch`).
 - std.reactor: a thread's own waits, started in a group and asked for
   as they finish. boc waits through it; a program rarely needs it.
-
-## From Racket
-
-Racket | heff
---- | ---
-`(thread thunk)` | `BOC.task body`, or a behaviour on cowns, `with x := c do ...`
-`(thread-wait t)` | none: what a behaviour comes to is passed on, to a later behaviour on a cown, or by `awaitAll` and `parMap` to the body after them
-`make-channel`, `channel-put`, `channel-get` | a cown: a behaviour writes it, a later one on it reads it; `with x := c once p do ...` waits until a write makes `p` hold
-`(sync evt)` | `with r := BOC.await act do ...`
-`(sync a b)`, `choice-evt` | `with r := BOC.awaitFirst a b do ...`
-`(sync/timeout secs evt)` | `BOC.awaitFirst act (sleep d)`, or the operation's own `timeout :=`
-threads started in a loop, their results collected | `with rs := BOC.awaitAll acts do ...`
-`future` and `touch` | `BOC.parMap f xs k`
-`make-custodian`, `custodian-shutdown-all` | `Custodian.make`, `Custodian.shutdown`
-`(parameterize ([current-custodian c]) body)` | `with k := Custodian.custody do body`
-`parameterize` of a parameter of the program's | an effect of its own and a handler that gives the value (state's, for one that changes)
-`dynamic-wind` | a `with` of a thing, let go of as its body ends; resource's `held acquire release body` for a release of the program's own
-`with-handlers` | exception's `attempt` and `recover`, or `try ... catch` in a `do`
-`racket/generator` | stream

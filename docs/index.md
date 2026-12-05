@@ -5,8 +5,6 @@ title: heff
 - [Tutorial](tutorial/first-program.md): heff, learned by writing it
 - [Reference](reference/language/modules.md): the language, its commands
 - [API](api/index.md): the library, a page for each module
-- [Coming from Racket](reference/racket.md): Racket's names, and where
-  they are here
 
 ## Examples
 

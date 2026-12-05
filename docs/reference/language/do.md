@@ -217,7 +217,7 @@ but that closes nothing. The document is the page's, and the program
 still has it wherever it passed it on: in a handler set on an element
 and run later, or to another effect by value.
 
-There are custodians, as in Racket (the `custodian` module). A
+There are custodians (the `custodian` module). A
 custodian is a runtime object that the program holds as a value. Every
 thing a `with` holds is in the custody of one, and `with k :=
 Custodian.custody do` is how a thing comes to be in `k`'s:
@@ -247,10 +247,10 @@ served l = do
   things the body's `with`s hold are in `k`'s custody, and the
   custodians made in the body are under `k`. Outside every such `with`,
   the root's custodian is current.
-- It is Racket's `parameterize` of the current custodian, `custodied k
-  c`. The body runs in the block's world, with no effect added: the
-  one `custodian` there is handled by the runtime, whose monad carries
-  the custodian current, as Reader's does, and runs the body with `k`.
+- It is `custodied k c`. The body runs in the block's world, with no
+  effect added: the one `custodian` there is handled by the runtime,
+  whose monad carries the custodian current, as Reader's does, and runs
+  the body with `k`.
   So a throw, a continuation resumed later, or one resumed twice each
   keep the custodian current where they were made. A `with` of a
   custodian may be written in any world that has `custodian`, inside
@@ -288,7 +288,7 @@ once, nothing shut down first. What the custodians were given runs
 on the thread that made them, at its next operation.
 
 What starts to run later keeps the custodian current where it was
-started, as Racket's threads do.
+started.
 
 A boc behaviour is a user of a custodian, not one of its things. It
 takes the custodian current where it is spawned, and its body runs with
