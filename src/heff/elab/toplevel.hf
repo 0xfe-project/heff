@@ -58,64 +58,11 @@ failNoteP sp code msg note =
 unexpectedNotation : {a : Type} -> Params.Span -> String -> Elab a
 unexpectedNotation sp c = failP sp 3 ("unexpected notation for " ^ c)
 
-type SelfToLocal =
-  { el : Int -> Syntax.Tm -> Syntax.Tm, ty : Int -> Syntax.Ty -> Syntax.Ty }
+selfAt : String -> String -> Maybe Int
+selfAt k x = if x == k then Just 0 else Nothing
 
-selfTermF : SelfToLocal -> String -> Int -> Syntax.Tm -> Syntax.Tm
-selfTermF r k d (SGlobal x) = if x == k then SLocal d else SGlobal x
-selfTermF r k d (SCode a) = SCode (r.ty d a)
-selfTermF r k d (SApp f a) = SApp (r.el d f) (r.el d a)
-selfTermF r k d (SLam dom (MkAbs x b)) =
-  SLam (r.ty d dom) (MkAbs x (r.el (d + 1) b))
-selfTermF r k d (SLam dom (AbsConst b)) =
-  SLam (r.ty d dom) (AbsConst (r.el d b))
-selfTermF r k d (SCons c) = SCons (Dict.mapValues (r.el d) c)
-selfTermF r k d (SProj e l) = SProj (r.el d e) l
-selfTermF r k d (STag tg argv) = STag tg (Array.map (r.el d) argv)
-selfTermF r k d (SMatch e cs) =
-  SMatch
-    (r.el d e)
-    (Dict.mapValues
-       (\p -> case p of
-        MkPair xs b -> MkPair xs (r.el (d + Array.length xs) b))
-       cs)
-selfTermF r k d (SSpecialize e l v) = SSpecialize (r.el d e) l (r.el d v)
-selfTermF r k d (SIs e) = SIs (r.el d e)
-selfTermF r k d (SRec e) = SRec (r.el d e)
-selfTermF r k d (SFix dom (MkAbs x b)) =
-  SFix (r.ty d dom) (MkAbs x (r.el (d + 1) b))
-selfTermF r k d (SFix dom (AbsConst b)) =
-  SFix (r.ty d dom) (AbsConst (r.el d b))
-selfTermF r k d (SImplicit x e) = SImplicit x (r.el d e)
-selfTermF r k d (SMetaApp m ix ty2) = SMetaApp m ix (r.ty d ty2)
-selfTermF r k d t = t
-
-selfTypeF : SelfToLocal -> String -> Int -> Syntax.Ty -> Syntax.Ty
-selfTypeF r k d (SDecode e) = SDecode (r.el d e)
--- (an implicit argument's default is closed: it does not mention the
--- definition)
-selfTypeF r k d (SFunction level dom (MkAbs x b) implicit dflt) =
-  SFunction level (r.ty d dom) (MkAbs x (r.ty (d + 1) b)) implicit dflt
-selfTypeF r k d (SFunction level dom (AbsConst b) implicit dflt) =
-  SFunction level (r.ty d dom) (AbsConst (r.ty d b)) implicit dflt
--- (a default names no local but the fields before it: not the
--- definition, local 0)
-selfTypeF r k d (SRecord level ft ds) =
-  SRecord level (Dict.mapValues (r.ty d) ft) ds
-selfTypeF r k d (SSum vs) = SSum (Dict.mapValues (Array.map (r.ty d)) vs)
-selfTypeF r k d (SIsTy a) = SIsTy (r.ty d a)
-selfTypeF r k d (SPrimArray a) = SPrimArray (r.ty d a)
-selfTypeF r k d t = t
-
-selfWalk : String -> SelfToLocal
-selfWalk k =
-  { el = \d t -> selfTermF (selfWalk k) k d t
-  , ty = \d t -> selfTypeF (selfWalk k) k d t
-  }
-
--- | the global it was mentioned as, while it was not yet one, as local 0
 selfAsLocal : String -> Syntax.Tm -> Syntax.Tm
-selfAsLocal k t = (selfWalk k).el 0 t
+selfAsLocal k t = Top.toLocals (selfAt k) t
 
 -- in descriptive position, a term not passing it on is elaborated as in
 -- nominative, its result marked so, where the presyntax says it is
@@ -1974,6 +1921,116 @@ topOne kf acc (At (DeclTest x _) sp) =
 topOne kf acc n =
   topTake kf acc n (Meta.runE (elabDecl kf acc.globals n) emptySt)
 
+data TopStep
+  = TopOne Presyntax.Declaration
+  | TopKnot (List Presyntax.Declaration)
+
+topSteps : List Presyntax.Declaration -> List TopStep
+topSteps [] = Nil
+topSteps (At (DeclMutual xs) _ :: rest) =
+  TopKnot (List.take rest (List.length xs))
+  :: topSteps (List.drop rest (List.length xs))
+topSteps (n :: rest) = TopOne n :: topSteps rest
+
+elabType : Globals.Globals -> Presyntax.Declaration -> Elab Syntax.Ty
+elabType g n = do
+  modify (setSelfKey Nothing)
+  d <- declJudgment n
+  a <- Rules.runTyp d.ty (emptyElabEnv Rules.evidenceSearch g)
+  recoveredCheck
+  mc <- gets (\c -> c.metas)
+  pure (Unify.zonkTy mc a.stx)
+
+openEntry : Globals.Globals -> String -> Syntax.Ty -> Globals.Entry
+openEntry g k ty =
+  { syntax = SOpaque
+  , tySyntax = ty
+  , value =
+      Value.reflect (HGlobal k) (\u -> SpId) (\u -> Top.typeOf g ty) Nothing
+  , type_ = Top.typeOf g ty
+  }
+
+ownedAs : String -> String -> Globals.Globals -> Globals.Globals
+ownedAs x k g = if k == x then g else Globals.addOwn x k g
+
+openedAs : String
+         -> String
+         -> Globals.Globals
+         -> Either Diag Syntax.Ty
+         -> Globals.Globals
+openedAs x k g (Right ty) =
+  ownedAs x k (Globals.addEntry k (openEntry g k ty) g)
+openedAs x k g (Left _) = ownedAs x k (Globals.addBroken k g)
+
+knotOpen : (String -> String)
+         -> Globals.Globals
+         -> Presyntax.Declaration
+         -> Globals.Globals
+knotOpen kf g n = case Presyntax.declName n of
+  Just x -> openedAs x (kf x) g (fst (Meta.runE (elabType g n) emptySt))
+  Nothing -> g
+
+knotPart : Pair (Either Diag Elaborated) ElabSt -> List Top.Knotted
+knotPart (MkPair (Right r) st) =
+  if elaborated r
+  then [{ key = r.key, ty = r.entry.tySyntax, body = r.entry.syntax }]
+  else Nil
+knotPart (MkPair (Left d) st) = Nil
+
+entryValued : Value.V -> Globals.Entry -> Globals.Entry
+entryValued v e = { e | value = v }
+
+withValue : Value.V -> Elaborated -> Elaborated
+withValue v r = { r | entry = entryValued v r.entry }
+
+tiedIn : List (Pair String Value.V)
+       -> Pair (Either Diag Elaborated) ElabSt
+       -> Pair (Either Diag Elaborated) ElabSt
+tiedIn vs (MkPair (Right r) st) = case List.lookup r.key vs of
+  Just v -> MkPair (Right (withValue v r)) st
+  Nothing -> MkPair (Right r) st
+tiedIn vs other = other
+
+withKnot : List String -> TopResult -> TopResult
+withKnot ks acc =
+  mkTop
+    (Globals.addKnot ks acc.globals)
+    acc.diags
+    acc.keys
+    acc.broken
+    acc.watches
+    acc.tests
+    acc.spans
+    acc.infos
+    acc.trace
+    acc.unreached
+
+knotKey : Top.Knotted -> String
+knotKey d = d.key
+
+topKnot : (String -> String)
+        -> TopResult
+        -> List Presyntax.Declaration
+        -> TopResult
+topKnot kf acc ns =
+  withKnot
+    (List.map knotKey knotted)
+    (List.foldl
+       (\a p -> topTake kf a (fst p) (snd p))
+       acc
+       (List.zip ns (List.map (tiedIn (Top.knotValues opened knotted)) rs)))
+  where
+  opened : Globals.Globals
+  opened = List.foldl (knotOpen kf) acc.globals ns
+  rs : List (Pair (Either Diag Elaborated) ElabSt)
+  rs = List.map (\n -> Meta.runE (elabDecl kf opened n) emptySt) ns
+  knotted : List Top.Knotted
+  knotted = List.concatMap knotPart rs
+
+topStep : (String -> String) -> TopResult -> TopStep -> TopResult
+topStep kf acc (TopOne n) = topOne kf acc n
+topStep kf acc (TopKnot ns) = topKnot kf acc ns
+
 inOrderWritten : TopResult -> TopResult
 inOrderWritten acc =
   mkTop
@@ -1997,18 +2054,18 @@ topModule : String -> Globals.Globals -> List Presyntax.Decl -> TopResult
 topModule modName g0 decls =
   inOrderWritten
     (List.foldl
-       (topOne (\x -> modName ^ "." ^ x))
+       (topStep (\x -> modName ^ "." ^ x))
        (emptyTop g0)
-       (List.map Presyntax.classify decls))
+       (topSteps (List.map Presyntax.classify decls)))
 
 -- | each definition under its own name: what an expectation is read with
 topWith : Globals.Globals -> List Presyntax.Decl -> TopResult
 topWith g0 decls =
   inOrderWritten
     (List.foldl
-       (topOne (\x -> x))
+       (topStep (\x -> x))
        (emptyTop g0)
-       (List.map Presyntax.classify decls))
+       (topSteps (List.map Presyntax.classify decls)))
 
 -- | a definition as a cache keeps it: its key, whether it is an
 -- | instance, where it is, and its core syntax (type and body)
@@ -2019,6 +2076,7 @@ type ThawedDef =
   , span : Params.Span
   , ty : Syntax.Ty
   , body : Syntax.Tm
+  , knot : List String
   }
 
 mkThawedDef : String
@@ -2027,14 +2085,16 @@ mkThawedDef : String
             -> Params.Span
             -> Syntax.Ty
             -> Syntax.Tm
+            -> List String
             -> ThawedDef
-mkThawedDef name key isInstance span ty body =
+mkThawedDef name key isInstance span ty body knot =
   { name = name
   , key = key
   , isInstance = isInstance
   , span = span
   , ty = ty
   , body = body
+  , knot = knot
   }
 
 isPrimB : Syntax.Tm -> Bool
@@ -2058,19 +2118,17 @@ thawKeep acc d g =
 
 -- | the name is the module's own definition's, a primitive's too, as
 -- | `topTake` has it
-thawGlobals : TopResult -> ThawedDef -> Globals.Globals
-thawGlobals acc d =
+thawEntry : TopResult -> ThawedDef -> Globals.Entry -> Globals.Globals
+thawEntry acc d e =
   withInstance
     d.isInstance
     d.key
     d.name
-    (Globals.addOwn
-       d.name
-       d.key
-       (Globals.addEntry
-          d.key
-          (entryFor acc.globals d.key (isPrimB d.body) d.ty d.body)
-          acc.globals))
+    (Globals.addOwn d.name d.key (Globals.addEntry d.key e acc.globals))
+
+thawGlobals : TopResult -> ThawedDef -> Globals.Globals
+thawGlobals acc d =
+  thawEntry acc d (entryFor acc.globals d.key (isPrimB d.body) d.ty d.body)
 
 thawOne : TopResult -> ThawedDef -> TopResult
 thawOne acc d =
@@ -2078,6 +2136,47 @@ thawOne acc d =
   if isPrimB d.body && knownEntry acc.globals d.key
   then thawKeep acc d (Globals.addOwn d.name d.key acc.globals)
   else thawKeep acc d (thawGlobals acc d)
+
+thawedKnotted : ThawedDef -> Top.Knotted
+thawedKnotted d = { key = d.key, ty = d.ty, body = d.body }
+
+knotEntry : Globals.Globals -> ThawedDef -> Value.V -> Globals.Entry
+knotEntry g d v =
+  { syntax = d.body, tySyntax = d.ty, value = v, type_ = Top.typeOf g d.ty }
+
+thawTied : Globals.Globals
+         -> List (Pair String Value.V)
+         -> TopResult
+         -> ThawedDef
+         -> TopResult
+thawTied g vs acc d = case List.lookup d.key vs of
+  Just v -> thawKeep acc d (thawEntry acc d (knotEntry g d v))
+  Nothing -> thawOne acc d
+
+thawedKey : ThawedDef -> String
+thawedKey d = d.key
+
+thawKnot : TopResult -> List ThawedDef -> TopResult
+thawKnot acc ds =
+  withKnot
+    (List.map thawedKey ds)
+    (List.foldl
+       (thawTied
+          acc.globals
+          (Top.knotValues acc.globals (List.map thawedKnotted ds)))
+       acc
+       ds)
+
+thawSteps : List ThawedDef -> List (List ThawedDef)
+thawSteps [] = Nil
+thawSteps (d :: rest) =
+  (d :: List.take rest (List.length d.knot - 1))
+  :: thawSteps (List.drop rest (List.length d.knot - 1))
+
+thawStep : TopResult -> List ThawedDef -> TopResult
+thawStep acc [] = acc
+thawStep acc (d :: rest) =
+  if List.null d.knot then thawOne acc d else thawKnot acc (d :: rest)
 
 thawDone : TopResult -> TopResult
 thawDone acc =
@@ -2096,7 +2195,7 @@ thawDone acc =
 -- | `topModule` with the elaboration already done
 topThawed : Globals.Globals -> List ThawedDef -> TopResult
 topThawed g0 defs =
-  thawDone (List.foldl (\acc d -> thawOne acc d) (emptyTop g0) defs)
+  thawDone (List.foldl thawStep (emptyTop g0) (thawSteps defs))
 
 bodyDump : TopResult -> String -> String
 bodyDump t k = case Globals.lookupEntry t.globals k of
