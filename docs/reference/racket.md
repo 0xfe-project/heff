@@ -12,7 +12,7 @@ import std.hashmap as HashMap
 -- | >>> shout ["hello", "", "world"]
 -- | "HELLO WORLD"
 shout : List String -> String
-shout ws = String.join " " (List.map String.toUpper (List.dropIf (\w -> w == "") ws))
+shout ws = String.join (List.map String.toUpper (List.dropIf (\w -> w == "") ws)) " "
 
 -- | >>> List.sortOn (\p -> fst p) (HashMap.toList (tally ["a", "b", "a"]))
 -- | [MkPair "a" 2, MkPair "b" 1]
@@ -49,8 +49,6 @@ A module is imported by a name where its names are the prelude's or
   not a list.
 - `List.foldl` gives its function the accumulator first,
   `List.foldl (\acc x -> ...) z xs`; Racket's gives it last.
-- `List.take n xs`, `List.drop n xs` and `List.split n xs` take the count
-  first; `List.index xs i` takes the list first.
 - What may not be there is a `Maybe`, not an error: `List.head`,
   `List.last`, `List.index`, `List.find`, `List.indexOf`,
   `List.minimumOn`, `Array.index`, `HashMap.lookup`, `parseInt`.
@@ -62,10 +60,11 @@ A module is imported by a name where its names are the prelude's or
   the end.
 - Case and character classes (`String.toUpper`, `Rune.isAlpha`) are
   ASCII's alone.
-- The string worked on comes last: `String.startsWith "he" s`,
-  `String.split "," s`, `String.replace "a" "b" s`, where Racket's
-  `string-prefix?` takes the string first; an index into it comes after
-  it: `String.slice s i j`.
+- Arguments come in Racket's order: the string, list or container
+  worked on first, `String.startsWith s "he"`, `String.split s ","`,
+  `List.take xs 2`, `HashMap.insert m k v`; a function before it,
+  `List.map f xs`; a value looked for in a list before the list,
+  `List.elem x xs`, as `member` takes it.
 - Arrays, maps and sets are values: `Array.set`, `HashMap.insert` give a
   new one, written in place where nothing else holds the old.
   `Array.set` out of range gives `Nothing`: it is a `Maybe (Array a)`.
@@ -85,7 +84,7 @@ A module is imported by a name where its names are the prelude's or
 |---|---|
 | `identity`, `const` | `id`, `const` |
 | `(compose f g)` | `compose f g` |
-| `curry` | functions take one argument at a time: `List.map (List.take 2) xss` |
+| `curry` | functions take one argument at a time: `List.map (List.map f) xss` |
 | `not`, `and`, `or` | `not`, `&&`, `\|\|` |
 | `equal?` | `==`, `/=` |
 | `<`, `<=`, `>`, `>=`, `min`, `max` | the same names, of any type with an `Order` |
@@ -117,7 +116,7 @@ A module is imported by a name where its names are the prelude's or
 | `empty?` | `List.null` |
 | `length` | `List.length` |
 | `list-ref` | `List.index xs i` (a `Maybe`) |
-| `list-tail` | `List.drop n xs` |
+| `list-tail` | `List.drop xs n` |
 | `append` | `xs ++ ys`, `List.append` |
 | `append*` | `List.concat` |
 | `append-map` | `List.concatMap` |
@@ -142,8 +141,8 @@ A module is imported by a name where its names are the prelude's or
 | `range` | `List.range a b`, `b` included |
 | `build-list` | `List.generate n f` |
 | `make-list` | `List.replicate n x` |
-| `take`, `drop` | `List.take n xs`, `List.drop n xs` |
-| `split-at` | `List.split n xs` |
+| `take`, `drop` | `List.take xs n`, `List.drop xs n` |
+| `split-at` | `List.split xs n` |
 | `takef`, `dropf`, `splitf-at` | `List.takeWhile`, `List.dropWhile`, `List.span` |
 | `drop-right` of one | `List.init` (a `Maybe`) |
 | `remove-duplicates` | `List.unique`, `List.uniqueOn` |
@@ -167,25 +166,25 @@ A module is imported by a name where its names are the prelude's or
 | `substring` | `String.slice s i j` (bytes) |
 | `string-ref` | `(String.runeAt s i).rune`, `String.byteAt s i` (at byte `i`) |
 | `string-append` | `a ^ b` |
-| `string-join` | `String.join sep xs` |
-| `string-split` at a separator | `String.split sep s` |
+| `string-join` | `String.join xs sep` |
+| `string-split` at a separator | `String.split s sep` |
 | `string-split` at spaces | `String.words s` |
 | `string-trim` | `String.trim`; `String.trimStart`, `String.trimEnd` |
 | `string-trim` of a given prefix or suffix | `String.trimPrefix`, `String.trimSuffix` |
-| `string-prefix?`, `string-suffix?` | `String.startsWith prefix s`, `String.endsWith suffix s` |
-| `string-contains?` | `String.contains needle s` |
-| `string-replace` | `String.replace old new s` (every one) |
+| `string-prefix?`, `string-suffix?` | `String.startsWith s prefix`, `String.endsWith s suffix` |
+| `string-contains?` | `String.contains s needle` |
+| `string-replace` | `String.replace s old new` (every one) |
 | `string-upcase`, `string-downcase` | `String.toUpper`, `String.toLower` (ASCII) |
 | `string-ci=?` | `String.equalIgnoringCase` |
 | `string=?`, `string<?` | `==`, `<` (by bytes) |
 | `string->list`, `list->string` | `String.runes`, `String.fromRunes` |
-| `make-string` | `String.repeat n s` |
+| `make-string` | `String.repeat s n` |
 | `string-normalize-spaces` | `String.unwords (String.words s)` |
 | `(number->string n base)` | `String.showIntBase n base` |
 | `(string->number s base)` | `String.parseIntBase s base` |
 | `real->decimal-string` | `String.showFixed x places` |
 | `~a` with `#:min-width` | `String.padStart`, `String.padEnd` |
-| finding a substring | `String.indexOf needle s 0`, `String.lastIndexOf` (byte indices) |
+| finding a substring | `String.indexOf s needle 0`, `String.lastIndexOf` (byte indices) |
 | splitting into lines | `String.lines`, `String.unlines` |
 | `regexp-match?`, `regexp-match`, `regexp-replace*`, `regexp-split` | `Regex.matches`, `Regex.find`, `Regex.replaceAll`, `Regex.split`, of a `Regex.compile`d pattern |
 

@@ -88,7 +88,7 @@ textAsked _ = False
 -- (the todos, as text, a title a line; or as JSON)
 listing : Bool -> List Todo -> HTTP.Response
 listing True ts =
-  HTTP.plain 200 (String.join "" (List.map (\(t : Todo) -> t.title ^ "\n") ts))
+  HTTP.plain 200 (String.join (List.map (\(t : Todo) -> t.title ^ "\n") ts) "")
 listing False ts = HTTP.json 200 (JArray (List.map todoJson ts))
 
 -- | `GET /todos`: the todos, those of a `status` where one is asked for
@@ -365,7 +365,7 @@ answered : {e : HFunctor}
          -> Co e Unit
 answered ts polls = do
   for a in polls do
-    a.respond (Whole (listing False (List.drop a.captured ts.list)))
+    a.respond (Whole (listing False (List.drop ts.list a.captured)))
 
 -- | `GET /todos?after=N`: the todos after the `N`th, once there are some
 later : {e : HFunctor}
@@ -522,7 +522,7 @@ main = do
           (served router)
       listenedOr r
     Left conflicts ->
-      printErr ("web: " ^ String.join "; " (List.map show conflicts))
+      printErr ("web: " ^ String.join (List.map show conflicts) "; ")
 ```
 
 `Router.serving` finds the board's routes, and compiles them, once,

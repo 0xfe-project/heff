@@ -20,8 +20,9 @@ copies.
 
 Import each by a name, `import std.hashmap as HashMap`: their names are
 short, and the prelude and `List` have some of them too. The collection
-comes first, `HashMap.insert m k v`, and a function comes before it,
-`HashMap.mapValues f m`, as in `List`.
+comes first, `HashMap.insert m k v`, `List.take xs n`, and a function
+comes before it, `HashMap.mapValues f m`, `Set.keepIf p s`: the
+library's [argument order](argument-order.md).
 
 ## Which map
 

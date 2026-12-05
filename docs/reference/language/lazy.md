@@ -108,7 +108,7 @@ wanted, and may go on without end: the library's `seq`, `Seq a` a
 ```haskell
 import seq as Seq
 
--- | >>> Seq.toList (Seq.take 5 threes)
+-- | >>> Seq.toList (Seq.take threes 5)
 -- | [3, 10, 17, 24, 31]
 threes : Seq.Seq Int
 threes = Seq.keepIf (\(x : Int) -> x % 7 == 3) (Seq.from 1)

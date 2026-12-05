@@ -89,7 +89,7 @@ main : Co (Terminal.console <+> stdio) Unit
 main = do
   r <- Terminal.interact app
   case r of
-    Just ts -> print (String.join "\n" (List.map show ts))
+    Just ts -> print (String.join (List.map show ts) "\n")
     Nothing -> pure MkUnit
 ```
 
