@@ -15,10 +15,17 @@
 - list: `dropIf` (`keepIf` the other way round), `sortBy` (a comparison giving an `Ordering`), `groupOn` (neighbours of an equal key), `indexOf` (of an equal element), `minimumOn` and `maximumOn` (by a key), and `generate` (`f 0` to `f (n - 1)`).
 - exception: `runException err c`, a computation that only throws run to a plain `Either`, so a pure function may throw and be tested outside a world; and its handler, `caught`.
 - Docs and examples for the everyday entries of the prelude, list, rune and exception that had none; list, array and prelude examples show lists as `[1, 2]`.
+- std.cli: `readCommand k words` reads the words of a program that is one command, `k`, its name the program's: what they are read as, its help for `--help` (`usage: greet [--name NAME] [--loud]`, the name once), or what is wrong and how it is called. The examples' terms and the splitting's own names (`longNamed`, `distance`, `Splitter`, ...) are no longer exported.
+- boc: `with rs := BOC.awaitAll acts do ...` awaits the acts all at once, each outside every behaviour as `await`'s, and runs the body once every one has come to its value, `rs` what they came to in the order of `acts`; with cowns bound before it, a behaviour on them. "Fetch these and collect the answers" is a `with` of two lines.
+- std.http.router: `served address routes notFound` serves routes in one call -- compiled, the address listened on, the listener closed on SIGINT or SIGTERM -- and comes to `Right ()` once listening, or to an `Unserved` (the conflicts, or why it could not listen). A hello server's `main` is four lines.
+- std.http: `html status text` and `redirect location` (`303` unless `status :=` says otherwise) answer a request; `form r` and `formValue key r` read a urlencoded form posted. `BodyIs` and `headerIn`, the request reader's own, are no longer exported.
+- check: `assertThrows ERR c` fails the test unless `c` throws an `ERR`, and gives back what it threw, for the test to look at (rackunit's `check-exn`).
+- co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists: their API pages show what a program uses, not the helpers behind it (bench's runner, progress's drawing, wire's readers of each type, parallel's test fixture). Nothing hidden was used outside its module.
 
 ### Documentation
 
 - A reference page, Coming from Racket: `racket/base`, `racket/list` and `racket/string` names, vectors, hash tables and exceptions, and where heff's behave differently.
+- A reference page on concurrency: which of boc, custodian, stream, generator, parallel, remote and std.reactor to reach for, and Racket's threads, channels, `sync`, custodians, `parameterize` and `dynamic-wind` in heff's terms. Leaving a custody `with` does not shut its custodian down, said at `manage`; "thread" is "behaviour" where boc runs what was a thread.
 
 ## 0.7.0
 

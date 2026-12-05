@@ -2457,6 +2457,65 @@ threadedStdin = do
         then pure MkUnit
         else failure (receivedText counted ^ said r))
 
+-- | std.http.router's `served`, by C alone: the routes served on a port,
+-- | asked by Node.js's fetch, a route's answer and a `404`; SIGINT then,
+-- | the listener closed and the program ending well; and routes that
+-- | conflict said, nothing listened on
+routerServed : {e : HFunctor}
+             -> {{chk : check <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> Co e Unit
+routerServed = do
+  bin <- built "test/node/router-served.hf" "main" Nil ""
+  ports <- freePorts 1
+  let port = firstOf ports
+  let asked =
+    "const u = 'http://127.0.0.1:"
+    ^ port
+    ^ "'; (async () => { for (const p of ['/hello/ann', '/nope']) {"
+    ^ " const r = await fetch(u + p); console.log(r.status + ' ' + (await r.text()).trim()); } })()"
+  served <-
+    run
+      { command = "sh"
+      , args =
+          [ "-c"
+          , "o=\"$0.served.out\"; \"$0\" "
+            ^ port
+            ^ " > \"$o\" 2>&1 & p=$!\n"
+            ^ "until grep -q '^listening$' \"$o\" || ! kill -0 $p 2>/dev/null; do sleep 0.02; done\n"
+            ^ "node -e \"$1\"\n"
+            ^ "kill -INT $p; wait $p; s=$?; cat \"$o\"; echo \"status $s\"\n"
+          , bin
+          , asked
+          ]
+      , timeout = 60000
+      }
+  conflicting <- run { command = bin, args = ["conflicting"], timeout = 10000 }
+  failingWith
+      (List.append
+         (against
+            "served"
+            { out =
+                Just
+                  (linesOf
+                     [ "200 hello, ann"
+                     , "404 no such page"
+                     , "listening"
+                     , "status 0"
+                     ])
+            , err = Just ""
+            }
+            served)
+         (against
+            "conflicting"
+            { out =
+                Just
+                  "not served: GET /a: reached by no request, a route before it takes them\n"
+            , err = Just ""
+            }
+            conflicting))
+
 -- | std.http.router's slots on boc's behaviours, by C alone: a handler
 -- | of the request alone; handlers on a state, one reading it, one
 -- | changing it, each of a batch given what the one before gave back;
@@ -4319,7 +4378,9 @@ bocFlat =
 -- | shut down (a sleep past the test's time, a signal's wait), their
 -- | bodies never run, the program not kept by them; and two races of
 -- | sleeps, the quicker's value taken, each run in about its quickest's
--- | time.  `HEFF_TSAN=1`: built with ThreadSanitizer too, and run again
+-- | time; and three sleeps awaited all at once, what they came to in
+-- | the order given, on a cown too, and of none.  `HEFF_TSAN=1`: built
+-- | with ThreadSanitizer too, and run again
 bocAwait : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
@@ -4336,6 +4397,9 @@ bocAwait =
              , "the run: done, their bodies run 0 times, the chain beside them 3"
              , "given up: in time"
              , "raced: Left quick, Right quick, in time"
+             , "all: a b c, in time"
+             , "all, on a cown: d e"
+             , "all of none: 0"
              ])
     , err = Just "heff:abandon\nheff:abandon\n"
     , status = Exited 1
@@ -4683,6 +4747,7 @@ backends =
       , withinTime 180000 $ integration "boc broadcast" bocBroadcast
       , withinTime 180000 $ integration "remote" remote
       , integration "http server" httpServer
+      , integration "router served" routerServed
       , integration "a module named main, as parts" mainParts
       , integration "an app is not a program" appNotProgram
       , integration "evidence" evidence
