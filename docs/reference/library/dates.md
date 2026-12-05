@@ -117,6 +117,7 @@ clocks change. Add a `Duration` to an `Instant`, and a `Period` to a
 import co
 import exception
 import std.filesystem
+import std.io
 import std.instant as Instant
 import std.tzdb as TZDB
 import std.zoneddatetime as ZonedDateTime
@@ -129,6 +130,13 @@ inTaipei : {e : HFunctor}
 inTaipei t = do
   taipei <- TZDB.zone "Asia/Taipei"
   pure (show (ZonedDateTime.at t taipei))
+
+main : Co (stdio <+> filesystem) Unit
+main = do
+  r <- attempt TZDB.ZoneError $ inTaipei Instant.epoch
+  case r of
+    Right s -> print s
+    Left err -> print "Failed"
 ```
 
 `TZDB.zone` reads a zone by its IANA id, and `TZDB.system` is the zone
