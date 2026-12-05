@@ -278,7 +278,7 @@ Four ways, each for its own case:
 `abandon`, the keyword, is control: it says nothing, and is caught
 where `abandonWith` is.
 
-`byteAt`'s `-1` and `runeAt`'s width 0 are the end of the string, what a
+`String.byteAt`'s `-1` and `String.runeAt`'s width 0 are the end of the string, what a
 scanner stops at, as a port's end of input is: not an error.
 
 ## Order

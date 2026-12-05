@@ -1,26 +1,52 @@
--- More of strings than the prelude's: what is replaced in one, what is
--- cut from either end, cases, padding, and integers and floats written
--- in other ways than `debug` writes them (another base, a fixed number
--- of places).  The prelude has the rest (`split`, `joinWith`, `trim`,
--- `indexOf`, `startsWith`, `parseInt`).  Import it by a name, `import
--- string as String`, as its names are common ones: `String.replace`,
--- `String.repeat` (the alias comes before the type, so `String` alone
--- still names the type).  As in the prelude, the string worked on comes
--- last: `String.replace "a" "b" s`.
+-- Strings and what is done with them: a string is bytes, UTF-8 as a
+-- literal has them (`"é"` is two), though any bytes may be in one, as
+-- Go's -- its length, an index, a slice are of bytes, and `runes` reads
+-- its runes.  Import it by a name, `import string as String`, as its
+-- names are common ones: `String.length`, `String.split`,
+-- `String.replace` (the alias comes before the type, so `String` alone
+-- still names the type).  The prelude has what every module has without
+-- it: `^`, a string's `==` and `<`, `show`, `debug`, `parseInt` and
+-- `parseFloat`, and `for c in s`, rune by rune.  The string worked on
+-- comes last, `String.replace "a" "b" s`, but before an index into it:
+-- `String.slice s i j`, `String.byteAt s i`, `String.runeAt s i`.  No
+-- operation here abandons: an index out of range is the end of the
+-- string, a slice is clamped to it.
 --
 -- Cases are ASCII's, as rune's `toUpper` has them; a width, a padding's,
 -- is counted in runes, as rune's `count` counts them.
 
 module string
-  ( replace
-  , repeat
-  , cut
+  ( length
+  , slice
+  , byteAt
+  , fromByte
+  , runes
+  , fromRunes
+  , RuneAt
+  , runeAt
+  , foldBytes
+  , mapBytes
+  , mapRunes
+  , indexOf
   , lastIndexOf
+  , contains
+  , startsWith
+  , endsWith
   , occurrences
-  , trimPrefix
-  , trimSuffix
+  , split
+  , cut
+  , join
+  , lines
+  , unlines
+  , words
+  , unwords
+  , trim
   , trimStart
   , trimEnd
+  , trimPrefix
+  , trimSuffix
+  , replace
+  , repeat
   , padStart
   , padEnd
   , toUpper
@@ -33,6 +59,280 @@ module string
 
 import int as Int
 import rune as Rune
+
+primitive strFind : String -> String -> Int -> Int
+
+-- Bytes and runes
+--------------------------------------------------------------------------------
+
+-- | How many bytes `s` is (`Rune.count s` counts its runes).
+-- | >>> length "h\u{e9}"
+-- | 3
+length : (s : String) -> Int
+length = strLength
+
+-- | The bytes of `s` from `i` up to `j`, not `j`, each bound clamped to
+-- | `s` (from 0 to its length): out of range, fewer, or none.
+-- | >>> slice "heff" 1 3
+-- | "ef"
+-- | >>> slice "abc" 2 10
+-- | "c"
+slice : (s : String) -> (i : Int) -> (j : Int) -> String
+slice = strSlice
+
+-- | The byte at `i`, 0 to 255; out of range, `-1`: the end of the
+-- | string, as a port's `eof` is the end of its input -- what a scanner
+-- | stops at, not an error, and no `Maybe` built for each byte.
+-- | >>> byteAt "a\u{e9}" 1
+-- | 195
+-- | >>> byteAt "a\u{e9}" 3
+-- | -1
+byteAt : String -> Int -> Int
+byteAt = strByteAt
+
+-- | The string of one byte: a byte of no rune too, which no literal but
+-- | a `\xNN` escape has.  An `Int` is made a byte by `uint8`'s `fromInt`,
+-- | wrapping around (`fromByte (UInt8.fromInt n)`).
+-- | >>> fromByte 104 ^ fromByte 105
+-- | "hi"
+-- | >>> fromByte 255 == "\xff" && byteAt (fromByte 0) 0 == 0
+-- | True
+fromByte : UInt8 -> String
+fromByte = strFromByte
+
+-- | The runes of `s`, its code points, UTF-8 read: `runes "a😀"` is
+-- | `['a', '😀']`; what is not UTF-8 is U+FFFD, one for each longest
+-- | start of a rune's bytes (or a byte that starts none), as
+-- | `TextDecoder` reads it.  Their operations are rune's.
+runes : String -> List Rune
+runes = strRunes
+
+-- | The string of runes, UTF-8 (one that is no Unicode scalar value,
+-- | U+FFFD): `fromRunes (runes s)` is `s`, where `s` is UTF-8.
+fromRunes : List Rune -> String
+fromRunes = strOfRunes
+
+-- | A rune of a string, and how many bytes of it it takes.
+type RuneAt = { rune : Rune, width : Int }
+
+-- | The rune whose bytes start at `i`, and how many they are (Go's
+-- | `utf8.DecodeRuneInString`): where they are not UTF-8, U+FFFD, as
+-- | `runes` reads it; out of range, U+FFFD of width 0: the end of the
+-- | string, as `byteAt`'s `-1` is, not an error.
+-- | >>> (runeAt "a\u{e9}b" 1).width
+-- | 2
+-- | >>> (runeAt "a\u{e9}b" 2).width
+-- | 1
+-- | >>> (runeAt "a\u{e9}b" 4).width
+-- | 0
+runeAt : String -> (i : Int) -> RuneAt
+runeAt s i = { rune = strRuneAt s i, width = strRuneWidth s i }
+
+-- | The bytes, each 0 to 255, from the first, into `z`; no list of them
+-- | made, as `runes` would make one (`rune`'s `foldl` goes through the
+-- | runes so).
+-- | >>> foldBytes (\n b -> n * 2 + b % 2) 0 "ab\xff"
+-- | 5
+foldBytes : {a : Type} -> (a -> Int -> a) -> (z : a) -> String -> a
+foldBytes f z s = foldBytesFrom 0 z
+  where
+  -- (from byte `i` on, each into `acc`)
+  foldBytesFrom : Int -> a -> a
+  foldBytesFrom i acc =
+    if i >= length s then acc
+    else foldBytesFrom (i + 1) (f acc (byteAt s i))
+
+-- (the string of one byte, `b` wrapped around to 0 to 255)
+byteString : Int -> String
+byteString b = strFromByte (uint8FromInt b)
+
+-- | Each byte `f` of it, given 0 to 255 (and what it gives wrapped
+-- | around to that, as `uint8`'s `fromInt` wraps): as long a string, no
+-- | list of its bytes made, but the string itself grown, in place, as
+-- | `^` grows one.
+-- | >>> mapBytes (\b -> if 97 <= b && b <= 122 then b - 32 else b) "heff, \u{e9}!"
+-- | "HEFF, \u{e9}!"
+-- | >>> mapBytes (\b -> b + 1) "\xff\x00a"
+-- | "\x00\x01b"
+mapBytes : (f : Int -> Int) -> String -> String
+mapBytes f s = mapBytesFrom 0 ""
+  where
+  -- (from byte `i` on, each `f` of it, after `acc`)
+  mapBytesFrom : Int -> String -> String
+  mapBytesFrom i acc =
+    if i >= length s then acc
+    else mapBytesFrom (i + 1) (acc ^ byteString (f (byteAt s i)))
+
+-- (a code point's UTF-8 bytes, after `acc`: one that is no Unicode
+-- scalar value U+FFFD's, as `fromRunes` writes it)
+withCodePoint : String -> Int -> String
+withCodePoint acc r =
+  if 0 <= r && r < 128 then acc ^ byteString r
+  else if 128 <= r && r < 2048
+  then acc ^ byteString (192 + r / 64) ^ byteString (128 + r % 64)
+  else if 2048 <= r && r < 65536 && not (55296 <= r && r < 57344)
+  then acc
+    ^ byteString (224 + r / 4096)
+    ^ byteString (128 + r / 64 % 64)
+    ^ byteString (128 + r % 64)
+  else if 65536 <= r && r < 1114112
+  then acc
+    ^ byteString (240 + r / 262144)
+    ^ byteString (128 + r / 4096 % 64)
+    ^ byteString (128 + r / 64 % 64)
+    ^ byteString (128 + r % 64)
+  else acc ^ "\u{FFFD}"
+
+-- | Each rune `f` of it, the runes read as `runes` reads them (what is
+-- | not UTF-8, U+FFFD) and written as `fromRunes` writes them:
+-- | `fromRunes (List.map f (runes s))`, but no list made, the string grown,
+-- | in place, as `^` grows one.
+-- | >>> mapRunes (\c -> if c == 'a' then '\u{3bb}' else c) "a\xffb\u{e9}"
+-- | "\u{3bb}\u{FFFD}b\u{e9}"
+-- | >>> mapRunes (\c -> c) "\xe9\x80" == fromRunes (runes "\xe9\x80")
+-- | True
+mapRunes : (f : Rune -> Rune) -> (s : String) -> String
+mapRunes f s = mapRunesFrom 0 ""
+  where
+  -- (from byte `i` on, each rune `f` of it, after `acc`)
+  mapRunesFrom : Int -> String -> String
+  mapRunesFrom i acc =
+    if i >= length s then acc
+    else mapRunesFrom
+        (i + (runeAt s i).width)
+        (withCodePoint acc (runeToInt (f (runeAt s i).rune)))
+
+-- Searched and split
+--------------------------------------------------------------------------------
+
+-- | Where `needle` is first in `s`, from byte `from` on (from 0, a
+-- | `from` below it), if it is.
+-- | >>> indexOf "lo" "hello, world: lo" 0
+-- | Just 3
+-- | >>> indexOf "lo" "hello, world: lo" 4
+-- | Just 14
+-- | >>> indexOf "," "a,b,c" (from := 2)
+-- | Just 3
+-- | >>> indexOf "" "ab" 2
+-- | Just 2
+-- | >>> indexOf "" "ab" 3
+-- | Nothing
+indexOf : (needle : String) -> (s : String) -> (from : Int) -> Maybe Int
+indexOf needle s from = foundAt (strFind needle s from)
+  where
+  -- (an index found, if it is one: -1 is none)
+  foundAt : Int -> Maybe Int
+  foundAt j = if j < 0 then Nothing else Just j
+
+-- | Whether `needle` is in `s`.
+-- | >>> contains "ell" "hello" && not (contains "elo" "hello")
+-- | True
+contains : (needle : String) -> (s : String) -> Bool
+contains needle s = strFind needle s 0 >= 0
+
+-- | Whether `s` begins with `prefix`.
+-- | >>> startsWith "he" "heff" && not (startsWith "ff" "heff")
+-- | True
+startsWith : (prefix : String) -> (s : String) -> Bool
+startsWith prefix s = slice s 0 (length prefix) == prefix
+
+-- | Whether `s` ends with `suffix`.
+-- | >>> endsWith ".hf" "main.hf"
+-- | True
+endsWith : (suffix : String) -> (s : String) -> Bool
+endsWith suffix s = slice s (length s - length suffix) (length s) == suffix
+
+-- | The pieces of `s` between the `sep`s (not empty: `split "," "a,,b"` is
+-- | `["a", "", "b"]`).
+-- | >>> split ", " "a, b, , c"
+-- | ["a", "b", "", "c"]
+split : (sep : String) -> (s : String) -> List String
+split sep s = if length sep == 0 then [s] else splitFrom 0 (strFind sep s 0) Nil
+  where
+  -- (the pieces of `s` from `i` on, the next `sep` at `j` (-1: none),
+  -- split at each `sep`, into `acc`, last first)
+  splitFrom : Int -> Int -> List String -> List String
+  splitFrom i j acc =
+    if j < 0 then backwards (slice s i (length s) :: acc) Nil
+    else splitFrom
+        (j + length sep)
+        (strFind sep s (j + length sep))
+        (slice s i j :: acc)
+    where
+    backwards : List String -> List String -> List String
+    backwards [] out = out
+    backwards (x :: xs) out = backwards xs (x :: out)
+
+-- | The strings, with `sep` between each two.
+-- | >>> join ", " ["a", "b", "c"]
+-- | "a, b, c"
+join : (sep : String) -> List String -> String
+join sep [] = ""
+join sep (x :: xs) = after x xs
+  where
+  after : String -> List String -> String
+  after acc [] = acc
+  after acc (y :: ys) = after (acc ^ sep ^ y) ys
+
+-- | The pieces of `s` between its line breaks (`"\n"`).
+-- | >>> lines "one\ntwo\n"
+-- | ["one", "two", ""]
+lines : (s : String) -> List String
+lines s = split "\n" s
+
+-- | The strings, each two with a line break between: `lines` undone.
+-- | >>> unlines ["one", "two"]
+-- | "one\ntwo"
+unlines : List String -> String
+unlines xs = join "\n" xs
+
+isSpaceCode : Int -> Bool
+isSpaceCode c = c == 32 || c == 9 || c == 10 || c == 13
+
+-- | The pieces of `s` between its spaces, tabs and line breaks (`"\r"`
+-- | among them), none empty.
+-- | >>> words " one  two\tthree\n"
+-- | ["one", "two", "three"]
+words : (s : String) -> List String
+words s = wordsFrom 0 0 Nil
+  where
+  -- (the words of `s` from `i` on, the one being read starting at
+  -- `start`, into `acc`, last first)
+  wordsFrom : Int -> Int -> List String -> List String
+  wordsFrom start i acc =
+    if i >= length s
+    then backwards
+        (if start < i then slice s start i :: acc else acc)
+        Nil
+    else if isSpaceCode (byteAt s i)
+    then wordsFrom
+        (i + 1)
+        (i + 1)
+        (if start < i then slice s start i :: acc else acc)
+    else wordsFrom start (i + 1) acc
+    where
+    backwards : List String -> List String -> List String
+    backwards [] out = out
+    backwards (x :: xs) out = backwards xs (x :: out)
+
+-- | The strings, each two with a space between.
+-- | >>> unwords ["one", "two"]
+-- | "one two"
+unwords : List String -> String
+unwords xs = join " " xs
+
+-- (from `i`, the first index whose code is not a space, going by `step`)
+skipSpaces : String -> Int -> Int -> Int
+skipSpaces s i step =
+  if 0 <= i && i < length s && isSpaceCode (byteAt s i)
+  then skipSpaces s (i + step) step
+  else i
+
+-- | `s` without the spaces, tabs and line breaks at either end.
+-- | >>> trim "  heff \n"
+-- | "heff"
+trim : (s : String) -> String
+trim s = slice s (skipSpaces s 0 1) (skipSpaces s (length s - 1) (0 - 1) + 1)
 
 -- Replaced and cut
 --------------------------------------------------------------------------------
@@ -47,14 +347,14 @@ import rune as Rune
 -- | >>> replace "" "x" "abc"
 -- | "abc"
 replace : (old : String) -> (new : String) -> (s : String) -> String
-replace old new s = if strLength old == 0 then s else replacedFrom 0 ""
+replace old new s = if length old == 0 then s else replacedFrom 0 ""
   where
   -- (`s` from `i` on, each `old` in it `new`, after `acc`)
   replacedFrom : Int -> String -> String
   replacedFrom i acc =
     let j : Int = strFind old s i
-    in if j < 0 then acc ^ strSlice s i (strLength s)
-    else replacedFrom (j + strLength old) (acc ^ strSlice s i j ^ new)
+    in if j < 0 then acc ^ slice s i (length s)
+    else replacedFrom (j + length old) (acc ^ slice s i j ^ new)
 
 -- | `n` of `s`, one after another; fewer than none, none.
 -- | >>> List.map (\n -> repeat n "ab") [3, 0, -1]
@@ -76,7 +376,7 @@ cut : (sep : String) -> (s : String) -> Maybe (Pair String String)
 cut sep s = case indexOf sep s 0 of
   Just j ->
     Just
-      (MkPair (strSlice s 0 j) (strSlice s (j + strLength sep) (strLength s)))
+      (MkPair (slice s 0 j) (slice s (j + length sep) (length s)))
   Nothing -> Nothing
 
 -- | Where `needle` is last in `s`, if it is.
@@ -103,7 +403,7 @@ lastIndexOf needle s = lastFrom 0 Nothing
 -- | Cons 3 (Cons 1 (Cons 7 Nil))
 occurrences : (needle : String) -> (s : String) -> Int
 occurrences needle s =
-  if strLength needle == 0 then Rune.count s + 1
+  if length needle == 0 then Rune.count s + 1
   else countFrom 0 0
   where
   -- (how many `needle`s, none overlapping, are in `s` from `i` on, after
@@ -111,7 +411,7 @@ occurrences needle s =
   countFrom : Int -> Int -> Int
   countFrom i n =
     let j : Int = strFind needle s i
-    in if j < 0 then n else countFrom (j + strLength needle) (n + 1)
+    in if j < 0 then n else countFrom (j + length needle) (n + 1)
 
 -- Either end
 --------------------------------------------------------------------------------
@@ -121,27 +421,27 @@ occurrences needle s =
 -- | Cons "all" (Cons "-a" Nil)
 trimPrefix : (prefix : String) -> (s : String) -> String
 trimPrefix prefix s =
-  if startsWith prefix s then strSlice s (strLength prefix) (strLength s) else s
+  if startsWith prefix s then slice s (length prefix) (length s) else s
 
 -- | `s` without `suffix` at its end, if it is there; else as it is.
 -- | >>> trimSuffix ".hf" "main.hf"
 -- | "main"
 trimSuffix : (suffix : String) -> (s : String) -> String
 trimSuffix suffix s =
-  if endsWith suffix s then strSlice s 0 (strLength s - strLength suffix) else s
+  if endsWith suffix s then slice s 0 (length s - length suffix) else s
 
 -- | Without the spaces at its start, as `trim` takes those at either
 -- | end.
 -- | >>> trimStart "  a b  "
 -- | "a b  "
 trimStart : String -> String
-trimStart s = strSlice s (skipSpaces s 0 1) (strLength s)
+trimStart s = slice s (skipSpaces s 0 1) (length s)
 
 -- | Without the spaces at its end.
 -- | >>> trimEnd "  a b  "
 -- | "  a b"
 trimEnd : String -> String
-trimEnd s = strSlice s 0 (skipSpaces s (strLength s - 1) (0 - 1) + 1)
+trimEnd s = slice s 0 (skipSpaces s (length s - 1) (0 - 1) + 1)
 
 -- | Of at least `width` runes: `fill` put before it as many times as it
 -- | is short.
@@ -176,7 +476,7 @@ toLower s = mapRunes Rune.toLower s
 -- | >>> equalIgnoringCase "Heff" "hEFF" && not (equalIgnoringCase "heff" "hef")
 -- | True
 equalIgnoringCase : (a : String) -> String -> Bool
-equalIgnoringCase a b = strEq (toLower a) (toLower b)
+equalIgnoringCase a b = toLower a == toLower b
 
 -- Integers in a base
 --------------------------------------------------------------------------------
@@ -212,9 +512,9 @@ showIntBase n base =
 -- | Just 5
 parseIntBase : (s : String) -> (base : Int) -> Maybe Int
 parseIntBase s base =
-  if base < 2 || base > 36 || strLength s == 0 then Nothing
+  if base < 2 || base > 36 || length s == 0 then Nothing
   else if startsWith "-" s
-  then (if strLength s == 1 then Nothing
+  then (if length s == 1 then Nothing
         else maybe Nothing (\n -> Just (0 - n)) (digitsFrom 1 0))
   else digitsFrom 0 0
   where
@@ -229,9 +529,9 @@ parseIntBase s base =
   -- (the digits of `s` from `i` on, after `n` so far)
   digitsFrom : Int -> Int -> Maybe Int
   digitsFrom i n =
-    if i >= strLength s then Just n
-    else if digitValue (strByteAt s i) < base
-    then digitsFrom (i + 1) (n * base + digitValue (strByteAt s i))
+    if i >= length s then Just n
+    else if digitValue (byteAt s i) < base
+    then digitsFrom (i + 1) (n * base + digitValue (byteAt s i))
     else Nothing
 
 -- Floats to a fixed number of places
@@ -283,6 +583,6 @@ showFixed x places =
   pointed n digits =
     let shown : String = padStart (n + 1) '0' (showInt digits)
     in if n == 0 then shown
-    else strSlice shown 0 (strLength shown - n)
+    else slice shown 0 (length shown - n)
       ^ "."
-      ^ strSlice shown (strLength shown - n) (strLength shown)
+      ^ slice shown (length shown - n) (length shown)

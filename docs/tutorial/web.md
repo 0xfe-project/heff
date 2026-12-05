@@ -39,6 +39,7 @@ import std.process
 import std.signal as Signal
 import std.time as Time
 import resource
+import string as String
 ```
 
 ## What it keeps
@@ -87,7 +88,7 @@ textAsked _ = False
 -- (the todos, as text, a title a line; or as JSON)
 listing : Bool -> List Todo -> HTTP.Response
 listing True ts =
-  HTTP.plain 200 (joinWith "" (List.map (\(t : Todo) -> t.title ^ "\n") ts))
+  HTTP.plain 200 (String.join "" (List.map (\(t : Todo) -> t.title ^ "\n") ts))
 listing False ts = HTTP.json 200 (JArray (List.map todoJson ts))
 
 -- | `GET /todos`: the todos, those of a `status` where one is asked for
@@ -190,7 +191,7 @@ titled ts t = MkPair (added [t] ts) (addedSaid 1 (added [t] ts))
 
 -- | `POST /todos`: the body a new todo
 posted : Todos -> HTTP.ServerRequest -> Pair Todos HTTP.Response
-posted ts r = titled ts (trim (Bytes.asString r.body))
+posted ts r = titled ts (String.trim (Bytes.asString r.body))
 ```
 
 `posted` is given what the todos hold too, and gives back what they
@@ -291,7 +292,7 @@ titlesOf : Either HTTP.HttpError HTTP.Response -> Either String (List String)
 titlesOf (Left err) = Left (show err)
 titlesOf (Right res) =
   if res.status == 200
-  then Right (List.keepIf (\l -> not (l == "")) (lines (HTTP.text res)))
+  then Right (List.keepIf (\l -> not (l == "")) (String.lines (HTTP.text res)))
   else Left ("answered " ^ debug res.status)
 
 -- (the titles added to the todos; or why there are none)
@@ -521,7 +522,7 @@ main = do
           (served router)
       listenedOr r
     Left conflicts ->
-      printErr ("web: " ^ joinWith "; " (List.map show conflicts))
+      printErr ("web: " ^ String.join "; " (List.map show conflicts))
 ```
 
 `Router.serving` finds the board's routes, and compiles them, once,

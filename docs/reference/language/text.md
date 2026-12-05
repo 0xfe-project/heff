@@ -48,16 +48,21 @@ bytes), but a string may hold any bytes, such as what a file gave, or
 
 What is done with them is in the library:
 
-- strings: the [prelude](../../api/prelude.md), such as
-  [`strLength`](../../api/prelude.md#strLength),
-  [`runes`](../../api/prelude.md#runes),
-  [`fromRunes`](../../api/prelude.md#fromRunes) and
-  [`split`](../../api/prelude.md#split); `^` joins two, and groups to
-  the left: `s ^ a ^ b` is `(s ^ a) ^ b`, so a string that nothing else
-  holds is grown in place; [`mapBytes`](../../api/prelude.md#mapBytes),
-  [`mapRunes`](../../api/prelude.md#mapRunes) and
-  [`foldBytes`](../../api/prelude.md#foldBytes) go through a string
-  byte by byte or rune by rune without making a list of them;
+- strings: [`string`](../../api/string.md), imported as `import string
+  as String`, such as [`String.length`](../../api/string.md#length),
+  [`String.slice`](../../api/string.md#slice),
+  [`String.runes`](../../api/string.md#runes),
+  [`String.split`](../../api/string.md#split) and
+  [`String.join`](../../api/string.md#join);
+  [`String.mapBytes`](../../api/string.md#mapBytes),
+  [`String.mapRunes`](../../api/string.md#mapRunes) and
+  [`String.foldBytes`](../../api/string.md#foldBytes) go through a
+  string byte by byte or rune by rune without making a list of them;
+- what every module has, the [prelude](../../api/prelude.md)'s: `^`
+  joins two, and groups to the left: `s ^ a ^ b` is `(s ^ a) ^ b`, so a
+  string that nothing else holds is grown in place; `==` and `<` compare
+  two by their bytes; `parseInt` and `parseFloat` read a number;
+  `for c in s` goes through its runes;
 - runes: [`rune`](../../api/rune.md), imported as `import rune as Rune`.
 
 JavaScript's own UTF-16 text is another type, `JSString`: see

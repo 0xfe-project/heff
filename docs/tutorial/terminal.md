@@ -16,6 +16,7 @@ import std.terminal.widget as Widget
 import hello.cursor
 import hello.todo
 import hello.zipper
+import string as String
 ```
 
 ## Keys
@@ -88,7 +89,7 @@ main : Co (Terminal.console <+> stdio) Unit
 main = do
   r <- Terminal.interact app
   case r of
-    Just ts -> print (joinWith "\n" (List.map show ts))
+    Just ts -> print (String.join "\n" (List.map show ts))
     Nothing -> pure MkUnit
 ```
 
