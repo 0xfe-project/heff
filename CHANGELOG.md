@@ -11,6 +11,14 @@
 - std.ordmap has an export list: its tree's tags and helpers are its own. std.math's `floatSin` to `floatPow` primitives are its own too; it has `logBase`, `truncate`, `isInfinite` and `power`, an integer to a power.
 - std.random: `randomInt lo hi` and `randomFloat`, a draw from a generator seeded by the system's randomness, no generator threaded; `draws` is exported; `between` says it includes its upper bound.
 - The reference has a page on the collections (which map to use) and one on dates and times (which type for what).
+- `Array` has `Equality`, `Order` (element by element, as `List`) and `Debug` (`fromList [1, 2]`) instances: arrays compare with `==` and `<` and print in tests.
+- list: `dropIf` (`keepIf` the other way round), `sortBy` (a comparison giving an `Ordering`), `groupOn` (neighbours of an equal key), `indexOf` (of an equal element), `minimumOn` and `maximumOn` (by a key), and `generate` (`f 0` to `f (n - 1)`).
+- exception: `runException err c`, a computation that only throws run to a plain `Either`, so a pure function may throw and be tested outside a world; and its handler, `caught`.
+- Docs and examples for the everyday entries of the prelude, list, rune and exception that had none; list, array and prelude examples show lists as `[1, 2]`.
+
+### Documentation
+
+- A reference page, Coming from Racket: `racket/base`, `racket/list` and `racket/string` names, vectors, hash tables and exceptions, and where heff's behave differently.
 
 ## 0.7.0
 

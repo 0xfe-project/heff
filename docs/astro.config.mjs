@@ -101,6 +101,7 @@ export default defineConfig({
             'reference/tests',
             'reference/benchmarks',
             'reference/providers',
+            'reference/racket',
           ],
         },
         { label: 'API', items: [{ autogenerate: { directory: 'api' } }] },
