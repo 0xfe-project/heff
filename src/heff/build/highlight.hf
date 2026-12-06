@@ -76,27 +76,61 @@ laidOut c sig =
        (\out -> out)
        (Format.formatIn c.fixities (String.trim sig ^ "\n")))
 
-type Target = { module : String, name : String, sig : String }
+type Target =
+  { module : String, name : String, sig : String, fields : List Lex.Tok }
+
+fieldToks : List String -> Int -> List Lex.Tok -> List Lex.Tok
+fieldToks names depth (t :: next :: rest) =
+  if t.kind == "punct" && List.elem t.text ["{", "{{", "(", "["]
+  then fieldToks names (depth + 1) (next :: rest)
+  else if t.kind == "punct" && List.elem t.text ["}", "}}", ")", "]"]
+  then fieldToks names (depth - 1) (next :: rest)
+  else if (depth == 1 || depth == 0 && t.first)
+          && t.kind == "var"
+          && next.text == ":"
+          && List.elem t.text names
+  then t
+    :: fieldToks
+      (List.keepIf (\name -> not (name == t.text)) names)
+      depth
+      (next :: rest)
+  else fieldToks names depth (next :: rest)
+fieldToks names depth _ = Nil
+
+memberNames : List Query.Site -> String -> List String
+memberNames sites k =
+  List.mapMaybe
+    (\(s : Query.Site) ->
+       if s.target.key == k then s.target.member else Nothing)
+    sites
+
+targetOf : Driver.Checked -> List Query.Site -> Driver.Own -> String -> Target
+targetOf c sites o sig =
+  { module = c.module
+  , name = o.name
+  , sig = sig
+  , fields = fieldToks (memberNames sites o.key) 0 (Lex.lex sig).tokens
+  }
 
 ownTargets : Driver.Checked
+           -> List Query.Site
            -> OrdMap.OrdMap String Target
            -> Driver.Own
            -> OrdMap.OrdMap String Target
-ownTargets c m o = case Driver.signatureOf c o of
-  Just sig ->
-    OrdMap.insert
-      m
-      o.key
-      { module = c.module, name = o.name, sig = laidOut c sig }
+ownTargets c sites m o = case Driver.signatureOf c o of
+  Just sig -> OrdMap.insert m o.key (targetOf c sites o (laidOut c sig))
   Nothing -> m
 
 targetsOf : List Driver.Checked -> OrdMap.OrdMap String Target
 targetsOf cs =
   List.foldl
     (\m (c : Driver.Checked) ->
-       List.foldl (ownTargets c) m (Driver.exposedOwn c))
+       List.foldl (ownTargets c (Query.sites c)) m (Driver.exposedOwn c))
     OrdMap.empty
     cs
+
+fieldAnchor : Target -> String -> String
+fieldAnchor target field = anchorOf target.name ^ "." ^ anchorOf field
 
 siteUrl : String
 siteUrl = "https://dannypsnl.github.io/heff/"
@@ -558,16 +592,33 @@ rangeHtml markOf src pieces from to =
 
 -- (a `pre` with no `code` in it, so that the site does not take it for a
 -- block of code to colour as it colours the others)
+fieldMark : Ctx
+          -> String
+          -> (Lex.Tok -> String -> Mark)
+          -> Lex.Tok
+          -> String
+          -> Mark
+fieldMark x src markOf t text = case OrdMap.lookup x.targets x.own of
+  Just target ->
+    if target.sig == src
+       && List.any (\(f : Lex.Tok) -> f.start == t.start) target.fields
+    then { markOf t text | id = fieldAnchor target t.text }
+    else markOf t text
+  Nothing -> markOf t text
+
 lexicalHtml : Ctx -> String -> String
 lexicalHtml x src =
   let lexed = Lex.lex src
   in rangeHtml
-    (lexicalMark
-       { x
-       | imports = importsIn OrdMap.empty lexed.tokens
-       , runs = runsIn OrdMap.empty lexed.tokens
-       }
-       (boundOf src lexed.tokens))
+    (fieldMark
+       x
+       src
+       (lexicalMark
+          { x
+          | imports = importsIn OrdMap.empty lexed.tokens
+          , runs = runsIn OrdMap.empty lexed.tokens
+          }
+          (boundOf src lexed.tokens)))
     src
     (piecesOf src)
     0
@@ -578,6 +629,8 @@ type Seen =
   , locals : OrdMap.OrdMap Int Int
   , types : OrdMap.OrdMap Int String
   , defs : OrdMap.OrdMap Int Driver.Own
+  , members : OrdMap.OrdMap Int String
+  , declared : OrdMap.OrdMap String Int
   }
 
 dottedName : String -> Int -> Bool
@@ -631,6 +684,36 @@ defAt c m (MkPair name sp) = case List.find
   Just o -> OrdMap.insert m (Query.nameIn c.source name sp).start o
   Nothing -> m
 
+ownsOf : Driver.Checked -> OrdMap.OrdMap String String
+ownsOf c =
+  List.foldl
+    (\m (o : Driver.Own) -> OrdMap.insert m o.key o.name)
+    OrdMap.empty
+    c.own
+
+memberAnchor : String -> String -> String
+memberAnchor owner member = "def-" ^ anchorOf owner ^ "." ^ anchorOf member
+
+memberAt : OrdMap.OrdMap String String
+         -> OrdMap.OrdMap Int Driver.Own
+         -> OrdMap.OrdMap Int String
+         -> Query.Site
+         -> OrdMap.OrdMap Int String
+memberAt owns defs m s = case s.target.member of
+  Just member -> case OrdMap.lookup owns s.target.key of
+    Just owner ->
+      if OrdMap.member defs s.span.start then m
+      else OrdMap.insert m s.span.start (memberAnchor owner member)
+    Nothing -> m
+  Nothing -> m
+
+defsAt : Driver.Checked -> OrdMap.OrdMap Int Driver.Own
+defsAt c = List.foldl (defAt c) OrdMap.empty c.top.spans
+
+membersAt : Driver.Checked -> OrdMap.OrdMap Int String
+membersAt c =
+  List.foldl (memberAt (ownsOf c) (defsAt c)) OrdMap.empty (Query.sites c)
+
 typeLine : Environment.Info -> String
 typeLine i = SurfacePrint.named i.name ^ " : " ^ i.ty MkUnit
 
@@ -653,18 +736,29 @@ seenIn c =
         (typeOfUse (infosAt c))
         OrdMap.empty
         (List.reverse (OrdMap.toList (localsAt c)))
-  , defs = List.foldl (defAt c) OrdMap.empty c.top.spans
+  , defs = defsAt c
+  , members = membersAt c
+  , declared =
+      List.foldl
+        (\m (MkPair at anchor) -> OrdMap.insert m anchor at)
+        OrdMap.empty
+        (OrdMap.toList (membersAt c))
   }
-
-ownsOf : Driver.Checked -> OrdMap.OrdMap String String
-ownsOf c =
-  List.foldl
-    (\m (o : Driver.Own) -> OrdMap.insert m o.key o.name)
-    OrdMap.empty
-    c.own
 
 orTypeLine : Environment.Info -> Mark -> Mark
 orTypeLine i m = if m.sig == "" then { m | sig = typeLine i } else m
+
+memberHref : Ctx -> Seen -> String -> String -> String
+memberHref x seen k member = case OrdMap.lookup x.owns k of
+  Just owner -> case OrdMap.lookup seen.declared (memberAnchor owner member) of
+    Just _ -> "#" ^ memberAnchor owner member
+    Nothing -> ""
+  Nothing -> case OrdMap.lookup x.targets k of
+    Just target ->
+      if List.any (\(f : Lex.Tok) -> f.text == member) target.fields
+      then hrefIn x target ^ "." ^ anchorOf member
+      else hrefIn x target
+    Nothing -> ""
 
 keyedMark : Ctx
           -> Seen
@@ -678,7 +772,7 @@ keyedMark x seen t text i k =
   then { cls = "hf-" ^ t.kind ^ " hf-ref"
        , key = k ^ "." ^ i.name
        , sig = typeLine i
-       , href = ""
+       , href = memberHref x seen k i.name
        , id = ""
        , end = 0
        }
@@ -721,12 +815,17 @@ defMark x t text o =
   , end = 0
   }
 
+usedMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
+usedMark x seen bound t text = case OrdMap.lookup seen.infos t.start of
+  Just i -> infoMark x seen t text i
+  Nothing -> unseenMark x seen bound t text
+
 seenMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
 seenMark x seen bound t text = case OrdMap.lookup seen.defs t.start of
   Just o -> defMark x t text o
-  Nothing -> case OrdMap.lookup seen.infos t.start of
-    Just i -> infoMark x seen t text i
-    Nothing -> unseenMark x seen bound t text
+  Nothing -> case OrdMap.lookup seen.members t.start of
+    Just anchor -> { usedMark x seen bound t text | id = anchor }
+    Nothing -> usedMark x seen bound t text
 
 checkedMark : Ctx -> Seen -> List Bound -> Lex.Tok -> String -> Mark
 checkedMark x seen bound t text = case OrdMap.lookup x.imports t.start of
