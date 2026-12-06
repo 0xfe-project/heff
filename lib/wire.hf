@@ -13,7 +13,7 @@
 -- instance wireNote : Wire.Wire Note
 -- wireNote =
 --   Wire.via
---     (\(n : Note) -> MkPair n.id (MkPair n.text n.done))
+--     (\(n : Note) -> (n.id, (n.text, n.done)))
 --     (\p -> { id = fst p, text = fst (snd p), done = snd (snd p) })
 -- ```
 --
@@ -111,27 +111,27 @@ import uint8 as UInt8
 
 -- | A reader: of the bytes, from the byte `at`, a value and where it
 -- | ends; `Nothing` where they are none of its.
-type Decoder a = Bytes -> Int -> Maybe (Pair a Int)
+type Decoder a = Bytes -> Int -> Maybe (a, Int)
 
 -- | A type on the wire: its shape (`"List Int"`), a value written, and a
 -- | value read from where it starts.
 theory Wire (a : Type) where
   shape : String
   encode : a -> Bytes
-  decode : Bytes -> Int -> Maybe (Pair a Int)
+  decode : Bytes -> Int -> Maybe (a, Int)
 
 -- | The value written.
 encode : {a : Type} -> {{wire : Wire a}} -> a -> Bytes
 encode = wire.encode
 
 -- | A value read, from the byte `at`: it, and where it ends.
-decode : {a : Type} -> {{wire : Wire a}} -> Bytes -> Int -> Maybe (Pair a Int)
+decode : {a : Type} -> {{wire : Wire a}} -> Bytes -> Int -> Maybe (a, Int)
 decode = wire.decode
 
 -- (a value read, and all of the bytes read)
-whole : {a : Type} -> Bytes -> Maybe (Pair a Int) -> Maybe a
+whole : {a : Type} -> Bytes -> Maybe (a, Int) -> Maybe a
 whole b Nothing = Nothing
-whole b (Just (MkPair x at)) = if at == Bytes.length b then Just x else Nothing
+whole b (Just (x, at)) = if at == Bytes.length b then Just x else Nothing
 
 -- | The value the bytes are, all of them: `Nothing` where they are none,
 -- | or more.
@@ -147,7 +147,7 @@ shapeOf a = wire.shape
 
 -- | Nothing read: `x`.
 succeed : {a : Type} -> (x : a) -> Decoder a
-succeed x = \b at -> Just (MkPair x at)
+succeed x = \b at -> Just (x, at)
 
 -- | None of its: no value.
 failure : {a : Type} -> Decoder a
@@ -157,10 +157,10 @@ failure = \b at -> Nothing
 onward : {a c : Type}
        -> (a -> Decoder c)
        -> Bytes
-       -> Maybe (Pair a Int)
-       -> Maybe (Pair c Int)
+       -> Maybe (a, Int)
+       -> Maybe (c, Int)
 onward k b Nothing = Nothing
-onward k b (Just (MkPair x at)) = k x b at
+onward k b (Just (x, at)) = k x b at
 
 -- | A value read, then the reader of what comes after it, by it.
 andThen : {a c : Type} -> Decoder a -> (a -> Decoder c) -> Decoder c
@@ -171,18 +171,18 @@ instance instanceMonadDecoder : Monad Decoder
 instanceMonadDecoder = { pure = succeed, bind = andThen }
 
 -- (what was read, made another)
-mapped : {a c : Type} -> (a -> c) -> Maybe (Pair a Int) -> Maybe (Pair c Int)
+mapped : {a c : Type} -> (a -> c) -> Maybe (a, Int) -> Maybe (c, Int)
 mapped f Nothing = Nothing
-mapped f (Just (MkPair x at)) = Just (MkPair (f x) at)
+mapped f (Just (x, at)) = Just (f x, at)
 
 -- | A value read, made another.
 converted : {a c : Type} -> (a -> c) -> Decoder a -> Decoder c
 converted f d = \b at -> mapped f (d b at)
 
 -- (read, where it ends)
-ending : {a : Type} -> Int -> Maybe a -> Maybe (Pair a Int)
+ending : {a : Type} -> Int -> Maybe a -> Maybe (a, Int)
 ending at Nothing = Nothing
-ending at (Just x) = Just (MkPair x at)
+ending at (Just x) = Just (x, at)
 
 -- | `n` bytes, read by `read`.
 fixed : {a : Type} -> (n : Int) -> (read : Bytes -> Maybe a) -> Decoder a
@@ -215,18 +215,18 @@ readNatural = \b at -> naturalFrom b at 1 0
   where
   -- (the natural's rest, from `at`: what it is so far, `acc`, its next
   -- byte worth `scale` times its bits)
-  naturalFrom : Bytes -> Int -> Int -> Int -> Maybe (Pair Int Int)
+  naturalFrom : Bytes -> Int -> Int -> Int -> Maybe (Int, Int)
   naturalFrom b at scale acc =
     if at < 0 || at >= Bytes.length b then Nothing
     else let x = bytesIntAt b (8 * at) 8 0
-         in if x < 128 then Just (MkPair (acc + x * scale) (at + 1))
+         in if x < 128 then Just (acc + x * scale, at + 1)
          else naturalFrom b (at + 1) (scale * 128) (acc + (x - 128) * scale)
 
 -- (the `n` bytes after the natural, `n`)
 sliced : Int -> Decoder Bytes
 sliced n = \b at ->
     if at + n > Bytes.length b then Nothing
-    else Just (MkPair (Bytes.slice b at (at + n)) (at + n))
+    else Just (Bytes.slice b at (at + n), at + n)
 
 -- (bytes, their length first)
 counted : Bytes -> Bytes
@@ -452,12 +452,12 @@ elements : {a : Type}
          -> List a
          -> Bytes
          -> Int
-         -> Maybe (Pair (List a) Int)
+         -> Maybe (List a, Int)
 elements d n acc b at =
-  if n == 0 then Just (MkPair (List.reverse acc) at)
+  if n == 0 then Just (List.reverse acc, at)
   else case d b at of
     Nothing -> Nothing
-    Just (MkPair x next) -> elements d (n - 1) (x :: acc) b next
+    Just (x, next) -> elements d (n - 1) (x :: acc) b next
 
 -- (a list read: its length, then each element)
 readList : {a : Type} -> Decoder a -> Decoder (List a)
@@ -510,14 +510,14 @@ instanceWireMaybe =
 instance instanceWirePair : {a b : Type}
                           -> {{wireA : Wire a}}
                           -> {{wireB : Wire b}}
-                          -> Wire (Pair a b)
+                          -> Wire (a, b)
 instanceWirePair =
   { shape = "Pair " ^ wrapped wireA.shape ^ " " ^ wrapped wireB.shape
   , encode = \p -> Bytes.append (wireA.encode (fst p)) (wireB.encode (snd p))
   , decode =
       andThen
         wireA.decode
-        (\x -> converted (\y -> (MkPair x y : Pair a b)) wireB.decode)
+        (\x -> converted (\y -> ((x, y) : (a, b))) wireB.decode)
   }
 
 -- (an `Either`, by its tag)
@@ -555,7 +555,7 @@ instanceWireOrdMap =
         (readList
            (andThen
               wireK.decode
-              (\x -> converted (\y -> (MkPair x y : Pair k v)) wireV.decode)))
+              (\x -> converted (\y -> ((x, y) : (k, v))) wireV.decode)))
   }
 
 -- | A hash map, by its keys' `Hash` and `Equality`: its size, then each
@@ -576,7 +576,7 @@ instanceWireHashMap =
         (readList
            (andThen
               wireK.decode
-              (\x -> converted (\y -> (MkPair x y : Pair k v)) wireV.decode)))
+              (\x -> converted (\y -> ((x, y) : (k, v))) wireV.decode)))
   }
 
 -- A type of one's own

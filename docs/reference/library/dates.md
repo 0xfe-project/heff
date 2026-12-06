@@ -72,12 +72,12 @@ timed : {e : HFunctor}
       -> {a : Type}
       -> {{clock : time <: e}}
       -> Co e a
-      -> Co e (Pair a Int)
+      -> Co e (a, Int)
 timed c = do
   start <- monotonic
   x <- c
   end <- monotonic
-  pure (MkPair x (Duration.toMilliseconds (end - start)))
+  pure (x, Duration.toMilliseconds (end - start))
 ```
 
 `Instant.unixSeconds` and `Instant.unixMilliseconds` turn an instant

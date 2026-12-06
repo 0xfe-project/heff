@@ -106,20 +106,20 @@ moved : {x : Type}
       -> (Bool -> x)
       -> Maybe (Zipper Todo)
       -> Zipper Todo
-      -> Pair x (Zipper Todo)
-moved k (Just z2) z = MkPair (k True) z2
-moved k Nothing z = MkPair (k False) z
+      -> (x, Zipper Todo)
+moved k (Just z2) z = (k True, z2)
+moved k Nothing z = (k False, z)
 
 -- | the cursor, on a zipper of todos
 onZipper : Handler cursor
 onZipper =
-  { M = \x -> Zipper Todo -> Pair x (Zipper Todo)
-  , ret = \x z -> MkPair x z
+  { M = \x -> Zipper Todo -> (x, Zipper Todo)
+  , ret = \x z -> (x, z)
   , bind = \m k z -> case m z of
-      MkPair x z2 -> k x z2
+      (x, z2) -> k x z2
   , malg = \p z -> case p of
-      Current k -> MkPair (k z.focus) z
-      Change f x -> MkPair x { z | focus = f z.focus }
+      Current k -> (k z.focus, z)
+      Change f x -> (x, { z | focus = f z.focus })
       Next k -> moved k (nextZ z) z
       Previous k -> moved k (previousZ z) z
   }

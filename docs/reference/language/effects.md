@@ -135,12 +135,12 @@ it says how they run. `attempt` runs `c`, and `h` on a throw
 -- | counts the ticks
 counted : Handler tick
 counted =
-  { M = \x -> Int -> Pair x Int
-  , ret = \x n -> MkPair x n
+  { M = \x -> Int -> (x, Int)
+  , ret = \x n -> (x, n)
   , bind = \m k n -> case m n of
-      MkPair x n2 -> k x n2
+      (x, n2) -> k x n2
   , malg = \p n -> case p of
-      Tick x -> MkPair x (n + 1)
+      Tick x -> (x, n + 1)
   }
 
 thrice : {e : HFunctor} -> {{ev : tick <: e}} -> Co e Unit

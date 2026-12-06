@@ -36,7 +36,7 @@ data Simple b
   | SPrimFn Prim
   | SLam (List String) b
   | STag String (List (Simple b)) (List IR.FieldTy)
-  | SRec (List (Pair String (Simple b))) (List IR.FieldTy)
+  | SRec (List (String, Simple b)) (List IR.FieldTy)
   | SProj (Simple b) String (List String) IR.FieldTy
   | SPrim Prim (List (Simple b))
 
@@ -127,8 +127,8 @@ type Generator =
   , tail : Maybe Self -> IR.Expr -> S Tl
   , bindTo : String -> IR.Expr -> S (List St)
   , toDest : Dest -> IR.Expr -> S (List St)
-  , atom : IR.Expr -> S (Pair (List St) Val)
-  , op : IR.Expr -> S (Pair (List St) Comp)
+  , atom : IR.Expr -> S (List St, Val)
+  , op : IR.Expr -> S (List St, Comp)
   , pred : IR.Expr -> S (Maybe Cond)
   }
 
@@ -136,7 +136,7 @@ condShaped : IR.Expr -> Bool
 condShaped (ETag t [] _) = t == "True" || t == "False"
 condShaped (EPrimCall p [_, _]) = IR.isRel p
 condShaped (EMatch s arms) = case IR.boolArms arms of
-  Just (MkPair t f) -> condShaped t && condShaped f
+  Just (t, f) -> condShaped t && condShaped f
   Nothing -> False
 condShaped (ELet _ _ b) = condShaped b
 condShaped e = False
@@ -248,7 +248,7 @@ predAny g e@(EPrimCall p [a, b]) =
     pure (predLets (List.append (fst pa) (fst pb)) (PRel p (snd pa) (snd pb)))
   else predValue g e
 predAny g e@(EMatch s arms) = case IR.boolArms arms of
-  Just (MkPair t f) -> do
+  Just (t, f) -> do
     ps <- g.pred s
     pt <- g.pred t
     pf <- g.pred f
@@ -297,7 +297,7 @@ simpleOf g (ETag t args ts) = do
   pure (STag t vs ts)
 simpleOf g (ERecord fs ts) = do
   vs <- traverseS (\f -> g.simple (snd f)) fs
-  pure (SRec (List.zipWith (\f v -> MkPair (fst f) v) fs vs) ts)
+  pure (SRec (List.zipWith (\f v -> (fst f, v)) fs vs) ts)
 simpleOf g (EProj e l sh t) = do
   v <- g.simple e
   pure (SProj v l sh t)
@@ -306,28 +306,28 @@ simpleOf g (EPrimCall p args) = do
   pure (SPrim p vs)
 simpleOf g e = pure (SVar "$notSimple")
 
-atomOf : Generator -> IR.Expr -> S (Pair (List St) Val)
+atomOf : Generator -> IR.Expr -> S (List St, Val)
 atomOf g e =
   if isSimple e
   then do
     v <- g.simple e
-    pure (MkPair Nil v)
+    pure (Nil, v)
   else do
     t <- freshS "t"
     ss <- g.bindTo t e
-    pure (MkPair ss (SVar t))
+    pure (ss, SVar t)
 
-atomsOf : Generator -> List IR.Expr -> S (Pair (List St) (List Val))
-atomsOf g [] = pure (MkPair Nil Nil)
+atomsOf : Generator -> List IR.Expr -> S (List St, List Val)
+atomsOf g [] = pure (Nil, Nil)
 atomsOf g (e :: es) = do
   a <- g.atom e
   rest <- atomsOf g es
-  pure (MkPair (List.append (fst a) (fst rest)) (snd a :: snd rest))
+  pure (List.append (fst a) (fst rest), (snd a :: snd rest))
 
-opWith : Pair (List St) (List Val) -> (List Val -> Comp) -> Pair (List St) Comp
-opWith (MkPair ss vs) k = MkPair ss (k vs)
+opWith : (List St, List Val) -> (List Val -> Comp) -> (List St, Comp)
+opWith (ss, vs) k = (ss, k vs)
 
-opOf : Generator -> IR.Expr -> S (Pair (List St) Comp)
+opOf : Generator -> IR.Expr -> S (List St, Comp)
 opOf g (ECall k args) = do
   r <- atomsOf g args
   pure (opWith r (\vs -> OCall k vs))
@@ -352,19 +352,18 @@ opOf g (ERecord fs ts) = do
   pure
       (opWith
          r
-         (\vs ->
-            OSimple (SRec (List.zipWith (\f v -> MkPair (fst f) v) fs vs) ts)))
+         (\vs -> OSimple (SRec (List.zipWith (\f v -> (fst f, v)) fs vs) ts)))
 opOf g (EProj e l sh t) = do
   r <- atomsOf g [e]
   pure
       (opWith r (\vs -> case vs of
        v :: _ -> OSimple (SProj v l sh t)
        [] -> OAbandon))
-opOf g EAbandon = pure (MkPair Nil OAbandon)
-opOf g (EFix _ _) = pure (MkPair Nil OAbandon)
+opOf g EAbandon = pure (Nil, OAbandon)
+opOf g (EFix _ _) = pure (Nil, OAbandon)
 opOf g e = do
   v <- g.simple e
-  pure (MkPair Nil (OSimple v))
+  pure (Nil, OSimple v)
 
 boolOf : Generator -> IR.Expr -> S (Maybe Comp)
 boolOf g e = do
@@ -396,7 +395,7 @@ caseSet g d s arms = do
 
 matchSet : Generator -> Dest -> IR.Expr -> List IR.Arm -> S (List St)
 matchSet g d s arms = case IR.boolArms arms of
-  Just (MkPair t f) -> do
+  Just (t, f) -> do
     p <- g.pred s
     case p of
       Just c -> do
@@ -463,7 +462,7 @@ toDest g d e@(EBool c) = do
     Just o -> pure [destStmt d o]
     Nothing -> toDest g d (IR.condExpr c)
 toDest g d e@(EMatch s arms) = case IR.boolArms arms of
-  Just (MkPair t f) ->
+  Just (t, f) ->
     if g.full && condShaped t && condShaped f
     then do
       bo <- boolOf g e
@@ -530,7 +529,7 @@ tailOf g self (ELet y a b) = case sinkTest y a b of
     tb <- g.tail self b
     pure (tailSeq sa tb)
 tailOf g self e@(EMatch s arms) = case IR.boolArms arms of
-  Just (MkPair t f) ->
+  Just (t, f) ->
     if g.full && maybe True (\_ -> False) self && condShaped t && condShaped f
     then do
       bo <- boolOf g e
@@ -755,8 +754,7 @@ type OnceWalk =
 onceVal : OnceWalk -> Val -> Val
 onceVal k (SLam xs (MkBlock t)) = SLam xs (MkBlock (k.tl t))
 onceVal k (STag tag args ts) = STag tag (List.map k.val args) ts
-onceVal k (SRec fs ts) =
-  SRec (List.map (\f -> MkPair (fst f) (k.val (snd f))) fs) ts
+onceVal k (SRec fs ts) = SRec (List.map (\f -> (fst f, k.val (snd f))) fs) ts
 onceVal k (SProj v l ls t) = SProj (k.val v) l ls t
 onceVal k (SPrim p args) = SPrim p (List.map k.val args)
 onceVal k v = v

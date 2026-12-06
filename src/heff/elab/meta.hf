@@ -63,7 +63,7 @@ unifyEl g cs a b =
 
 blockedFlex : OrdMap.OrdMap Int Unit -> Value.Ty -> Bool
 blockedFlex ps a = case Unify.flexTy a of
-  Just (MkPair m _) -> OrdMap.member ps m
+  Just (m, _) -> OrdMap.member ps m
   Nothing -> False
 
 -- | a type nothing can be asked of, for an error elsewhere: an error
@@ -156,39 +156,39 @@ delayedReady : Value.MetaCtx -> Bool -> Delayed ElabSt -> Bool
 delayedReady mc all (MkDelayed ty chk gs) =
   all || not (Unify.isFlexTy (Value.forceTy mc ty))
 
-notFound : List (Pair Bool (Wanted ElabSt)) -> List (Wanted ElabSt)
+notFound : List (Bool, Wanted ElabSt) -> List (Wanted ElabSt)
 notFound tried =
   List.map
-    (\(p : Pair Bool (Wanted ElabSt)) -> snd p)
-    (List.keepIf (\(p : Pair Bool (Wanted ElabSt)) -> not (fst p)) tried)
+    (\(p : (Bool, Wanted ElabSt)) -> snd p)
+    (List.keepIf (\(p : (Bool, Wanted ElabSt)) -> not (fst p)) tried)
 
-anyFound : List (Pair Bool (Wanted ElabSt)) -> Bool
-anyFound tried = List.any (\(p : Pair Bool (Wanted ElabSt)) -> fst p) tried
+anyFound : List (Bool, Wanted ElabSt) -> Bool
+anyFound tried = List.any (\(p : (Bool, Wanted ElabSt)) -> fst p) tried
 
 -- Elaboration's handler: its monad is a step over the whole state, a
 -- diagnostic ending the computation where it is, the state kept.  The
 -- checks waiting are steps in that state, run here: specialised for this
 -- handler, an elaboration is the state passing it would be by hand.
 
-type Step a = ElabSt -> Pair (Either Diag a) ElabSt
+type Step a = ElabSt -> (Either Diag a, ElabSt)
 
 bindStep : {a b : Type}
-         -> Pair (Either Diag a) ElabSt
+         -> (Either Diag a, ElabSt)
          -> (a -> Step b)
-         -> Pair (Either Diag b) ElabSt
-bindStep (MkPair (Left e) st) f = MkPair (Left e) st
-bindStep (MkPair (Right x) st) f = f x st
+         -> (Either Diag b, ElabSt)
+bindStep (Left e, st) f = (Left e, st)
+bindStep (Right x, st) f = f x st
 
 catchStep : {a : Type}
           -> (Diag -> Step a)
-          -> Pair (Either Diag a) ElabSt
-          -> Pair (Either Diag a) ElabSt
-catchStep h (MkPair (Left e) st) = h e st
-catchStep h (MkPair (Right x) st) = MkPair (Right x) st
+          -> (Either Diag a, ElabSt)
+          -> (Either Diag a, ElabSt)
+catchStep h (Left e, st) = h e st
+catchStep h (Right x, st) = (Right x, st)
 
 -- | oldest first
 runEachStep : List (Delayed ElabSt) -> Step Unit
-runEachStep [] = \st -> MkPair (Right MkUnit) st
+runEachStep [] = \st -> (Right MkUnit, st)
 runEachStep (MkDelayed ty chk gs :: rest) = \st ->
     bindStep (chk st) (\u -> runEachStep rest)
 
@@ -198,7 +198,7 @@ readyIn all st = List.keepIf (delayedReady (core st).metas all) (delayedOf st)
 -- | the delayed checks whose types are known (every one, with `all`)
 wakeStep : Bool -> Step Unit
 wakeStep all = \st ->
-    if List.null (readyIn all st) then MkPair (Right MkUnit) st
+    if List.null (readyIn all st) then (Right MkUnit, st)
     else bindStep
         (runEachStep
            -- the state holds them newest first
@@ -218,13 +218,12 @@ guessOf mc (MkDelayed ty chk gs) =
 
 -- | the first guess that is made, of the checks that still wait
 guessStep : List (Delayed ElabSt) -> Step Bool
-guessStep [] = \st -> MkPair (Right False) st
+guessStep [] = \st -> (Right False, st)
 guessStep (d :: rest) = \st -> case guessOf (core st).metas d of
   Just gs ->
     bindStep
       (gs st)
-      (\made st2 ->
-         if made then MkPair (Right True) st2 else guessStep rest st2)
+      (\made st2 -> if made then (Right True, st2) else guessStep rest st2)
   Nothing -> guessStep rest st
 
 canGuessIn : Value.MetaCtx -> List (Delayed ElabSt) -> Bool
@@ -234,41 +233,40 @@ canGuessIn mc ds = List.any (\d -> maybe False (\_ -> True) (guessOf mc d)) ds
 -- | it did is undone and it waits on, to fail when the definition settles
 untilSettled : Step Bool -> Step Bool
 untilSettled s = \st -> case s st of
-  MkPair (Left d) st2 -> MkPair (Right False) st
+  (Left d, st2) -> (Right False, st)
   r -> r
 
 resolveListStep : (Step Bool -> Step Bool)
                 -> Bool
                 -> List (Wanted ElabSt)
-                -> Step (List (Pair Bool (Wanted ElabSt)))
-resolveListStep tried final [] = \st -> MkPair (Right Nil) st
+                -> Step (List (Bool, Wanted ElabSt))
+resolveListStep tried final [] = \st -> (Right Nil, st)
 resolveListStep tried final (MkWanted sp ev f :: rest) = \st ->
     bindStep
       (tried (f final) st)
       (\done st2 ->
          bindStep
            (resolveListStep tried final rest st2)
-           (\rs st3 ->
-              MkPair (Right (MkPair done (MkWanted sp ev f) :: rs)) st3))
+           (\rs st3 -> (Right ((done, MkWanted sp ev f) :: rs), st3)))
 
 -- | those found dropped
 resolveByStep : (Step Bool -> Step Bool) -> Bool -> Step Bool
 resolveByStep tried final = \st ->
-    if List.null (wantedOf st) then MkPair (Right False) st
+    if List.null (wantedOf st) then (Right False, st)
     else bindStep
         (resolveListStep tried final (wantedOf st) (withWanted (\w -> Nil) st))
         (\rs st2 ->
-           MkPair
-             (Right (anyFound rs))
-             (withWanted (\w -> List.append w (notFound rs)) st2))
+           ( Right (anyFound rs)
+           , withWanted (\w -> List.append w (notFound rs)) st2
+           ))
 
 -- | evidence left waiting
 committing : Wanted ElabSt -> Bool -> Step Bool -> Step Bool
-committing (MkWanted sp True f) final s = \st -> MkPair (Right False) st
+committing (MkWanted sp True f) final s = \st -> (Right False, st)
 committing (MkWanted sp False f) final s = untilSettled s
 
-commitListStep : List (Wanted ElabSt) -> Step (List (Pair Bool (Wanted ElabSt)))
-commitListStep [] = \st -> MkPair (Right Nil) st
+commitListStep : List (Wanted ElabSt) -> Step (List (Bool, Wanted ElabSt))
+commitListStep [] = \st -> (Right Nil, st)
 commitListStep (w :: rest) = \st -> case w of
   MkWanted sp ev f ->
     bindStep
@@ -276,19 +274,19 @@ commitListStep (w :: rest) = \st -> case w of
       (\done st2 ->
          bindStep
            (commitListStep rest st2)
-           (\rs st3 -> MkPair (Right (MkPair done w :: rs)) st3))
+           (\rs st3 -> (Right ((done, w) :: rs), st3)))
 
 -- | each wanted instance that is not evidence tried as at the end, one
 -- | that fails undone
 commitStep : Step Bool
 commitStep = \st ->
-    if List.null (wantedOf st) then MkPair (Right False) st
+    if List.null (wantedOf st) then (Right False, st)
     else bindStep
         (commitListStep (wantedOf st) (withWanted (\w -> Nil) st))
         (\rs st2 ->
-           MkPair
-             (Right (anyFound rs))
-             (withWanted (\w -> List.append w (notFound rs)) st2))
+           ( Right (anyFound rs)
+           , withWanted (\w -> List.append w (notFound rs)) st2
+           ))
 
 -- | instances are found as soon as they can be, not once the definition
 -- | settles, so that what a found one says (its type members) is known to
@@ -298,58 +296,54 @@ wakeResolveStep all = \st ->
     bindStep
       (wakeStep all st)
       (\u st2 ->
-         if all then MkPair (Right MkUnit) st2
+         if all then (Right MkUnit, st2)
          else bindStep
              (resolveByStep untilSettled False st2)
              (\found st3 ->
                 if found then wakeResolveStep all st3
-                else MkPair (Right MkUnit) st3))
+                else (Right MkUnit, st3)))
 
 stateAlg : {a : Type} -> State.StateF StCore Step a -> Step a
-stateAlg (Get k) = \st -> MkPair (Right (k (core st))) st
-stateAlg (Put c x) = \st -> MkPair (Right x) (withCore (\old -> c) st)
+stateAlg (Get k) = \st -> (Right (k (core st)), st)
+stateAlg (Put c x) = \st -> (Right x, withCore (\old -> c) st)
 
 exceptionAlg : {a : Type} -> Exception.ExceptionF Diag Step a -> Step a
-exceptionAlg (Throw d) = \st -> MkPair (Left d) st
+exceptionAlg (Throw d) = \st -> (Left d, st)
 exceptionAlg (Catch c h) = \st -> catchStep h (c st)
 
 deferAlg : {a : Type} -> DeferF Step a -> Step a
 deferAlg (Delay ty c x) = \st ->
-    MkPair (Right x) (withDelayed (\ds -> MkDelayed ty c Nothing :: ds) st)
+    (Right x, withDelayed (\ds -> MkDelayed ty c Nothing :: ds) st)
 deferAlg (DelayGuessing ty c gs x) = \st ->
-    MkPair
-      (Right x)
-      (withDelayed (\ds -> MkDelayed ty c (Just gs) :: ds) st)
+    (Right x, withDelayed (\ds -> MkDelayed ty c (Just gs) :: ds) st)
 deferAlg (Guess k) = \st ->
     bindStep
       (guessStep (List.reverse (delayedOf st)) st)
-      (\b st2 -> MkPair (Right (k b)) st2)
+      (\b st2 -> (Right (k b), st2))
 deferAlg (CanGuess k) = \st ->
-    MkPair (Right (k (canGuessIn (core st).metas (delayedOf st)))) st
+    (Right (k (canGuessIn (core st).metas (delayedOf st))), st)
 deferAlg (Want sp ev f x) = \st ->
-    MkPair
-      (Right x)
-      (withWanted (\ws -> List.append ws [MkWanted sp ev f]) st)
+    (Right x, withWanted (\ws -> List.append ws [MkWanted sp ev f]) st)
 deferAlg (Commit k) = \st ->
-    bindStep (commitStep st) (\b st2 -> MkPair (Right (k b)) st2)
+    bindStep (commitStep st) (\b st2 -> (Right (k b), st2))
 deferAlg (Wake all x) = \st ->
-    bindStep (wakeResolveStep all st) (\u st2 -> MkPair (Right x) st2)
+    bindStep (wakeResolveStep all st) (\u st2 -> (Right x, st2))
 deferAlg (Resolve final k) = \st ->
     bindStep
       (resolveByStep (\s -> s) final st)
-      (\b st2 -> MkPair (Right (k b)) st2)
+      (\b st2 -> (Right (k b), st2))
 deferAlg (Pending k) = \st ->
-    MkPair
-      (Right (k (List.any (delayedReady (core st).metas False) (delayedOf st))))
-      st
+    ( Right (k (List.any (delayedReady (core st).metas False) (delayedOf st)))
+    , st
+    )
 deferAlg (SaveDelayed k) = \st ->
-    MkPair (Right (k (MkSaved (delayedOf st) (wantedOf st)))) st
-deferAlg (RestoreDelayed sv x) = \st -> MkPair (Right x) (restoreTo sv st)
-deferAlg (RestoreWaiting sv x) = \st -> MkPair (Right x) (restoreAllTo sv st)
+    (Right (k (MkSaved (delayedOf st) (wantedOf st))), st)
+deferAlg (RestoreDelayed sv x) = \st -> (Right x, restoreTo sv st)
+deferAlg (RestoreWaiting sv x) = \st -> (Right x, restoreAllTo sv st)
 
 notesAlg : {a : Type} -> NotesF Step a -> Step a
-notesAlg (Trace ev x) = \st -> MkPair (Right x) (withCore (pushTrace ev) st)
-notesAlg (Record i x) = \st -> MkPair (Right x) (withCore (pushInfo i) st)
+notesAlg (Trace ev x) = \st -> (Right x, withCore (pushTrace ev) st)
+notesAlg (Record i x) = \st -> (Right x, withCore (pushInfo i) st)
 
 -- `((state <+> exception) <+> defer) <+> notes`, one level at a time
 stateExceptionAlg : {a : Type}
@@ -381,7 +375,7 @@ elabAlg (InR q) = notesAlg q
 elabHandler : Handler elaboration
 elabHandler =
   { M = Step
-  , ret = \x st -> MkPair (Right x) st
+  , ret = \x st -> (Right x, st)
   , bind = \m k st -> bindStep (m st) k
   , malg = \p -> elabAlg p
   }

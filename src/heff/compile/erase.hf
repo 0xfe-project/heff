@@ -15,15 +15,15 @@ import heff.elab.rules as Rules
 import heff.elab.syntax as Syntax
 import heff.elab.value as Value
 
-type M a = Int -> Either String (Pair a Int)
+type M a = Int -> Either String (a, Int)
 
 bind : {a b : Type} -> M a -> (a -> M b) -> M b
 bind m f = \n -> case m n of
   Left e -> Left e
-  Right (MkPair x n2) -> f x n2
+  Right (x, n2) -> f x n2
 
 pure : {a : Type} -> a -> M a
-pure x = \n -> Right (MkPair x n)
+pure x = \n -> Right (x, n)
 
 failWith : {a : Type} -> String -> M a
 failWith msg = \n -> Left msg
@@ -31,8 +31,8 @@ failWith msg = \n -> Left msg
 -- the supply advances only where it succeeds
 tryM : {a : Type} -> M a -> M (Maybe a)
 tryM m = \n -> case m n of
-  Left _ -> Right (MkPair Nothing n)
-  Right (MkPair x n2) -> Right (MkPair (Just x) n2)
+  Left _ -> Right (Nothing, n)
+  Right (x, n2) -> Right (Just x, n2)
 
 freshName : String -> M String
 freshName x = \n -> Right (IR.fresh (if x == "" || x == "_" then "x" else x) n)
@@ -107,12 +107,12 @@ fieldTyOr len t k Nothing = apartIn len k (Value.behavior t)
 
 keptOf : Int
        -> List String
-       -> List (Pair String (Maybe Value.Ty))
+       -> List (String, Maybe Value.Ty)
        -> List String
 keptOf len acc [] = List.reverse acc
-keptOf len acc (MkPair k (Just ty) :: rest) =
+keptOf len acc ((k, Just ty) :: rest) =
   keptOf len (if isType len ty then acc else k :: acc) rest
-keptOf len acc (MkPair k Nothing :: rest) = Nil
+keptOf len acc ((k, Nothing) :: rest) = Nil
 
 keysIn : Value.Behavior -> List String
 keysIn (LikeRecord level capture fieldTypes) = Array.toList fieldTypes.keys
@@ -127,7 +127,7 @@ shapeWith len t fs =
     len
     Nil
     (List.map
-       (\k -> MkPair k (fieldTyOr len t k (Value.projTyWith t fs k)))
+       (\k -> (k, fieldTyOr len t k (Value.projTyWith t fs k)))
        (keysIn (Value.behavior t)))
 
 shapeOfTy : Int -> Value.Ty -> Value.V -> List String
@@ -154,9 +154,9 @@ argTysOf vs tag = case Dict.lookup vs tag of
 
 type Bound = { c : Ctx, vars : List String }
 
-bindArmVars : Bound -> List (Pair String Value.Ty) -> M Bound
+bindArmVars : Bound -> List (String, Value.Ty) -> M Bound
 bindArmVars acc [] = pure { c = acc.c, vars = List.reverse acc.vars }
-bindArmVars acc (MkPair x aty :: rest) =
+bindArmVars acc ((x, aty) :: rest) =
   if isType acc.c.len aty
   then bindArmVars { c = extend acc.c Nothing aty, vars = acc.vars } rest
   else do
@@ -176,16 +176,16 @@ armBind c vs tag xs =
 type Judgments =
   { checkDefinition : Ctx -> Syntax.Tm -> Value.Ty -> Value.V -> M IR.Expr
   , check : Ctx -> Syntax.Tm -> Value.Ty -> M IR.Expr
-  , infer : Ctx -> Syntax.Tm -> M (Pair IR.Expr Value.Ty)
+  , infer : Ctx -> Syntax.Tm -> M (IR.Expr, Value.Ty)
   }
 
 armOf : Judgments
       -> Ctx
       -> Params.Variants (Params.Thunk Value.Ty)
       -> Value.Ty
-      -> Pair String (Pair (Array String) Syntax.Tm)
+      -> (String, (Array String, Syntax.Tm))
       -> M IR.Arm
-armOf r c vs ty (MkPair tag (MkPair xs body)) = do
+armOf r c vs ty (tag, (xs, body)) = do
   b0 <- armBind c vs tag (Array.toList xs)
   b <- r.check b0.c body ty
   pure (MkArm tag b0.vars b)
@@ -193,85 +193,81 @@ armOf r c vs ty (MkPair tag (MkPair xs body)) = do
 armsTy : Judgments
        -> Ctx
        -> Params.Variants (Params.Thunk Value.Ty)
-       -> List (Pair String (Pair (Array String) Syntax.Tm))
+       -> List (String, (Array String, Syntax.Tm))
        -> M Value.Ty
 armsTy r c vs [] = failWith "this needs an expected type"
-armsTy r c vs (MkPair tag (MkPair xs body) :: tail) = do
+armsTy r c vs ((tag, (xs, body)) :: tail) = do
   b0 <- armBind c vs tag (Array.toList xs)
   m <- tryM (r.infer b0.c body)
   case m of
-    Just (MkPair _ ty) -> pure ty
+    Just (_, ty) -> pure ty
     Nothing -> armsTy r c vs tail
 
 instance instanceMonadM : Monad M
 instanceMonadM = { pure = pure, bind = bind }
 
-lamParts : Syntax.Abs Syntax.Tm -> Pair (Pair String Bool) Syntax.Tm
-lamParts (MkAbs n b) = MkPair (MkPair n True) b
-lamParts (AbsConst b) = MkPair (MkPair "_" False) b
+lamParts : Syntax.Abs Syntax.Tm -> ((String, Bool), Syntax.Tm)
+lamParts (MkAbs n b) = ((n, True), b)
+lamParts (AbsConst b) = (("_", False), b)
 
-infer : Judgments -> Ctx -> Syntax.Tm -> M (Pair IR.Expr Value.Ty)
+infer : Judgments -> Ctx -> Syntax.Tm -> M (IR.Expr, Value.Ty)
 infer r c (SLocal i) = case List.index c.locals i of
   Just l -> case l.ir of
-    Just x -> pure (MkPair x l.ty)
+    Just x -> pure (x, l.ty)
     Nothing -> failWith "a type used as a value"
   Nothing -> failWith "an unbound local"
 infer r c (SGlobal x) = case Globals.lookupEntry c.globals x of
   Just e ->
     if isType 0 e.type_ then failWith ("the type " ^ x ^ " used as a value")
-    else pure (MkPair (EGlobal x) e.type_)
+    else pure (EGlobal x, e.type_)
   Nothing -> failWith ("no global " ^ x)
 infer r c (SApp f a) = do
   pf <- r.infer c f
   case pf of
-    MkPair f' fty -> case Value.behavior fty of
+    (f', fty) -> case Value.behavior fty of
       LikeFunction level dom cod implicit ->
         if isType c.len dom
         then pure
-            (MkPair f' (Value.nom (Value.appClo cod (\u -> evalIn c a))))
+            (f', Value.nom (Value.appClo cod (\u -> evalIn c a)))
         else do
           a' <- r.check c a dom
           pure
-              (MkPair
-                 (EApp f' [a'])
-                 (Value.nom (Value.appClo cod (\u -> evalIn c a))))
+              (EApp f' [a'], Value.nom (Value.appClo cod (\u -> evalIn c a)))
       _ -> failWith "applying something that is not a function"
 infer r c (SProj e l) = do
   pe <- r.infer c e
   case pe of
-    MkPair e' ety -> do
+    (e', ety) -> do
       fty <- projTyIn c.len ety (evalIn c e) l
       pure
-          (MkPair
-             (EProj e' l (shapeOfTy c.len ety (evalIn c e)) (fieldTyOf fty))
-             fty)
+          (EProj e' l (shapeOfTy c.len ety (evalIn c e)) (fieldTyOf fty), fty)
 infer r c (SLam ty abs) = do
   t' <- r.check c (SLam ty abs) (Value.nom (Eval.evalTy c.globals N ty c.env))
-  pure (MkPair t' (Value.nom (Eval.evalTy c.globals N ty c.env)))
+  pure (t', Value.nom (Eval.evalTy c.globals N ty c.env))
 infer r c (SIs t2) = r.infer c t2
 infer r c (SRec t2) = r.infer c t2
 infer r c (SFix ty abs) = do
   t' <- r.check c (SFix ty abs) (Value.nom (Eval.evalTy c.globals N ty c.env))
-  pure (MkPair t' (Value.nom (Eval.evalTy c.globals N ty c.env)))
+  pure (t', Value.nom (Eval.evalTy c.globals N ty c.env))
 infer r c (SImplicit _ t2) = r.infer c t2
-infer r c (SLitInt i) = pure (MkPair (EInt i) VPrimInt)
-infer r c (SLitFloat x) = pure (MkPair (EFloat x) VPrimFloat)
-infer r c (SLitString s) = pure (MkPair (EStr s) VPrimString)
+infer r c (SLitInt i) = pure (EInt i, VPrimInt)
+infer r c (SLitFloat x) = pure (EFloat x, VPrimFloat)
+infer r c (SLitString s) = pure (EStr s, VPrimString)
 -- bytes are of the prelude's `Bytes`, as a literal is elaborated
 infer r c (SLitBytes s) =
   pure
-    (MkPair
-       (EBytes s)
-       (Value.nom
-          (Eval.evalTy c.globals N (SDecode (SGlobal "prelude.Bytes")) c.env)))
+    ( EBytes s
+    , (Value.nom
+         (Eval.evalTy c.globals N (SDecode (SGlobal "prelude.Bytes")) c.env))
+    )
 -- a rune is, where it runs, the `Int32` of its code point
-infer r c (SLitRune n) = pure (MkPair (EFixed I32 n) VPrimRune)
-infer r c (SLitFixed w n) = pure (MkPair (EFixed w n) (VFixed w))
-infer r c (SLitFloat32 x) = pure (MkPair (EFloat32 x) (VFixed F32))
+infer r c (SLitRune n) = pure (EFixed I32 n, VPrimRune)
+infer r c (SLitFixed w n) = pure (EFixed w n, VFixed w)
+infer r c (SLitFloat32 x) = pure (EFloat32 x, VFixed F32)
 infer r c (SMatch scrut cases) = do
   ps <- r.infer c scrut
   case ps of
-    MkPair s' sty -> do
+    (s', sty) -> do
       vs <- matchVariants sty
       ty <- armsTy r c vs (Dict.toList cases)
       arms <-
@@ -279,13 +275,13 @@ infer r c (SMatch scrut cases) = do
           (mo := instanceMonadM)
           (\p -> armOf r c vs ty p)
           (Dict.toList cases)
-      pure (MkPair (EMatch s' arms) ty)
+      pure (EMatch s' arms, ty)
 infer r c t = failWith "this needs an expected type"
 
 checkLam : Judgments -> Ctx -> Syntax.Abs Syntax.Tm -> Value.Ty -> M IR.Expr
 checkLam r c abs ty = case Value.behavior ty of
   LikeFunction level dom cod implicit -> case lamParts abs of
-    MkPair (MkPair hint bound) body ->
+    ((hint, bound), body) ->
       if isType c.len dom
       then r.check
           (if bound then extend c Nothing dom else c)
@@ -303,27 +299,27 @@ checkLam r c abs ty = case Value.behavior ty of
 
 checkTagArg : Judgments
             -> Ctx
-            -> Pair Syntax.Tm Value.Ty
-            -> M (Maybe (Pair IR.Expr IR.FieldTy))
-checkTagArg r c (MkPair a aty) =
+            -> (Syntax.Tm, Value.Ty)
+            -> M (Maybe (IR.Expr, IR.FieldTy))
+checkTagArg r c (a, aty) =
   if isType c.len aty then pure Nothing
   else do
     a' <- r.check c a aty
-    pure (Just (MkPair a' (fieldTyOf aty)))
+    pure (Just (a', fieldTyOf aty))
 
 type RecAcc =
-  { vs : List Value.V, out : List (Pair String IR.Expr), tys : List IR.FieldTy }
+  { vs : List Value.V, out : List (String, IR.Expr), tys : List IR.FieldTy }
 
 checkFields : Judgments
             -> Ctx
             -> Value.Locals Value.V
             -> Dict.Dict (Value.Locals Value.V -> Value.Field)
             -> RecAcc
-            -> List (Pair String Syntax.Tm)
+            -> List (String, Syntax.Tm)
             -> M IR.Expr
 checkFields r c capture fieldTypes acc [] =
   pure (ERecord (List.reverse acc.out) (List.reverse acc.tys))
-checkFields r c capture fieldTypes acc (MkPair l fe :: tail) = case Value.typeForProjection
+checkFields r c capture fieldTypes acc ((l, fe) :: tail) = case Value.typeForProjection
     capture
     fieldTypes
     l
@@ -348,7 +344,7 @@ checkFields r c capture fieldTypes acc (MkPair l fe :: tail) = case Value.typeFo
           capture
           fieldTypes
           { vs = evalIn c fe :: acc.vs
-          , out = MkPair l fe' :: acc.out
+          , out = (l, fe') :: acc.out
           , tys = fieldTyOf fty :: acc.tys
           }
           tail
@@ -394,7 +390,7 @@ check r c (SCons d) ty = case Value.behavior ty of
 check r c (SMatch scrut cases) ty = do
   ps <- r.infer c scrut
   case ps of
-    MkPair s' sty -> do
+    (s', sty) -> do
       vs <- matchVariants sty
       arms <-
         traverse
@@ -408,27 +404,27 @@ check r c (SCode _) ty = failWith "a type in a value position"
 check r c t ty = do
   pt <- r.infer c t
   case pt of
-    MkPair t' _ -> pure t'
+    (t', _) -> pure t'
 
 checkDefinitionField : Judgments
                      -> Ctx
                      -> Value.Ty
                      -> Value.V
                      -> Maybe (Dict.Dict (Value.Ev Value.V))
-                     -> Pair String Syntax.Tm
-                     -> M (Maybe (Pair (Pair String IR.Expr) IR.FieldTy))
-checkDefinitionField r c ty v fs (MkPair l fe) = do
+                     -> (String, Syntax.Tm)
+                     -> M (Maybe ((String, IR.Expr), IR.FieldTy))
+checkDefinitionField r c ty v fs (l, fe) = do
   fty <- projTyInWith c.len ty fs l
   if isType c.len fty then pure Nothing
   else do
     e <- r.checkDefinition c fe fty (Value.nom (projWith fs v l))
-    pure (Just (MkPair (MkPair l e) (fieldTyOf fty)))
+    pure (Just ((l, e), fieldTyOf fty))
 
 checkDefinitionFields : Judgments
                       -> Ctx
                       -> Value.Ty
                       -> Value.V
-                      -> List (Pair String Syntax.Tm)
+                      -> List (String, Syntax.Tm)
                       -> Maybe (Dict.Dict (Value.Ev Value.V))
                       -> M IR.Expr
 checkDefinitionFields r c ty v ps fs = do
@@ -450,7 +446,7 @@ checkDefinition : Judgments
                 -> M IR.Expr
 checkDefinition r c t@(SLam _ abs) ty v = case Value.behavior ty of
   LikeFunction level dom cod implicit -> case lamParts abs of
-    MkPair (MkPair hint bound) body ->
+    ((hint, bound), body) ->
       if isType c.len dom
       then r.checkDefinition
           (if bound then extend c Nothing dom else c)
@@ -494,11 +490,11 @@ definition g key e =
 
 type Erased = { defs : List IR.Def, errors : List String, supply : Int }
 
-eraseOne : Globals.Globals -> Erased -> Pair String Globals.Entry -> Erased
-eraseOne g acc (MkPair key e) =
+eraseOne : Globals.Globals -> Erased -> (String, Globals.Entry) -> Erased
+eraseOne g acc (key, e) =
   if isType 0 e.type_ then acc
   else case definition g key e acc.supply of
-    Right (MkPair body n) ->
+    Right (body, n) ->
       { acc | defs = IR.mkDef key key body :: acc.defs, supply = n }
     Left err -> { acc | errors = (key ^ ": " ^ err) :: acc.errors }
 

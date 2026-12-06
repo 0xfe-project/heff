@@ -186,12 +186,12 @@ addedSaid n ts =
        ])
 
 -- (a todo of this title added; none, where the title is empty)
-titled : Todos -> String -> Pair Todos HTTP.Response
-titled ts "" = MkPair ts (HTTP.plain 400 "a title wanted\n")
-titled ts t = MkPair (added [t] ts) (addedSaid 1 (added [t] ts))
+titled : Todos -> String -> (Todos, HTTP.Response)
+titled ts "" = (ts, HTTP.plain 400 "a title wanted\n")
+titled ts t = (added [t] ts, addedSaid 1 (added [t] ts))
 
 -- | `POST /todos`: the body a new todo
-posted : Todos -> HTTP.ServerRequest -> Pair Todos HTTP.Response
+posted : Todos -> HTTP.ServerRequest -> (Todos, HTTP.Response)
 posted ts r = titled ts (String.trim (Bytes.asString r.body))
 ```
 
@@ -216,18 +216,18 @@ finishedAt n (t :: ts) = t :: finishedAt (n - 1) ts
 -- (the `n`th todo finished, a `done` event; or none there)
 -- | >>> (snd (finished 7 { list = [], news = [], streams = OrdMap.empty } Nothing)).status
 -- | 404
-finished : Int -> Todos -> Maybe Todo -> Pair Todos HTTP.Response
+finished : Int -> Todos -> Maybe Todo -> (Todos, HTTP.Response)
 finished n ts (Just t) =
-  MkPair
-    { ts
+  ( { ts
     | list = finishedAt n ts.list
     , news = ts.news ++ [SSE.event [Event "done", Data t.title]]
     }
-    (HTTP.plain 200 ("done: " ^ t.title ^ "\n"))
-finished n ts Nothing = MkPair ts (HTTP.plain 404 "no such todo\n")
+  , HTTP.plain 200 ("done: " ^ t.title ^ "\n")
+  )
+finished n ts Nothing = (ts, HTTP.plain 404 "no such todo\n")
 
 -- | `POST /todos/N/done`: the `N`th todo finished
-done : Todos -> HTTP.ServerRequest -> Int -> Pair Todos HTTP.Response
+done : Todos -> HTTP.ServerRequest -> Int -> (Todos, HTTP.Response)
 done ts r n = finished n ts (todoAt n ts.list)
 ```
 
@@ -241,7 +241,7 @@ as in [the chapter on tests](3724936e-1000-42d1-a355-8b246bb8a901).
 told : {f : HFunctor}
      -> {{bc : BOC.boc <: f}}
      -> List Bytes
-     -> List (Pair Int (BocServer.Sender Bytes))
+     -> List (Int, BocServer.Sender Bytes)
      -> Co f Unit
 told news streams = do
   for b in news do
@@ -252,8 +252,8 @@ told news streams = do
 settled : {f : HFunctor}
         -> {{bc : BOC.boc <: f}}
         -> Todos
-        -> Pair Todos (Co f Unit)
-settled ts = MkPair { ts | news = [] } (told ts.news (OrdMap.toList ts.streams))
+        -> (Todos, Co f Unit)
+settled ts = ({ ts | news = [] }, told ts.news (OrdMap.toList ts.streams))
 
 -- | the todos, as the routes keep them: once a batch has changed them,
 -- | their news told
@@ -284,7 +284,7 @@ fetched : {e : HFunctor}
         -> Co e (Either HTTP.HttpError HTTP.Response)
 fetched url =
   HTTP.send
-    { url = url, headers = [MkPair "Accept" "text/plain"], timeout = 5000 }
+    { url = url, headers = [("Accept", "text/plain")], timeout = 5000 }
 
 -- (the titles a response gives, a line each; or why it gives none)
 titlesOf : Either HTTP.HttpError HTTP.Response -> Either String (List String)

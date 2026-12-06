@@ -269,7 +269,7 @@ data FieldSet e = SetField String Params.Span e | BadFieldSet e
 
 -- | `x.y = e` in an update, `{ r | x.y = e }`: the path of fields (one,
 -- | at least), each where it is, and the value
-data UpdateSet e = SetPath (List (Pair String Params.Span)) e
+data UpdateSet e = SetPath (List (String, Params.Span)) e
 
 -- | `C A B`, an alternative of a sum type: the tag, where it is, the
 -- | types of its arguments
@@ -724,7 +724,7 @@ type Jump = { head : Expr, vars : List String, unit : Bool, depth : Int }
 type DoCx =
   { names : DoNames
   , muts : List String
-  , loop : Maybe (Pair Jump Jump)
+  , loop : Maybe (Jump, Jump)
   , sp : Params.Span
   , depth : Int
   , giving : Maybe Bool
@@ -765,15 +765,14 @@ typeOfE sp x = app (At (EVar "prelude.typeOf") sp) [At (EVar x) sp]
 
 -- (the variables as parameters, each of its variable's type where the
 -- function is defined, or a `Unit`)
-varParams : Params.Span -> Bool -> List String -> List (Pair Pat Expr)
-varParams sp True [] = [MkPair (At (PatVar "_") sp) (unitTypeE sp)]
-varParams sp unit vars =
-  List.map (\x -> MkPair (At (PatVar x) sp) (typeOfE sp x)) vars
+varParams : Params.Span -> Bool -> List String -> List (Pat, Expr)
+varParams sp True [] = [(At (PatVar "_") sp, unitTypeE sp)]
+varParams sp unit vars = List.map (\x -> (At (PatVar x) sp, typeOfE sp x)) vars
 
 -- | `f ps = body`, a local definition, of the type `ty` it gives
 localFunOf : String
            -> Params.Span
-           -> List (Pair Pat Expr)
+           -> List (Pat, Expr)
            -> Expr
            -> Expr
            -> Decl
@@ -788,7 +787,7 @@ localFunOf f sp ps ty body =
     sp
 
 -- | ... its type to be found but for the number of its parameters
-localFun : String -> Params.Span -> List (Pair Pat Expr) -> Expr -> Decl
+localFun : String -> Params.Span -> List (Pat, Expr) -> Expr -> Decl
 localFun f sp ps body = localFunOf f sp ps (holeE sp) body
 
 -- | `let x = v in body`
@@ -890,17 +889,17 @@ firstMut cx xs = List.find (\x -> isMut cx x) xs
 -- The expressions a statement holds, gone through in the order they are
 -- written (and run)
 
-type Accumulating s a = s -> Pair s a
+type Accumulating s a = s -> (s, a)
 
 bind : {s a b : Type}
      -> Accumulating s a
      -> (a -> Accumulating s b)
      -> Accumulating s b
 bind m f = \st -> case m st of
-  MkPair st1 x -> f x st1
+  (st1, x) -> f x st1
 
 pure : {s a : Type} -> a -> Accumulating s a
-pure x = \st -> MkPair st x
+pure x = \st -> (st, x)
 
 instance instanceMonadAccumulating : {s : Type} -> Monad (Accumulating s)
 instanceMonadAccumulating = { pure = pure, bind = bind }
@@ -1106,7 +1105,7 @@ hasNest (At (ELazy _) _) = False
 hasNest (At (EDo _) _) = False
 hasNest (At (ETry _) _) = False
 hasNest (At (EWith _ _ _ _) _) = False
-hasNest e = fst (childrenAcc (\c b -> MkPair (b || hasNest c) c) e False)
+hasNest e = fst (childrenAcc (\c b -> (b || hasNest c, c)) e False)
 
 -- What a closure may not do: in a lambda's body, `(<- c)`, `return`,
 -- `break` and `continue` (not of a `do` block of its own); in a lambda,
@@ -1223,7 +1222,7 @@ guardE g e = mapChildren (guardE g) e
 -- statement's are bound before it, in the order they are written (each
 -- a name and the action, the last first)
 
-type Bound = List (Pair String Expr)
+type Bound = List (String, Expr)
 
 -- | `binds`, each around the next, `inner` innermost
 wrapBinds : DoCx -> Bound -> Expr -> Expr
@@ -1237,7 +1236,7 @@ wrapBinds cx binds inner =
 -- | (by `lift`), then `pure` of it
 asAction : (Expr -> Accumulating Bound Expr) -> DoCx -> Expr -> Expr
 asAction lift cx b = case lift b Nil of
-  MkPair bs b' -> wrapBinds cx bs (pureOf cx (Params.spanOf b') b')
+  (bs, b') -> wrapBinds cx bs (pureOf cx (Params.spanOf b') b')
 
 altHasNest : Params.Spanned (Alt Expr Expr) -> Bool
 altHasNest (At (MkAlt _ _ b) _) = hasNest b
@@ -1249,7 +1248,7 @@ altBy f (At (MkAlt p c b) sp) = At (MkAlt p c (f b)) sp
 
 boundBefore : Params.Span -> Expr -> Accumulating Bound Expr
 boundBefore sp c = \acc ->
-    MkPair (MkPair (madeName "v" sp) c :: acc) (At (EVar (madeName "v" sp)) sp)
+    (((madeName "v" sp, c) :: acc), At (EVar (madeName "v" sp)) sp)
 
 -- | an expression's `(<- c)` lifted out of it, the guard said for its
 -- | lambdas and `do` blocks of their own: what to bind before it, and it
@@ -1294,7 +1293,7 @@ liftE l e = childrenAcc (liftE l) e
 -- | `k` of the expression, its `(<- c)` bound before
 hoist : DoCx -> Expr -> (Expr -> Expr) -> Expr
 hoist cx e k = case liftE lift e Nil of
-  MkPair bs e' -> wrapBinds cx bs (k e')
+  (bs, e') -> wrapBinds cx bs (k e')
   where
   lift : Lift
   lift = { cx = cx, guard = { muts = cx.muts, inLam = False } }
@@ -1403,7 +1402,7 @@ withLoop : DoCx -> Jump -> Jump -> DoCx
 withLoop cx cont brk =
   { names = cx.names
   , muts = cx.muts
-  , loop = Just (MkPair cont brk)
+  , loop = Just (cont, brk)
   , sp = cx.sp
   , depth = cx.depth
   , giving = cx.giving
@@ -1437,12 +1436,12 @@ jumpTo cx sp [] (Just j) what = jumpCall cx sp j
 jumpTo cx sp [] Nothing what =
   badE sp (what ^ " is in a loop only: `while c do ...`, `for x in e do ...`")
 
-continueOf : Maybe (Pair Jump Jump) -> Maybe Jump
-continueOf (Just (MkPair c b)) = Just c
+continueOf : Maybe (Jump, Jump) -> Maybe Jump
+continueOf (Just (c, b)) = Just c
 continueOf Nothing = Nothing
 
-breakOf : Maybe (Pair Jump Jump) -> Maybe Jump
-breakOf (Just (MkPair c b)) = Just b
+breakOf : Maybe (Jump, Jump) -> Maybe Jump
+breakOf (Just (c, b)) = Just b
 breakOf Nothing = Nothing
 
 -- | an arm of an `if` or a `case` of statements: its pattern, and its
@@ -1514,13 +1513,13 @@ armOn t cx rest end a =
 hasReturn : Expr -> Bool
 hasReturn (At (EReturn _) _) = True
 hasReturn (At (ELam _ _) _) = False
-hasReturn e = fst (childrenAcc (\c b -> MkPair (b || hasReturn c) c) e False)
+hasReturn e = fst (childrenAcc (\c b -> (b || hasReturn c, c)) e False)
 
 -- (... statements)
 stmtsReturn : List (Params.Spanned (Stmt Expr)) -> Bool
 stmtsReturn ss =
   List.any
-    (\st -> fst (stmtAcc (\c b -> MkPair (b || hasReturn c) c) st False))
+    (\st -> fst (stmtAcc (\c b -> (b || hasReturn c, c)) st False))
     ss
 
 -- (whether statements may leave other than at their end: by `break` or
@@ -1533,12 +1532,12 @@ jumpE (At (EReturn _) _) = True
 jumpE (At (ELam _ _) _) = False
 jumpE (At (EWhile c body) _) = hasReturn c || stmtsReturn body
 jumpE (At (EFor _ c body) _) = hasReturn c || stmtsReturn body
-jumpE e = fst (childrenAcc (\c b -> MkPair (b || jumpE c) c) e False)
+jumpE e = fst (childrenAcc (\c b -> (b || jumpE c, c)) e False)
 
 stmtsJump : List (Params.Spanned (Stmt Expr)) -> Bool
 stmtsJump ss =
   List.any
-    (\st -> fst (stmtAcc (\c b -> MkPair (b || jumpE c) c) st False))
+    (\st -> fst (stmtAcc (\c b -> (b || jumpE c, c)) st False))
     ss
 
 -- (each arm reaches its end, and leaves nowhere else)
@@ -1724,7 +1723,7 @@ givingLoop : DoT
            -> Params.Span
            -> Bool
            -> Expr
-           -> List (Pair Pat Expr)
+           -> List (Pat, Expr)
            -> (Jump -> Expr)
            -> List (Params.Spanned (Stmt Expr))
            -> End
@@ -1899,11 +1898,9 @@ forT t cx sp p coll body rest end =
       (var "loop")
       (app it [At (EProject "start") sp, var "coll"]
        :: varArgs sp False cx.muts)
-  params : List (Pair Pat Expr)
+  params : List (Pat, Expr)
   params =
-    MkPair
-      (At (PatVar (madeName "cursor" sp)) sp)
-      (app it [At (EProject "Cursor") sp])
+    (At (PatVar (madeName "cursor" sp)) sp, app it [At (EProject "Cursor") sp])
     :: varParams sp False cx.muts
   -- (a turn, of the statements `inner`: the cursor's next element and
   -- the body, else where the loop ends, `endJ`)
@@ -2460,19 +2457,19 @@ listOfE sp xs =
 assignedIn : List (Params.Spanned (Stmt Expr)) -> List String
 assignedIn ss =
   List.foldl
-    (\acc st -> fst (stmtAcc (\c a -> MkPair (assignsOf c a) c) st acc))
+    (\acc st -> fst (stmtAcc (\c a -> (assignsOf c a, c)) st acc))
     Nil
     ss
   where
   assignsOf : Expr -> List String -> List String
   assignsOf (At (EAssign x _ v) _) acc = assignsOf v (x :: acc)
-  assignsOf e acc = fst (childrenAcc (\c a -> MkPair (assignsOf c a) c) e acc)
+  assignsOf e acc = fst (childrenAcc (\c a -> (assignsOf c a, c)) e acc)
 
 -- | whether the expression names `x`: a variable of that name anywhere
 -- | in it, bound again inside it or not
 mentions : String -> Expr -> Bool
 mentions x (At (EVar y) _) = x == y
-mentions x e = fst (childrenAcc (\c b -> MkPair (b || mentions x c) c) e False)
+mentions x e = fst (childrenAcc (\c b -> (b || mentions x c, c)) e False)
 
 -- (each `_` in it named, by where it is: so that what it matches is
 -- given back where the pattern is built again)
@@ -2940,24 +2937,24 @@ type Maker =
 -- (the bytes written whole so far, `run`, among the parts, the last
 -- first)
 partsWith : Maker
-          -> Maybe (Pair String Params.Span)
+          -> Maybe (String, Params.Span)
           -> List Checkable
           -> List Checkable
 partsWith m Nothing acc = acc
-partsWith m (Just (MkPair s sp)) acc = m.run s sp :: acc
+partsWith m (Just (s, sp)) acc = m.run s sp :: acc
 
-runWith : Maybe (Pair String Params.Span)
+runWith : Maybe (String, Params.Span)
         -> String
         -> Params.Span
-        -> Maybe (Pair String Params.Span)
-runWith Nothing s sp = Just (MkPair s sp)
-runWith (Just (MkPair s0 sp0)) s sp = Just (MkPair (s0 ^ s) (spanning sp0 sp))
+        -> Maybe (String, Params.Span)
+runWith Nothing s sp = Just (s, sp)
+runWith (Just (s0, sp0)) s sp = Just (s0 ^ s, spanning sp0 sp)
 
 -- (the parts of the segments, the last first: those written whole one
 -- after another together, `run` those so far)
 binaryParts : Maker
             -> List (Params.Spanned (Segment Expr))
-            -> Maybe (Pair String Params.Span)
+            -> Maybe (String, Params.Span)
             -> List Checkable
             -> List Checkable
 binaryParts m [] run acc = partsWith m run acc
