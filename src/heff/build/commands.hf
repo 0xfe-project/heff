@@ -589,8 +589,6 @@ custodied : List Emit.Provider -> RuntimeC -> String -> String
 custodied provs rt c =
   if List.any saysCustody provs then c ^ "\n" ^ rt.custody else c
 
--- | a part for fuel or custodians only where needed, so that a program
--- | with neither is as it would be with no fuel nor custodians at all
 runtimeOf : Bool -> List Emit.Provider -> RuntimeC -> String
 runtimeOf fuel provs rt =
   custodied
@@ -631,21 +629,44 @@ keptOnDisk path p =
   if p.sure then bind (Files.pathStatus path) (\r -> pure (asKept p.memo r))
   else pure False
 
-type Written = { changed : Bool, memos : List EmitC.PartMemo }
+type Written =
+  { changed : Bool
+  , memos : List EmitC.PartMemo
+  , files : List BackCache.PartFile
+  }
 
 leftAs : Maybe EmitC.PartMemo -> Written -> Written
-leftAs (Just m) w = { changed = w.changed, memos = m :: w.memos }
+leftAs (Just m) w =
+  { changed = w.changed
+  , memos = m :: w.memos
+  , files = { name = m.name, bytes = m.bytes, modified = m.modified } :: w.files
+  }
 leftAs Nothing w = w
+
+neverOnDisk : Int
+neverOnDisk = 0 - 1
+
+fileWritten : String -> Either FileError Status -> Written -> Written
+fileWritten name (Right st) w =
+  { w
+  | files = { name = name, bytes = st.size, modified = st.modified } :: w.files
+  }
+fileWritten name (Left _) w =
+  { w
+  | files =
+      { name = name, bytes = neverOnDisk, modified = neverOnDisk } :: w.files
+  }
 
 memoWritten : Maybe EmitC.PartMemo
             -> Either FileError Status
             -> Written
             -> Written
 memoWritten (Just m) (Right st) w =
-  { changed = True
+  { w
+  | changed = True
   , memos = EmitC.writtenAs st.size st.modified m :: w.memos
   }
-memoWritten (Just m) (Left _) w = { changed = True, memos = w.memos }
+memoWritten (Just m) (Left _) w = { w | changed = True }
 memoWritten Nothing st w = w
 
 writePart : {e : HFunctor}
@@ -659,7 +680,9 @@ writePart path p text w = do
   was <- Files.readFile path
   ok <- writeChanged path text was
   st <- Files.pathStatus path
-  pure (if ok then Just (memoWritten p.memo st w) else Nothing)
+  pure
+      (if ok then Just (fileWritten p.name st (memoWritten p.memo st w))
+       else Nothing)
 
 writePartsFrom : {e : HFunctor}
                -> {{io : stdio <: e}}
@@ -680,7 +703,6 @@ writePartsFrom dir w (MkPair p text :: rest) = do
       Just more -> writePartsFrom dir more rest
       Nothing -> pure Nothing
 
--- what is no part of the program is removed, so that it is not built
 removeStale : {e : HFunctor}
             -> {{io : stdio <: e}}
             -> {{sys : process <: e}}
@@ -718,7 +740,8 @@ writeParts dir done (MkPair parts errors) = do
            (\(p : Pair EmitC.PartPlan (Unit -> String)) -> (fst p).name)
            parts)
         (fromMaybe Nil names)
-    written <- writePartsFrom dir { changed = False, memos = Nil } parts
+    written <-
+      writePartsFrom dir { changed = False, memos = Nil, files = Nil } parts
     case written of
       Just w -> done w
       Nothing -> do
@@ -739,7 +762,6 @@ backDirOf ps = Load.under ps (Load.under ps ps.root ".heff") BackCache.backDir
 backPath : Load.Paths -> String -> String
 backPath ps m = Load.under ps (backDirOf ps) (m ^ ".hb")
 
--- written beside it, then moved in its place: whole, or not at all
 writeWhole : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> String
@@ -781,9 +803,6 @@ selfFrom ps b (Just kept) = case keptId b (String.indexOf kept "\n" 0) kept of
   Nothing -> selfFrom ps b Nothing
 selfFrom ps b Nothing = selfKept ps b (Cache.strHash b)
 
--- | hashing the executable would take long each time, so a copy of it
--- | is kept beside the cache, its hash first: an executable the same as
--- | the copy has its hash
 selfHash : {e : HFunctor}
          -> {{sys : process <: e}}
          -> {{disk : filesystem <: e}}
@@ -849,15 +868,28 @@ stampPath ps st real =
 -- written again in that tick, its bytes as many and its time as the memo
 -- says (where the clock counts seconds), as git takes a file of its
 -- index's tick for one that may have changed
-believed : Either FileError Status
-         -> OrdMap.OrdMap String EmitC.PartMemo
-         -> OrdMap.OrdMap String EmitC.PartMemo
-believed (Right kept) ms =
-  OrdMap.fromList
-    (List.keepIf
-       (\(p : Pair String EmitC.PartMemo) -> (snd p).modified < kept.modified)
-       (OrdMap.toList ms))
-believed (Left _) ms = OrdMap.empty
+believed : Either FileError Status -> BackCache.Stamp -> BackCache.Stamp
+believed (Right kept) s =
+  { program =
+      if List.all
+           (\(f : BackCache.PartFile) -> f.modified < kept.modified)
+           s.files
+      then s.program
+      else ""
+  , files = s.files
+  , memos =
+      List.keepIf
+        (\(m : EmitC.PartMemo) -> m.modified < kept.modified)
+        s.memos
+  }
+believed (Left _) s = BackCache.noStamp
+
+memosOf : BackCache.Stamp -> OrdMap.OrdMap String EmitC.PartMemo
+memosOf s =
+  List.foldl
+    (\m (p : EmitC.PartMemo) -> OrdMap.insert m p.name p)
+    OrdMap.empty
+    s.memos
 
 stampRead : {e : HFunctor}
           -> {{disk : filesystem <: e}}
@@ -865,12 +897,12 @@ stampRead : {e : HFunctor}
           -> String
           -> Path.Style
           -> Either FileError Path.Path
-          -> Co e (OrdMap.OrdMap String EmitC.PartMemo)
+          -> Co e BackCache.Stamp
 stampRead ps id st (Right real) = do
   t <- Files.readFile (stampPath ps st real)
   kept <- Files.pathStatus (stampPath ps st real)
   pure (believed kept (BackCache.readStamp id (fromMaybe "" t)))
-stampRead ps id st (Left _) = pure OrdMap.empty
+stampRead ps id st (Left _) = pure BackCache.noStamp
 
 stampOf : {e : HFunctor}
         -> {{sys : process <: e}}
@@ -878,9 +910,9 @@ stampOf : {e : HFunctor}
         -> Load.Paths
         -> String
         -> String
-        -> Co e (OrdMap.OrdMap String EmitC.PartMemo)
+        -> Co e BackCache.Stamp
 stampOf ps id dir =
-  if id == "" then pure OrdMap.empty
+  if id == "" then pure BackCache.noStamp
   else do
     st <- styleNow
     bind (Files.realPath dir) (stampRead ps id st)
@@ -889,14 +921,14 @@ stampWrite : {e : HFunctor}
            -> {{disk : filesystem <: e}}
            -> Load.Paths
            -> String
-           -> List EmitC.PartMemo
+           -> BackCache.Stamp
            -> Path.Style
            -> Either FileError Path.Path
            -> Co e Unit
-stampWrite ps id memos st (Right real) = do
-  ok <- writeWhole (stampPath ps st real) (BackCache.stampText id memos)
+stampWrite ps id stamp st (Right real) = do
+  ok <- writeWhole (stampPath ps st real) (BackCache.stampText id stamp)
   pure MkUnit
-stampWrite ps id memos st (Left _) = pure MkUnit
+stampWrite ps id stamp st (Left _) = pure MkUnit
 
 -- kept after every part is written, so that a part left half written
 -- is not taken for written
@@ -906,13 +938,23 @@ stampWritten : {e : HFunctor}
              -> Load.Paths
              -> String
              -> String
+             -> String
              -> Written
              -> Co e Unit
-stampWritten ps id dir w =
-  if w.changed
+stampWritten ps id program dir w =
+  if w.changed || not (program == "")
   then do
     st <- styleNow
-    bind (Files.realPath dir) (stampWrite ps id (List.reverse w.memos) st)
+    bind
+        (Files.realPath dir)
+        (stampWrite
+           ps
+           id
+           { program = program
+           , files = List.reverse w.files
+           , memos = List.reverse w.memos
+           }
+           st)
   else pure MkUnit
 
 keptWritten : {e : HFunctor}
@@ -922,12 +964,13 @@ keptWritten : {e : HFunctor}
             -> BackIn
             -> String
             -> String
+            -> String
             -> List (Pair String String)
             -> OrdMap.OrdMap String BackCache.Back
             -> Co e Unit
             -> EmitC.PartsKept
             -> Co e Unit
-keptWritten bi dir id texts backs done out =
+keptWritten bi dir id program texts backs done out =
   writeParts
     dir
     (\w ->
@@ -946,7 +989,7 @@ keptWritten bi dir id texts backs done out =
                 , jss = Nil
                 , works = out.works
                 })
-         stampWritten bi.paths id dir w
+         stampWritten bi.paths id program dir w
          done)
     (MkPair out.parts out.errors)
 
@@ -962,15 +1005,17 @@ keptWith : {e : HFunctor}
          -> List Emit.Provider
          -> Driver.Runnable
          -> String
+         -> String
          -> List (Pair String String)
          -> OrdMap.OrdMap String BackCache.Back
          -> OrdMap.OrdMap String EmitC.PartMemo
          -> Co e Unit
-keptWith bi dir rt done c available r id texts backs memos =
+keptWith bi dir rt done c available r id program texts backs memos =
   keptWritten
     bi
     dir
     id
+    program
     texts
     backs
     done
@@ -986,6 +1031,39 @@ keptWith bi dir rt done c available r id texts backs memos =
        (BackCache.emitsOf (List.map snd (OrdMap.toList backs)))
        memos)
 
+programOf : BackIn
+          -> RuntimeC
+          -> List Emit.Provider
+          -> Driver.Runnable
+          -> String
+programOf bi rt available r = case OrdMap.lookup bi.hashes r.key of
+  Just rootHash ->
+    Cache.strHash
+      (BackCache.programMadeOf
+         r.key
+         rootHash
+         r.effect
+         bi.fuel
+         (runtimeOf bi.fuel available rt)
+         available)
+  Nothing -> ""
+
+fileStands : BackCache.PartFile -> Either FileError Status -> Bool
+fileStands f (Right st) = st.size == f.bytes && st.modified == f.modified
+fileStands f (Left _) = False
+
+filesStand : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> String
+           -> List BackCache.PartFile
+           -> Co e Bool
+filesStand dir [] = pure True
+filesStand dir (f :: rest) = do
+  st <- styleNow
+  status <- Files.pathStatus (HostPath.join st dir f.name)
+  if fileStands f status then filesStand dir rest else pure False
+
 keptParts : {e : HFunctor}
           -> {{io : stdio <: e}}
           -> {{sys : process <: e}}
@@ -1000,9 +1078,39 @@ keptParts : {e : HFunctor}
           -> Co e Unit
 keptParts bi dir rt done c available r = do
   id <- selfHash bi.paths
-  texts <- if id == "" then pure Nil else readBacks bi.paths ("_" :: bi.modules)
-  memos <- stampOf bi.paths id dir
-  keptWith bi dir rt done c available r id texts (backsOf id texts) memos
+  stamp <- stampOf bi.paths id dir
+  let program = programOf bi rt available r
+  standing <-
+    if program == ""
+       || not (stamp.program == program)
+       || List.null stamp.files
+    then pure False
+    else filesStand dir stamp.files
+  if standing
+  then do
+    names <- Files.readDirectory dir
+    u <-
+      removeStale
+        dir
+        (List.map (\(f : BackCache.PartFile) -> f.name) stamp.files)
+        (fromMaybe Nil names)
+    done
+  else do
+    texts <-
+      if id == "" then pure Nil else readBacks bi.paths ("_" :: bi.modules)
+    keptWith
+        bi
+        dir
+        rt
+        done
+        c
+        available
+        r
+        id
+        program
+        texts
+        (backsOf id texts)
+        (memosOf stamp)
 
 jsKeptWritten : {e : HFunctor}
               -> {{io : stdio <: e}}
@@ -1613,8 +1721,6 @@ type Target =
   , opt : String
   }
 
--- | `-O1`, which zig builds in half the time `-O2` takes: built for the
--- | next change made, not to run their fastest
 buildTarget : Path.Style -> String -> Target
 buildTarget st root =
   { root = root
@@ -1959,8 +2065,6 @@ shipFails why = do
   printErr ("heff: " ^ why)
   exit 1
 
--- what was there is moved aside first, and put back if `fresh` cannot
--- be moved
 shipMoved : {e : HFunctor}
           -> {{io : stdio <: e}}
           -> {{sys : process <: e}}
@@ -1980,8 +2084,6 @@ shipMoved t fresh old to next False = do
   _ <- Files.remove fresh
   shipFails ("cannot put " ^ fresh ^ " in place of " ^ to)
 
--- copied into `home` first, as `.n.new`, then moved to `n`, so that a
--- failure leaves the whole of what was there, not a part of either
 shipOne : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{sys : process <: e}}
@@ -2126,7 +2228,6 @@ placeIn st t next progs = do
       (List.length progs)
   placeAll st t pl (ended pl next) progs
 
--- none put anywhere unless all are built
 buildPrograms : {e : HFunctor}
               -> {{io : stdio <: e}}
               -> {{sys : process <: e}}
@@ -2343,8 +2444,6 @@ isHeffPackage : Maybe String -> Bool
 isHeffPackage (Just text) = heffRead (Project.readPackage text)
 isHeffPackage Nothing = False
 
--- the heff home says it was installed from the checkout, for any heff
--- to take that checkout as heff's own
 sourceSaved : {e : HFunctor}
             -> {{io : stdio <: e}}
             -> {{sys : process <: e}}
