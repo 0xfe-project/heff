@@ -48,7 +48,7 @@ main = do
     with t := total do
       t := t + n
   with t := total do
-    print (showInt t)
+    print (show t)
 ```
 
 A behaviour runs to its end and never waits on the world. What it

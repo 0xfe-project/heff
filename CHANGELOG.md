@@ -13,6 +13,7 @@
 - std.hashtable exports std.hashmap's `Hash` instances: a table of strings or integers needs no `import std.hashmap`.
 - Breaking: string operations live in `string` (`import string as String`): `length`, `slice`, `byteAt`, `runes`, `indexOf`, `split`, `join` (was `joinWith`), `trim` and the rest. The prelude keeps `^`, comparison, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`.
 - Breaking: the prelude has an export list; its helpers are private.
+- Breaking: the prelude's `showInt` and `showFloat` are removed; use `show`.
 - Breaking: `Array.set`, `modify`, `swap` and `removeAt` return `Maybe (Array a)`, `Nothing` out of range. `array.unsafe` has the unchecked versions, which abandon with a message.
 - Breaking: `bytesSized`, `bitsSized`, `utf8Bytes`, `utf16Bytes`, `utf32Bytes`, `Period.addToDate` and `Period.addToTime` return `Maybe`. Unchecked versions are in `bytes.unsafe`, `bits.unsafe`, `rune.unsafe` and `std.period.unsafe`.
 - Breaking: one argument order across the library: subject first, function before it, needle before the list (`String.split s sep`, `List.take xs n`, `Regex.replaceAll r s template`).
