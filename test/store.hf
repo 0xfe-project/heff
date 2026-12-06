@@ -1,0 +1,143 @@
+module test.store
+
+import check
+import co
+import exception
+import heff.build.store as Store
+import std.filesystem
+import std.path as Path
+import string as String
+
+segmentsOf : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> String
+           -> Co e (List String)
+segmentsOf directory = do
+  paths <- readDirectory directory
+  pure
+      (List.sort
+         (List.keepIf
+            (\n -> String.endsWith n ".seg")
+            (List.map Path.basename paths)))
+
+kept : {e : HFunctor}
+     -> {{chk : check <: e}}
+     -> {{disk : filesystem <: e}}
+     -> {{fx : exception FileError <: e}}
+     -> Co e Unit
+kept = do
+  empty <- Store.open "s"
+  nothing <- Store.lookup empty "a"
+  nothing `assertEqual` Nothing
+  let filled = Store.insert (Store.insert empty "a" "alpha") "b" "beta gamma"
+  pending <- Store.lookup filled "a"
+  pending `assertEqual` Just "alpha"
+  flushed <- Store.flush filled
+  after <- Store.lookup flushed "b"
+  after `assertEqual` Just "beta gamma"
+  again <- Store.open "s"
+  a <- Store.lookup again "a"
+  a `assertEqual` Just "alpha"
+  b <- Store.lookup again "b"
+  b `assertEqual` Just "beta gamma"
+  c <- Store.lookup again "c"
+  c `assertEqual` Nothing
+  one <- segmentsOf "s"
+  same <- Store.flush again
+  still <- segmentsOf "s"
+  assert "nothing pending writes no segment" (one == still)
+  later <- Store.flush (Store.insert same "a" "aleph")
+  reopened <- Store.open "s"
+  newest <- Store.lookup reopened "a"
+  newest `assertEqual` Just "aleph"
+  untouched <- Store.lookup reopened "b"
+  untouched `assertEqual` Just "beta gamma"
+
+withoutIndex : {e : HFunctor}
+             -> {{chk : check <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
+             -> Co e Unit
+withoutIndex = do
+  empty <- Store.open "s"
+  first <- Store.flush (Store.insert (Store.insert empty "a" "alpha") "b" "beta")
+  second <- Store.flush (Store.insert first "a" "aleph")
+  remove "s/index"
+  rebuilt <- Store.open "s"
+  a <- Store.lookup rebuilt "a"
+  a `assertEqual` Just "aleph"
+  b <- Store.lookup rebuilt "b"
+  b `assertEqual` Just "beta"
+  third <- Store.flush (Store.insert rebuilt "c" "gimel")
+  index <- readFile "s/index"
+  writeFile "s/index" (String.slice index 0 (String.length index / 2))
+  cut <- Store.open "s"
+  a2 <- Store.lookup cut "a"
+  a2 `assertEqual` Just "aleph"
+  c <- Store.lookup cut "c"
+  c `assertEqual` Just "gimel"
+
+damaged : {e : HFunctor}
+        -> {{chk : check <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
+        -> Co e Unit
+damaged = do
+  empty <- Store.open "s"
+  flushed <- Store.flush (Store.insert (Store.insert empty "a" "alpha") "b" "beta")
+  segments <- segmentsOf "s"
+  case segments of
+    [segment] -> do
+      text <- readFile ("s/" ^ segment)
+      writeFile ("s/" ^ segment) (String.replace text "alpha" "alphA")
+      changed <- Store.open "s"
+      a <- Store.lookup changed "a"
+      a `assertEqual` Nothing
+      b <- Store.lookup changed "b"
+      b `assertEqual` Just "beta"
+      writeFile ("s/" ^ segment) (String.slice text 0 (String.length text - 3))
+      cut <- Store.open "s"
+      a2 <- Store.lookup cut "a"
+      a2 `assertEqual` Just "alpha"
+      b2 <- Store.lookup cut "b"
+      b2 `assertEqual` Nothing
+      remove "s/index"
+      rebuilt <- Store.open "s"
+      a3 <- Store.lookup rebuilt "a"
+      a3 `assertEqual` Just "alpha"
+      b3 <- Store.lookup rebuilt "b"
+      b3 `assertEqual` Nothing
+      remove ("s/" ^ segment)
+      gone <- Store.open "s"
+      a4 <- Store.lookup gone "a"
+      a4 `assertEqual` Nothing
+    _ -> failure ("one segment wanted: " ^ debug segments)
+
+together : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> Co e Unit
+together = do
+  one <- Store.open "s"
+  other <- Store.open "s"
+  first <- Store.flush (Store.insert one "a" "alpha")
+  second <- Store.flush (Store.insert other "b" "beta")
+  both <- Store.open "s"
+  a <- Store.lookup both "a"
+  a `assertEqual` Just "alpha"
+  b <- Store.lookup both "b"
+  b `assertEqual` Just "beta"
+  segments <- segmentsOf "s"
+  List.length segments `assertEqual` 2
+
+store : Test
+store =
+  group
+    "store"
+    [ integration "kept" kept
+    , integration "without-index" withoutIndex
+    , integration "damaged" damaged
+    , integration "together" together
+    ]

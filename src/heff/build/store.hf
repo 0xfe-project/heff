@@ -1,0 +1,312 @@
+module heff.build.store
+
+import bytes as Bytes
+import co
+import exception
+import heff.build.cache as Cache
+import heff.build.decoder as Decoder
+import heff.build.serial as Serial
+import heff.util.files as Files
+import std.file as File
+import std.filesystem
+import std.ordmap as OrdMap
+import std.path as Path
+import string as String
+
+format : String
+format = "heff-store/1"
+
+type Place = { segment : String, at : Int, bytes : Int }
+
+type Store =
+  { directory : String
+  , places : OrdMap.OrdMap String Place
+  , covered : List String
+  , pending : OrdMap.OrdMap String String
+  }
+
+segmentEnding : String
+segmentEnding = ".seg"
+
+inDirectory : String -> String -> Path.Path
+inDirectory directory name = Path.join directory name
+
+indexPath : String -> Path.Path
+indexPath directory = inDirectory directory "index"
+
+recordText : String -> String -> String
+recordText key value =
+  Serial.tokStr key
+  ^ " "
+  ^ Serial.tokStr value
+  ^ " "
+  ^ Serial.tokStr (Cache.strHash value)
+
+checked : String -> String -> String -> Decoder.Dec (String, String)
+checked key value sum =
+  if sum == Cache.strHash value then Decoder.pure (key, value)
+  else Decoder.fail
+
+record : Decoder.Dec (String, String)
+record =
+  Decoder.bind
+    Decoder.str
+    (\key ->
+       Decoder.bind
+         Decoder.str
+         (\value -> Decoder.bind Decoder.str (checked key value)))
+
+placesIn : String
+         -> String
+         -> Int
+         -> OrdMap.OrdMap String Place
+         -> OrdMap.OrdMap String Place
+placesIn segment text at places = case record text at of
+  Just ((key, _), next) ->
+    placesIn
+      segment
+      text
+      next
+      (OrdMap.insert
+         places
+         key
+         { segment = segment, at = at, bytes = next - at })
+  Nothing -> places
+
+placeTokens : (String, Place) -> List String
+placeTokens (key, p) =
+  [Serial.tokStr key, Serial.tokStr p.segment, debug p.at, debug p.bytes]
+
+indexText : List String -> OrdMap.OrdMap String Place -> String
+indexText covered places =
+  String.join
+    (Serial.tokStr format
+     :: debug (List.length covered)
+     :: List.append
+       (List.map Serial.tokStr covered)
+       (debug (OrdMap.size places)
+        :: List.concatMap placeTokens (OrdMap.toList places)))
+    " "
+
+decodePlace : Decoder.Dec (String, Place)
+decodePlace =
+  Decoder.bind
+    Decoder.str
+    (\key ->
+       Decoder.bind
+         Decoder.str
+         (\segment ->
+            Decoder.bind
+              Decoder.int
+              (\at ->
+                 Decoder.bind
+                   Decoder.int
+                   (\bytes ->
+                      Decoder.pure
+                        (key, { segment = segment, at = at, bytes = bytes })))))
+
+type Index = { covered : List String, places : List (String, Place) }
+
+decodeIndex : Decoder.Dec Index
+decodeIndex =
+  Decoder.bind
+    (Decoder.expect format)
+    (\_ ->
+       Decoder.bind
+         (Decoder.many Decoder.str)
+         (\covered ->
+            Decoder.bind
+              (Decoder.many decodePlace)
+              (\places -> Decoder.pure { covered = covered, places = places })))
+
+noIndex : Index
+noIndex = { covered = Nil, places = Nil }
+
+indexOf : Maybe String -> Index
+indexOf (Just text) =
+  fromMaybe noIndex (Decoder.run (Decoder.whole decodeIndex) text)
+indexOf Nothing = noIndex
+
+type Dated = { name : String, modified : Int }
+
+datedOnto : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> String
+          -> List Dated
+          -> List String
+          -> Co e (List Dated)
+datedOnto directory acc [] = pure acc
+datedOnto directory acc (name :: rest) = do
+  status <- Files.pathStatus (inDirectory directory name)
+  case status of
+    Right st ->
+      datedOnto
+        directory
+        ({ name = name, modified = st.modified } :: acc)
+        rest
+    Left _ -> datedOnto directory acc rest
+
+earlierFirst : List Dated -> List Dated
+earlierFirst ds =
+  List.sortBy (\(a : Dated) (b : Dated) -> compare a.modified b.modified) ds
+
+scannedInto : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> String
+            -> OrdMap.OrdMap String Place
+            -> List Dated
+            -> Co e (OrdMap.OrdMap String Place)
+scannedInto directory places [] = pure places
+scannedInto directory places (d :: rest) = do
+  text <- Files.readFile (inDirectory directory d.name)
+  scannedInto
+      directory
+      (placesIn d.name (fromMaybe "" text) 0 places)
+      rest
+
+open : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> (directory : String)
+     -> Co e Store
+open directory = do
+  text <- Files.readFile (indexPath directory)
+  names <- Files.readDirectory directory
+  let index = indexOf text
+  let segments =
+    List.keepIf
+      (\n -> String.endsWith n segmentEnding)
+      (fromMaybe Nil names)
+  let uncovered = List.keepIf (\n -> not (List.elem n index.covered)) segments
+  dated <- datedOnto directory Nil uncovered
+  places <-
+    scannedInto
+      directory
+      (OrdMap.fromList index.places)
+      (earlierFirst dated)
+  pure
+      { directory = directory
+      , places = places
+      , covered = List.append index.covered uncovered
+      , pending = OrdMap.empty
+      }
+
+readExactly : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> {{ex : exception FileError <: e}}
+            -> File
+            -> Int
+            -> List Bytes
+            -> Co e Bytes
+readExactly f n acc =
+  if n <= 0 then pure (Bytes.concat (List.reverse acc))
+  else do
+    chunk <- File.readChunk f n
+    if Bytes.length chunk == 0 then pure (Bytes.concat (List.reverse acc))
+    else readExactly f (n - Bytes.length chunk) (chunk :: acc)
+
+recordAt : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> String
+         -> Place
+         -> Co e (Maybe String)
+recordAt directory p =
+  Files.caughtAsMaybe
+    (Files.tried (do
+     f <- File.open (inDirectory directory p.segment)
+     _ <- File.seek f FromStart p.at
+     bytes <- readExactly f p.bytes Nil
+     File.close f
+     pure (Bytes.asString bytes)))
+
+valueFor : String -> Maybe String -> Maybe String
+valueFor key (Just text) = case Decoder.run record text of
+  Just (k, value) -> if k == key then Just value else Nothing
+  Nothing -> Nothing
+valueFor key Nothing = Nothing
+
+lookup : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> Store
+       -> (key : String)
+       -> Co e (Maybe String)
+lookup s key = case OrdMap.lookup s.pending key of
+  Just value -> pure (Just value)
+  Nothing -> case OrdMap.lookup s.places key of
+    Just p -> do
+      text <- recordAt s.directory p
+      pure (valueFor key text)
+    Nothing -> pure Nothing
+
+insert : Store -> (key : String) -> (value : String) -> Store
+insert s key value = { s | pending = OrdMap.insert s.pending key value }
+
+type Laid =
+  { at : Int, records : List String, places : List (String, Int, Int) }
+
+laidStep : Laid -> (String, String) -> Laid
+laidStep l (key, value) =
+  let text = recordText key value
+  in { at = l.at + String.length text + 1
+     , records = text :: l.records
+     , places = (key, l.at, String.length text) :: l.places
+     }
+
+laidOut : OrdMap.OrdMap String String -> Laid
+laidOut pending =
+  List.foldl
+    laidStep
+    { at = 0, records = Nil, places = Nil }
+    (OrdMap.toList pending)
+
+writeWhole : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> String
+           -> String
+           -> String
+           -> Co e Bool
+writeWhole directory name text = do
+  let beside = name ^ "." ^ debug (String.length text) ^ ".tmp"
+  ok <- Files.writeFile (inDirectory directory beside) text
+  if ok
+  then Files.replace (inDirectory directory beside) (inDirectory directory name)
+  else pure False
+
+placedIn : String
+         -> OrdMap.OrdMap String Place
+         -> List (String, Int, Int)
+         -> OrdMap.OrdMap String Place
+placedIn segment places laid =
+  List.foldl
+    (\m (p : (String, Int, Int)) -> case p of
+     (key, at, bytes) ->
+       OrdMap.insert m key { segment = segment, at = at, bytes = bytes })
+    places
+    laid
+
+flush : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> Store
+      -> Co e Store
+flush s =
+  if OrdMap.size s.pending == 0 then pure s
+  else do
+    made <- Files.makeDirectory s.directory
+    let laid = laidOut s.pending
+    let text = String.join (List.reverse laid.records) " "
+    let segment = Cache.strHash text ^ segmentEnding
+    written <- writeWhole s.directory segment text
+    if written
+    then do
+      let places : OrdMap.OrdMap String Place =
+        placedIn segment s.places laid.places
+      let covered : List String =
+        if List.elem segment s.covered then s.covered
+        else List.append s.covered [segment]
+      indexed <- writeWhole s.directory "index" (indexText covered places)
+      pure
+          { directory = s.directory
+          , places = places
+          , covered = covered
+          , pending = OrdMap.empty
+          }
+    else pure s
