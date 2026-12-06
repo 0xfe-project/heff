@@ -108,7 +108,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'heff',
-      customCss: ['./src/heff-code.css'],
+      customCss: ['./src/theme.css', './src/heff-code.css'],
       head: [
         { tag: 'script', content: readFileSync(new URL('./src/heff-code.js', import.meta.url), 'utf8') },
         { tag: 'script', content: readFileSync(new URL('./src/sidebar.js', import.meta.url), 'utf8') },
