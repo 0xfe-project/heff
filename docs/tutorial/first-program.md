@@ -15,7 +15,7 @@ building from source. Download the archive for your platform from the
 
 ```sh
 mkdir -p ~/.heff
-tar xzf heff-0.4.0-macos-arm64.tar.gz -C ~/.heff --strip-components=1
+tar xzf heff-0.7.0-macos-arm64.tar.gz -C ~/.heff --strip-components=1
 ```
 
 Then put `~/.heff/bin` on your `PATH`. heff builds native programs with

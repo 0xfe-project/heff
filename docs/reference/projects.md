@@ -31,7 +31,7 @@ import manifest
 package : Package
 package =
   { module = "github.com/someone/hello"
-  , heff = "0.4.0"
+  , heff = "0.7.0"
   , require =
       [{ name = "json", path = "github.com/someone/json", version = "1.2.0" }]
   , replace = [{ name = "json", dir = "../json" }]
