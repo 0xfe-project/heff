@@ -97,7 +97,7 @@ that against the tag, makes the release and the VS Code extension, tries
 each archive where there is a runner for it, and publishes them.
 
 `make clean` removes what the builds and the tests made under `.heff/`,
-keeping the caches (`vN/`, `bN/`, the parts zig built in `out/heff.o/`
+keeping the caches (`vN/`, `bN/`, `cache/`, the parts zig built in `out/heff.o/`
 and `out/native.o/`, and those built under ASan in
 `ref/native-asan.o/`); it never touches the seed.
 
@@ -186,22 +186,25 @@ the table.
 ## What is made
 
 All that is made is under `.heff/`: the compiler built (`out/`), the
-cache of compiled modules (`vN/`), the backends' cache (`bN/`), the
+cache of compiled modules (`vN/`), the backends' cache (`cache/`), the
 programs `heff build` makes (`bin/`, their C in `build/`), what `heff
 run` runs (`run/`), the tests' work directories (`ref/`), and zig's
 own cache of the parts it builds (`zig-cache/`, this checkout's alone,
 begun afresh each build); and
 zig's cache, beside it, `.zig-cache/`, of the build's own program.
 
-The backends' cache keeps, for each module (`bN/M.hb`), what the
+The backends' cache keeps, for each module (an entry of `cache/`, a
+store of keyed texts: segments written whole, found by an index made
+anew from them where it is gone), what the
 backends made of its definitions: each definition simplified, by the
 elaboration cache's hash of it (which covers what it uses, so an edit
 to a definition that is inlined elsewhere makes those again); the
 copies the simplifier made of them, by what each was made of; and each
 definition's C and its JavaScript, by a hash of what it was made from.
 A program compiled through it is the program compiled without it, byte
-for byte (`heff test test/backcache.hf`).  Its files are of the compiler that wrote them:
-another compiler (a heff built anew) makes them again, so nothing is to
+for byte (`heff test test/backcache.hf`).  Its entries are of the compiler that wrote them,
+each compiler's kept beside the others':
+another compiler (a heff built anew) makes its own, so nothing is to
 be bumped when the backend changes.  `bN/compiler` is a copy of that
 compiler, by which it knows itself without hashing itself each time.
 

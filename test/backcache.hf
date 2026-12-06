@@ -1,4 +1,4 @@
--- The backend's cache (`.heff/bN/MODULE.hb`): a program compiled to C
+-- The backend's cache (in `.heff/cache/`): a program compiled to C
 -- (as parts), or to a page's script, through it is the program compiled
 -- without it, byte for byte -- cold, warm, after an edit, and after a
 -- corrupt file; a warm run of a program rewrites none of its files; C
@@ -20,7 +20,9 @@ module test.backcache
 import check
 import co
 import exception
+import heff.build.store as Store
 import std.filesystem
+import std.ordmap as OrdMap
 import std.path as Path
 import std.process
 import string as String
@@ -162,15 +164,6 @@ project = do
 -- The cache
 --------------------------------------------------------------------------------
 
--- (a name of `.heff/` that is the backend's directory, `b` and digits)
-versioned : String -> Bool
-versioned n =
-  String.startsWith n "b"
-  && String.length n > 1
-  && List.all
-    (\i -> String.byteAt n i >= 48 && String.byteAt n i <= 57)
-    (List.range 1 (String.length n - 1))
-
 -- (the names in a directory; none where there is no directory)
 namesIn : {e : HFunctor}
         -> {{disk : filesystem <: e}}
@@ -182,14 +175,8 @@ namesIn dir =
     (bind (readDirectory dir) (\ps -> pure (List.map Path.basename ps)))
     (\(_ : FileError) -> pure Nil)
 
--- | the backend's cache directory (`.heff/bN/`)
-backDir : {e : HFunctor}
-        -> {{disk : filesystem <: e}}
-        -> {{fx : exception FileError <: e}}
-        -> Co e String
-backDir = do
-  names <- namesIn ".heff"
-  pure (".heff/" ^ fromMaybe "b?" (List.find versioned names))
+cacheDir : String
+cacheDir = ".heff/cache"
 
 -- | the cache's files, each a path, sorted
 cacheFiles : {e : HFunctor}
@@ -197,22 +184,52 @@ cacheFiles : {e : HFunctor}
            -> {{fx : exception FileError <: e}}
            -> Co e (List String)
 cacheFiles = do
-  dir <- backDir
-  names <- namesIn dir
+  names <- namesIn cacheDir
   pure
       (List.map
-         (\n -> dir ^ "/" ^ n)
-         (List.sort (List.keepIf (\n -> String.endsWith n ".hb") names)))
+         (\n -> cacheDir ^ "/" ^ n)
+         (List.sort (List.keepIf (\n -> String.endsWith n ".seg") names)))
 
--- (whether the cache has a module's file)
+ofModule : String -> String -> Bool
+ofModule "" key = String.startsWith key "back "
+ofModule m key = String.startsWith key "back " && String.endsWith key (" " ^ m)
+
+-- (whether the cache has a module's entry)
 kept : {e : HFunctor}
      -> {{disk : filesystem <: e}}
      -> {{fx : exception FileError <: e}}
      -> String
      -> Co e Bool
 kept m = do
-  files <- cacheFiles
-  pure (List.any (\f -> String.endsWith f ("/" ^ m ^ ".hb")) files)
+  store <- Store.open cacheDir
+  pure (List.any (\p -> ofModule m (fst p)) (OrdMap.toList store.places))
+
+unreadable : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> List Store.Place
+           -> Co e Unit
+unreadable [] = pure MkUnit
+unreadable (p :: rest) = do
+  text <- readFile (cacheDir ^ "/" ^ p.segment)
+  writeFile
+      (cacheDir ^ "/" ^ p.segment)
+      (String.slice text 0 (p.at + p.bytes - 2)
+       ^ "!"
+       ^ String.slice text (p.at + p.bytes - 1) (String.length text))
+  unreadable rest
+
+lost : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> {{fx : exception FileError <: e}}
+     -> String
+     -> Co e Unit
+lost m = do
+  store <- Store.open cacheDir
+  unreadable
+      (List.map
+         snd
+         (List.keepIf (\p -> ofModule m (fst p)) (OrdMap.toList store.places)))
 
 -- (when each of these files was last written)
 modifiedAll : {e : HFunctor}
@@ -615,8 +632,7 @@ asked = do
   text <- programText "asked" "asked"
   writeAll [MkPair "asked.hf" text]
   cold <- heffIn ["test", "asked.hf"]
-  dir <- backDir
-  gone <- remove (dir ^ "/co.hb")
+  lost "co"
   partial <- heffIn ["test", "asked.hf"]
   again <- heffIn ["test", "asked.hf"]
   if not (succeeded cold) then failure ("a cold run\n" ^ said cold)
@@ -655,17 +671,20 @@ standing = do
   madeWell "a cold compile" s1
   s2 <- compiled "s1"
   assert "a second run makes the C the first made" (same s1 s2)
+  lost ""
   files <- cacheFiles
-  removedAll files
+  times <- modifiedAll files
   s3 <- compiled "s1"
   assert "the program as it was: the C left as it is" (same s1 s3)
-  none <- cacheFiles
-  assert "the program as it was: the backend is not run" (List.null none)
+  after3 <- cacheFiles
+  assert "the program as it was: the backend is not run" (after3 == files)
+  leftAlone "the program as it was: the cache left alone" files times
   writeAll [MkPair "a.hf" (stepping 1 ^ "\n-- said\n")]
   s4 <- compiled "s1"
   assert "a comment added: the C left as it is" (same s1 s4)
-  still <- cacheFiles
-  assert "a comment added: the backend is not run" (List.null still)
+  after4 <- cacheFiles
+  assert "a comment added: the backend is not run" (after4 == files)
+  leftAlone "a comment added: the cache left alone" files times
   writeAll [MkPair "s1/stray.c" "int stray;\n"]
   s5 <- compiled "s1"
   assert "a file that is no part of the program is removed" (same s1 s5)

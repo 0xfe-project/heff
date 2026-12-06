@@ -127,7 +127,7 @@ indexOf (Just text) =
   fromMaybe noIndex (Decoder.run (Decoder.whole decodeIndex) text)
 indexOf Nothing = noIndex
 
-type Dated = { name : String, modified : Int }
+type Dated = { name : String, modified : Int, bytes : Int }
 
 datedOnto : {e : HFunctor}
           -> {{disk : filesystem <: e}}
@@ -142,7 +142,7 @@ datedOnto directory acc (name :: rest) = do
     Right st ->
       datedOnto
         directory
-        ({ name = name, modified = st.modified } :: acc)
+        ({ name = name, modified = st.modified, bytes = st.size } :: acc)
         rest
     Left _ -> datedOnto directory acc rest
 
@@ -237,6 +237,19 @@ lookup s key = case OrdMap.lookup s.pending key of
       pure (valueFor key text)
     Nothing -> pure Nothing
 
+modified : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> Store
+         -> (key : String)
+         -> Co e (Maybe Int)
+modified s key = case OrdMap.lookup s.places key of
+  Just p -> do
+    status <- Files.pathStatus (inDirectory s.directory p.segment)
+    pure (case status of
+      Right st -> Just st.modified
+      Left _ -> Nothing)
+  Nothing -> pure Nothing
+
 insert : Store -> (key : String) -> (value : String) -> Store
 insert s key value = { s | pending = OrdMap.insert s.pending key value }
 
@@ -310,3 +323,96 @@ flush s =
           , pending = OrdMap.empty
           }
     else pure s
+
+segmentsOf : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> String
+           -> Co e (List Dated)
+segmentsOf directory = do
+  names <- Files.readDirectory directory
+  dated <-
+    datedOnto
+      directory
+      Nil
+      (List.keepIf
+         (\n -> String.endsWith n segmentEnding)
+         (fromMaybe Nil names))
+  pure (earlierFirst dated)
+
+bytesOf : List Dated -> Int
+bytesOf ds = List.foldl (\n (d : Dated) -> n + d.bytes) 0 ds
+
+doomedOf : Int -> Int -> List Dated -> List String
+doomedOf total most [] = Nil
+doomedOf total most (d :: later) =
+  if total <= most then Nil else d.name :: doomedOf (total - d.bytes) most later
+
+rescuedOnto : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> Store
+            -> List String
+            -> List (String, String)
+            -> List String
+            -> Co e (List (String, String))
+rescuedOnto s doomed acc [] = pure acc
+rescuedOnto s doomed acc (key :: rest) = case OrdMap.lookup s.places key of
+  Just p ->
+    if List.elem p.segment doomed
+    then do
+      value <- lookup s key
+      rescuedOnto
+          s
+          doomed
+          (case value of
+           Just v -> (key, v) :: acc
+           Nothing -> acc)
+          rest
+    else rescuedOnto s doomed acc rest
+  Nothing -> rescuedOnto s doomed acc rest
+
+removedEach : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> String
+            -> List String
+            -> Co e Unit
+removedEach directory [] = pure MkUnit
+removedEach directory (name :: rest) = do
+  gone <- Files.remove (inDirectory directory name)
+  removedEach directory rest
+
+without : Store -> List String -> Store
+without s doomed =
+  { s
+  | places =
+      OrdMap.fromList
+        (List.keepIf
+           (\(p : (String, Place)) -> not (List.elem (snd p).segment doomed))
+           (OrdMap.toList s.places))
+  , covered = List.keepIf (\n -> not (List.elem n doomed)) s.covered
+  }
+
+trim : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> Store
+     -> (budget : Int)
+     -> (used : List String)
+     -> Co e Store
+trim s budget used = do
+  flushed <- flush s
+  segments <- segmentsOf flushed.directory
+  if bytesOf segments <= budget then pure flushed
+  else do
+    let doomed : List String = doomedOf (bytesOf segments) (budget / 2) segments
+    rescued <- rescuedOnto flushed doomed Nil used
+    removedEach flushed.directory doomed
+    let kept : Store =
+      List.foldl
+        (\(st : Store) (p : (String, String)) -> insert st (fst p) (snd p))
+        (without flushed doomed)
+        rescued
+    if List.null rescued
+    then do
+      indexed <-
+        writeWhole kept.directory "index" (indexText kept.covered kept.places)
+      pure kept
+    else flush kept

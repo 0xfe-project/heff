@@ -12,6 +12,7 @@ import heff.build.load as Load
 import heff.build.project as Project
 import heff.build.query as Query
 import heff.build.session as Session
+import heff.build.store as Store
 import heff.compile.emit as Emit
 import heff.compile.emitc as EmitC
 import heff.compile.glue as Glue
@@ -759,8 +760,17 @@ type BackIn =
 backDirOf : Load.Paths -> String
 backDirOf ps = Load.under ps (Load.under ps ps.root ".heff") BackCache.backDir
 
-backPath : Load.Paths -> String -> String
-backPath ps m = Load.under ps (backDirOf ps) (m ^ ".hb")
+storeDirOf : Load.Paths -> String
+storeDirOf ps = Load.under ps (Load.under ps ps.root ".heff") "cache"
+
+backKey : String -> String -> String
+backKey id m = "back " ^ id ^ " " ^ m
+
+cacheBudget : Int
+cacheBudget = 1073741824
+
+backKeys : String -> List String -> List String
+backKeys id modules = List.map (backKey id) ("_" :: modules)
 
 writeWhole : {e : HFunctor}
            -> {{disk : filesystem <: e}}
@@ -819,30 +829,31 @@ selfHash ps = do
 
 readBacks : {e : HFunctor}
           -> {{disk : filesystem <: e}}
-          -> Load.Paths
+          -> Store.Store
+          -> String
           -> List String
           -> Co e (List (Pair String String))
-readBacks ps [] = pure Nil
-readBacks ps (m :: rest) = do
-  t <- Files.readFile (backPath ps m)
-  more <- readBacks ps rest
+readBacks store id [] = pure Nil
+readBacks store id (m :: rest) = do
+  t <- Store.lookup store (backKey id m)
+  more <- readBacks store id rest
   pure (case t of
     Just text -> MkPair m text :: more
     Nothing -> more)
 
-writeBacks : {e : HFunctor}
-           -> {{disk : filesystem <: e}}
-           -> Load.Paths
-           -> OrdMap.OrdMap String String
-           -> List (Pair String String)
-           -> Co e Unit
-writeBacks ps olds [] = pure MkUnit
-writeBacks ps olds (MkPair m text :: rest) = do
-  ok <-
-    if text == fromMaybe "" (OrdMap.lookup olds m)
-    then pure True
-    else writeWhole (backPath ps m) text
-  writeBacks ps olds rest
+backsInserted : Store.Store
+              -> String
+              -> OrdMap.OrdMap String String
+              -> List (Pair String String)
+              -> Store.Store
+backsInserted store id olds [] = store
+backsInserted store id olds (MkPair m text :: rest) =
+  backsInserted
+    (if text == fromMaybe "" (OrdMap.lookup olds m) then store
+     else Store.insert store (backKey id m) text)
+    id
+    olds
+    rest
 
 backsOf : String
         -> List (Pair String String)
@@ -856,33 +867,29 @@ backsOf id ps =
 modsOf : List String -> OrdMap.OrdMap String Unit
 modsOf ms = List.foldl (\m k -> OrdMap.insert m k MkUnit) OrdMap.empty ms
 
-stampPath : Load.Paths -> Path.Style -> Path.Path -> String
-stampPath ps st real =
-  Load.under
-    ps
-    (backDirOf ps)
-    (Cache.strHash (Path.render (os := st) real) ^ ".parts")
+stampKey : String -> Path.Style -> Path.Path -> String
+stampKey id st real = "parts " ^ id ^ " " ^ Path.render (os := st) real
 
 -- only the memos of parts written before `kept` are believed: one
 -- written in the same tick of the system's clock, or after, may have been
 -- written again in that tick, its bytes as many and its time as the memo
 -- says (where the clock counts seconds), as git takes a file of its
 -- index's tick for one that may have changed
-believed : Either FileError Status -> BackCache.Stamp -> BackCache.Stamp
-believed (Right kept) s =
+believed : Maybe Int -> BackCache.Stamp -> BackCache.Stamp
+believed (Just kept) s =
   { program =
       if List.all
-           (\(f : BackCache.PartFile) -> f.modified < kept.modified)
+           (\(f : BackCache.PartFile) -> f.modified < kept)
            s.files
       then s.program
       else ""
   , files = s.files
   , memos =
       List.keepIf
-        (\(m : EmitC.PartMemo) -> m.modified < kept.modified)
+        (\(m : EmitC.PartMemo) -> m.modified < kept)
         s.memos
   }
-believed (Left _) s = BackCache.noStamp
+believed Nothing s = BackCache.noStamp
 
 memosOf : BackCache.Stamp -> OrdMap.OrdMap String EmitC.PartMemo
 memosOf s =
@@ -893,75 +900,96 @@ memosOf s =
 
 stampRead : {e : HFunctor}
           -> {{disk : filesystem <: e}}
-          -> Load.Paths
+          -> Store.Store
           -> String
           -> Path.Style
           -> Either FileError Path.Path
           -> Co e BackCache.Stamp
-stampRead ps id st (Right real) = do
-  t <- Files.readFile (stampPath ps st real)
-  kept <- Files.pathStatus (stampPath ps st real)
+stampRead store id st (Right real) = do
+  t <- Store.lookup store (stampKey id st real)
+  kept <- Store.modified store (stampKey id st real)
   pure (believed kept (BackCache.readStamp id (fromMaybe "" t)))
-stampRead ps id st (Left _) = pure BackCache.noStamp
+stampRead store id st (Left _) = pure BackCache.noStamp
 
 stampOf : {e : HFunctor}
         -> {{sys : process <: e}}
         -> {{disk : filesystem <: e}}
-        -> Load.Paths
+        -> Store.Store
         -> String
         -> String
         -> Co e BackCache.Stamp
-stampOf ps id dir =
+stampOf store id dir =
   if id == "" then pure BackCache.noStamp
   else do
     st <- styleNow
-    bind (Files.realPath dir) (stampRead ps id st)
+    bind (Files.realPath dir) (stampRead store id st)
 
-stampWrite : {e : HFunctor}
-           -> {{disk : filesystem <: e}}
-           -> Load.Paths
-           -> String
-           -> BackCache.Stamp
-           -> Path.Style
-           -> Either FileError Path.Path
-           -> Co e Unit
-stampWrite ps id stamp st (Right real) = do
-  ok <- writeWhole (stampPath ps st real) (BackCache.stampText id stamp)
-  pure MkUnit
-stampWrite ps id stamp st (Left _) = pure MkUnit
+stampStands : Maybe Int
+            -> String
+            -> String
+            -> BackCache.Stamp
+            -> Maybe String
+            -> Bool
+stampStands written id text stamp (Just was) =
+  was == text
+  && (believed written (BackCache.readStamp id was)).program == stamp.program
+  && List.length (believed written (BackCache.readStamp id was)).memos
+     == List.length stamp.memos
+stampStands written id text stamp Nothing = False
+
+stampAt : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> Store.Store
+        -> String
+        -> BackCache.Stamp
+        -> Path.Style
+        -> Either FileError Path.Path
+        -> Co e Store.Store
+stampAt store id stamp st (Right real) = do
+  was <- Store.lookup store (stampKey id st real)
+  written <- Store.modified store (stampKey id st real)
+  pure
+      (if stampStands written id (BackCache.stampText id stamp) stamp was
+       then store
+       else Store.insert
+           store
+           (stampKey id st real)
+           (BackCache.stampText id stamp))
+stampAt store id stamp st (Left _) = pure store
 
 -- kept after every part is written, so that a part left half written
 -- is not taken for written
-stampWritten : {e : HFunctor}
-             -> {{sys : process <: e}}
-             -> {{disk : filesystem <: e}}
-             -> Load.Paths
-             -> String
-             -> String
-             -> String
-             -> Written
-             -> Co e Unit
-stampWritten ps id program dir w =
+stampInserted : {e : HFunctor}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> Store.Store
+              -> String
+              -> String
+              -> String
+              -> Written
+              -> Co e Store.Store
+stampInserted store id program dir w =
   if w.changed || not (program == "")
   then do
     st <- styleNow
-    bind
-        (Files.realPath dir)
-        (stampWrite
-           ps
-           id
-           { program = program
-           , files = List.reverse w.files
-           , memos = List.reverse w.memos
-           }
-           st)
-  else pure MkUnit
+    real <- Files.realPath dir
+    stampAt
+        store
+        id
+        { program = program
+        , files = List.reverse w.files
+        , memos = List.reverse w.memos
+        }
+        st
+        real
+  else pure store
 
 keptWritten : {e : HFunctor}
             -> {{io : stdio <: e}}
             -> {{sys : process <: e}}
             -> {{disk : filesystem <: e}}
             -> BackIn
+            -> Store.Store
             -> String
             -> String
             -> String
@@ -970,26 +998,39 @@ keptWritten : {e : HFunctor}
             -> Co e Unit
             -> EmitC.PartsKept
             -> Co e Unit
-keptWritten bi dir id program texts backs done out =
+keptWritten bi store dir id program texts backs done out =
   writeParts
     dir
     (\w ->
        if id == "" then done
        else do
-         made <- Files.makeDirectory (backDirOf bi.paths)
-         writeBacks
-             bi.paths
-             (OrdMap.fromList texts)
-             (BackCache.backTexts
+         stamped <-
+           stampInserted
+             (backsInserted
+                store
                 id
-                { mods = modsOf ("_" :: bi.modules), olds = backs }
-                { groups = out.groups
-                , copies = out.copies
-                , emits = out.emits
-                , jss = Nil
-                , works = out.works
-                })
-         stampWritten bi.paths id program dir w
+                (OrdMap.fromList texts)
+                (BackCache.backTexts
+                   id
+                   { mods = modsOf ("_" :: bi.modules), olds = backs }
+                   { groups = out.groups
+                   , copies = out.copies
+                   , emits = out.emits
+                   , jss = Nil
+                   , works = out.works
+                   }))
+             id
+             program
+             dir
+             w
+         st <- styleNow
+         real <- Files.realPath dir
+         trimmed <-
+           Store.trim
+             stamped
+             cacheBudget (case real of
+               Right r -> stampKey id st r :: backKeys id bi.modules
+               Left _ -> backKeys id bi.modules)
          done)
     (MkPair out.parts out.errors)
 
@@ -998,6 +1039,7 @@ keptWith : {e : HFunctor}
          -> {{sys : process <: e}}
          -> {{disk : filesystem <: e}}
          -> BackIn
+         -> Store.Store
          -> String
          -> RuntimeC
          -> Co e Unit
@@ -1010,9 +1052,10 @@ keptWith : {e : HFunctor}
          -> OrdMap.OrdMap String BackCache.Back
          -> OrdMap.OrdMap String EmitC.PartMemo
          -> Co e Unit
-keptWith bi dir rt done c available r id program texts backs memos =
+keptWith bi store dir rt done c available r id program texts backs memos =
   keptWritten
     bi
+    store
     dir
     id
     program
@@ -1078,7 +1121,8 @@ keptParts : {e : HFunctor}
           -> Co e Unit
 keptParts bi dir rt done c available r = do
   id <- selfHash bi.paths
-  stamp <- stampOf bi.paths id dir
+  store <- Store.open (storeDirOf bi.paths)
+  stamp <- stampOf store id dir
   let program = programOf bi rt available r
   standing <-
     if program == ""
@@ -1097,9 +1141,10 @@ keptParts bi dir rt done c available r = do
     done
   else do
     texts <-
-      if id == "" then pure Nil else readBacks bi.paths ("_" :: bi.modules)
+      if id == "" then pure Nil else readBacks store id ("_" :: bi.modules)
     keptWith
         bi
+        store
         dir
         rt
         done
@@ -1117,6 +1162,7 @@ jsKeptWritten : {e : HFunctor}
               -> {{sys : process <: e}}
               -> {{disk : filesystem <: e}}
               -> BackIn
+              -> Store.Store
               -> String
               -> String
               -> List (Pair String String)
@@ -1124,24 +1170,28 @@ jsKeptWritten : {e : HFunctor}
               -> Co e Unit
               -> Emit.OutputKept
               -> Co e Unit
-jsKeptWritten bi outPath id texts backs done out =
+jsKeptWritten bi store outPath id texts backs done out =
   writeOut
     outPath
     (if id == "" then done
      else do
-       made <- Files.makeDirectory (backDirOf bi.paths)
-       writeBacks
-           bi.paths
-           (OrdMap.fromList texts)
-           (BackCache.backTexts
+       trimmed <-
+         Store.trim
+           (backsInserted
+              store
               id
-              { mods = modsOf ("_" :: bi.modules), olds = backs }
-              { groups = out.groups
-              , copies = out.copies
-              , emits = Nil
-              , jss = out.jss
-              , works = Nil
-              })
+              (OrdMap.fromList texts)
+              (BackCache.backTexts
+                 id
+                 { mods = modsOf ("_" :: bi.modules), olds = backs }
+                 { groups = out.groups
+                 , copies = out.copies
+                 , emits = Nil
+                 , jss = out.jss
+                 , works = Nil
+                 }))
+           cacheBudget
+           (backKeys id bi.modules)
        done)
     out.output
 
@@ -1158,9 +1208,11 @@ jsKept : {e : HFunctor}
        -> Co e Unit
 jsKept bi outPath done c available r = do
   id <- selfHash bi.paths
-  texts <- if id == "" then pure Nil else readBacks bi.paths ("_" :: bi.modules)
+  store <- Store.open (storeDirOf bi.paths)
+  texts <- if id == "" then pure Nil else readBacks store id ("_" :: bi.modules)
   jsKeptWritten
       bi
+      store
       outPath
       id
       texts
