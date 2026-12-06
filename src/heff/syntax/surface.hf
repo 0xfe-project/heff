@@ -1180,7 +1180,7 @@ opRhsOf e = MkPair (CST.firstE e) e
 -- | record's field, set or with its default)
 bracedOne : CST.Expr -> Maybe CST.Expr
 bracedOne (Braces o [f] commas c) = case f of
-  EFSet x eq e -> Nothing
+  EFSet x pats eq e -> Nothing
   EFDefault d eq e -> if eq.text == ":=" then Just f else Nothing
   _ -> Just f
 bracedOne _ = Nothing
@@ -1188,7 +1188,7 @@ bracedOne _ = Nothing
 -- | `{ x = e, ... }` or `{}`: a record's settings
 settingsOf : CST.Expr -> Maybe (List CST.Expr)
 settingsOf (Braces o [] commas c) = Just Nil
-settingsOf (Braces o fs@(EFSet x eq e :: rest) commas c) = Just fs
+settingsOf (Braces o fs@(EFSet x pats eq e :: rest) commas c) = Just fs
 settingsOf _ = Nothing
 
 -- | `a : T`
@@ -1368,11 +1368,91 @@ fieldL r e = do
   e' <- declarationL r e
   pure (fieldDeclOf e' Nothing)
 
+-- | a lambda's binder, where it starts, and the pattern it takes its argument apart by,
+-- | if it is one (`\(a, b) -> e`: a name made for the argument)
+type LamB =
+  { binder : Presyntax.LamBinder Presyntax.Expr
+  , span : Params.Span
+  , pat : Maybe Presyntax.Pat
+  }
+
+lamBinderL : Lw -> CST.Expr -> P LamB
+lamBinderL r (BVar x) =
+  pure { binder = LamName x.text (spanT x), span = spanT x, pat = Nothing }
+lamBinderL r (BImp o x c) =
+  pure
+    { binder = LamImplicit x.text (spanT x), span = spanTT o c, pat = Nothing }
+lamBinderL r (BAnn o x cc ty c) = do
+  ty' <- r.e ty
+  pure
+      { binder = LamAnn x.text (spanT x) ty'
+      , span = Presyntax.spanning (spanT x) (Params.spanOf ty')
+      , pat = Nothing
+      }
+lamBinderL r (BPat p) = do
+  p' <- r.pat p
+  -- (one name for every such argument: each is taken apart before
+  -- anything else is bound)
+  pure
+      { binder = LamName "pat#arg" (Params.spanOf p')
+      , span = Params.spanOf p'
+      , pat = Just p'
+      }
+lamBinderL r e =
+  throwP
+    (diag (spanT (CST.firstE e)) ("unexpected `" ^ (CST.firstE e).text ^ "`"))
+
+lamBound : LamB -> List String
+lamBound { binder = LamName x _, pat = Just p } = Presyntax.patNames p
+lamBound { binder = LamName x _ } = [x]
+lamBound { binder = LamImplicit x _ } = [x]
+lamBound { binder = LamAnn x _ _ } = [x]
+
+-- | `x` bound to the pattern `p`, in `e`: `let p = x in e`
+bindPat : String
+        -> Params.Span
+        -> Presyntax.Pat
+        -> Presyntax.Expr
+        -> Presyntax.Expr
+bindPat x xsp p e =
+  At
+    (ELetIn (At (EVar x) xsp) (Presyntax.alt p e))
+    (Presyntax.spanning xsp (Params.spanOf e))
+
+-- | a lambda's body, under its binder (taking its argument apart, if a
+-- | pattern)
+lamBody : LamB -> Presyntax.Expr -> Presyntax.Expr
+lamBody { binder = LamName x xsp, pat = Just p } e = bindPat x xsp p e
+lamBody b e = e
+
+-- | `\x {y} _ (a, b) -> e`
+lambdaL : Lw -> List CST.Expr -> CST.Expr -> P Presyntax.Expr
+lambdaL r binders body = do
+  bs <- traverseP (\b -> lamBinderL r b) binders
+  withScope (List.concatMap lamBound bs) (do
+    body' <- r.e body
+    pure
+        (List.foldr
+           (\(b : LamB) e ->
+              At
+                (ELam b.binder (lamBody b e))
+                (Presyntax.spanning b.span (Params.spanOf e)))
+           body'
+           bs))
+
+-- | an equation's pattern as a lambda's binder, `f p = e` being
+-- | `f = \p -> e`: a name binds, any other pattern takes apart
+lamBinderOfPat : CST.Pat -> CST.Expr
+lamBinderOfPat (PAtom t) = if t.kind == "var" then BVar t else BPat (PAtom t)
+lamBinderOfPat p = BPat p
+
 settingL : Lw
          -> CST.Expr
          -> P (Params.Spanned (Presyntax.FieldSet Presyntax.Expr))
-settingL r (EFSet x eq e) = do
-  e' <- r.e e
+settingL r (EFSet x pats eq e) = do
+  e' <- case pats of
+    [] -> r.e e
+    _ -> lambdaL r (List.map lamBinderOfPat pats) e
   pure
       (At
          (SetField x.text (spanT x) e')
@@ -1404,7 +1484,7 @@ updateSettingL r e = do
   pure (At (SetPath Nil e') (Params.spanOf e'))
 
 isSetting : CST.Expr -> Bool
-isSetting (EFSet x eq e) = True
+isSetting (EFSet x pats eq e) = True
 isSetting e = False
 
 -- | what is in the braces of `{x : A} -> B`, and of `{x : A := d} -> B`
@@ -1531,78 +1611,6 @@ variantL r (ECon c args) = do
 variantL r e = do
   e' <- r.e e
   pure (variantOf e')
-
--- | a lambda's binder, where it starts, and the pattern it takes its argument apart by,
--- | if it is one (`\(a, b) -> e`: a name made for the argument)
-type LamB =
-  { binder : Presyntax.LamBinder Presyntax.Expr
-  , span : Params.Span
-  , pat : Maybe Presyntax.Pat
-  }
-
-lamBinderL : Lw -> CST.Expr -> P LamB
-lamBinderL r (BVar x) =
-  pure { binder = LamName x.text (spanT x), span = spanT x, pat = Nothing }
-lamBinderL r (BImp o x c) =
-  pure
-    { binder = LamImplicit x.text (spanT x), span = spanTT o c, pat = Nothing }
-lamBinderL r (BAnn o x cc ty c) = do
-  ty' <- r.e ty
-  pure
-      { binder = LamAnn x.text (spanT x) ty'
-      , span = Presyntax.spanning (spanT x) (Params.spanOf ty')
-      , pat = Nothing
-      }
-lamBinderL r (BPat p) = do
-  p' <- r.pat p
-  -- (one name for every such argument: each is taken apart before
-  -- anything else is bound)
-  pure
-      { binder = LamName "pat#arg" (Params.spanOf p')
-      , span = Params.spanOf p'
-      , pat = Just p'
-      }
-lamBinderL r e =
-  throwP
-    (diag (spanT (CST.firstE e)) ("unexpected `" ^ (CST.firstE e).text ^ "`"))
-
-lamBound : LamB -> List String
-lamBound { binder = LamName x _, pat = Just p } = Presyntax.patNames p
-lamBound { binder = LamName x _ } = [x]
-lamBound { binder = LamImplicit x _ } = [x]
-lamBound { binder = LamAnn x _ _ } = [x]
-
--- | `x` bound to the pattern `p`, in `e`: `let p = x in e`
-bindPat : String
-        -> Params.Span
-        -> Presyntax.Pat
-        -> Presyntax.Expr
-        -> Presyntax.Expr
-bindPat x xsp p e =
-  At
-    (ELetIn (At (EVar x) xsp) (Presyntax.alt p e))
-    (Presyntax.spanning xsp (Params.spanOf e))
-
--- | a lambda's body, under its binder (taking its argument apart, if a
--- | pattern)
-lamBody : LamB -> Presyntax.Expr -> Presyntax.Expr
-lamBody { binder = LamName x xsp, pat = Just p } e = bindPat x xsp p e
-lamBody b e = e
-
--- | `\x {y} _ (a, b) -> e`
-lambdaL : Lw -> List CST.Expr -> CST.Expr -> P Presyntax.Expr
-lambdaL r binders body = do
-  bs <- traverseP (\b -> lamBinderL r b) binders
-  withScope (List.concatMap lamBound bs) (do
-    body' <- r.e body
-    pure
-        (List.foldr
-           (\(b : LamB) e ->
-              At
-                (ELam b.binder (lamBody b e))
-                (Presyntax.spanning b.span (Params.spanOf e)))
-           body'
-           bs))
 
 -- (where a pattern's tags are, and its operators that are tags, onto
 -- `acc`)

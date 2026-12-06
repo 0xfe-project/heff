@@ -131,6 +131,10 @@ labelOf o = o.label
 A record type names its fields. A record gives each field, in the type's
 order, and `r.x` reads one.
 
+A field that is a function may be set by an equation, as a definition is
+written: `{ pick (x, _) = x, label n = show n }` is
+`{ pick = \(x, _) -> x, label = \n -> show n }`.
+
 A field may have a default, `x : A = d`. A record may leave that field
 out, and gets `d`. A default may use definitions and the fields before
 it, and nothing else, so it means the same wherever it is used: above,
