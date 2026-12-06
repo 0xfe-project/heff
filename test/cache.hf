@@ -1,5 +1,5 @@
--- The compiler's cache (`.heff/vN/MODULE.hc`): a second run thaws what
--- the first elaborated (the dependency's cache file is not rewritten),
+-- The compiler's cache (the `elab` entries of `.heff/cache/`): a second run thaws what
+-- the first elaborated (the dependency's entry is not rewritten),
 -- corruption heals over, a cache file with a field changed is
 -- elaborated over, a new name in a dependency re-elaborates the
 -- importer, and a comment-only change does not -- the invalidation is at
@@ -17,7 +17,9 @@ module test.cache
 import check
 import co
 import exception
+import heff.build.store as Store
 import std.filesystem
+import std.ordmap as OrdMap
 import std.path as Path
 import std.process
 import string as String
@@ -99,7 +101,9 @@ project files = do
   made <- makeDirectory "lib"
   copied
       (root ^ "/lib")
-      (List.keepIf (\n -> String.endsWith n ".hf") (List.map Path.basename names))
+      (List.keepIf
+         (\n -> String.endsWith n ".hf")
+         (List.map Path.basename names))
   writeAll files
 
 -- (heff run in the test's directory)
@@ -112,47 +116,25 @@ heffIn arguments = do
   heff <- given "HEFF"
   run { command = heff, args = arguments }
 
--- (a name of `.heff/` that is a version's directory, `v` and digits)
-versioned : String -> Bool
-versioned n =
-  String.startsWith n "v"
-  && String.length n > 1
-  && List.all
-    (\i -> String.byteAt n i >= 48 && String.byteAt n i <= 57)
-    (List.range 1 (String.length n - 1))
+-- (the key a module's entry is kept by, in the store as it is now)
+keyOf : Store.Store -> String -> String
+keyOf store m =
+  fromMaybe
+    ("elab ? " ^ m)
+    (List.find
+       (\k -> String.startsWith k "elab " && String.endsWith k (" " ^ m))
+       (List.map fst (OrdMap.toList store.places)))
 
--- | the cache file of a module, in the directory of this heff's version
--- | (`.heff/vN/`, among what else is kept in `.heff/`)
-cacheFile : {e : HFunctor}
-          -> {{disk : filesystem <: e}}
-          -> {{fx : exception FileError <: e}}
-          -> String
-          -> Co e String
-cacheFile m = do
-  names <- readDirectory ".heff"
-  pure
-      (".heff/"
-       ^ fromMaybe "v?" (List.find versioned (List.map Path.basename names))
-       ^ "/"
-       ^ m
-       ^ ".hc")
-
--- (when a module's cache file was last written, -1 where there is none)
-modified : {e : HFunctor}
-         -> {{disk : filesystem <: e}}
-         -> {{fx : exception FileError <: e}}
-         -> String
-         -> Co e Int
+-- (when a module's entry was last written, -1 where there is none)
+modified : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e Int
 modified m = do
-  path <- cacheFile m
-  recover
-      (bind (pathStatus path) (\s -> pure s.modified))
-      (\(_ : FileError) -> pure (0 - 1))
+  store <- Store.open ".heff/cache"
+  at <- Store.modified store (keyOf store m)
+  pure (fromMaybe (0 - 1) at)
 
--- (when each module's cache file was last written)
+-- (when each module's entry was last written)
 modifiedAll : {e : HFunctor}
             -> {{disk : filesystem <: e}}
-            -> {{fx : exception FileError <: e}}
             -> List String
             -> Co e (List Int)
 modifiedAll [] = pure Nil
@@ -161,38 +143,32 @@ modifiedAll (m :: rest) = do
   others <- modifiedAll rest
   pure (t :: others)
 
--- (whether a module has a cache file)
-frozen : {e : HFunctor}
-       -> {{disk : filesystem <: e}}
-       -> {{fx : exception FileError <: e}}
-       -> String
-       -> Co e Bool
+-- (whether a module has an entry)
+frozen : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e Bool
 frozen m = do
-  path <- cacheFile m
-  exists path
+  at <- modified m
+  pure (at >= 0)
 
--- (a module's cache file, its text)
+-- (a module's entry, its text)
 cacheText : {e : HFunctor}
           -> {{disk : filesystem <: e}}
-          -> {{fx : exception FileError <: e}}
           -> String
           -> Co e String
 cacheText m = do
-  path <- cacheFile m
-  text <- readFile path
-  pure text
+  store <- Store.open ".heff/cache"
+  text <- Store.lookup store (keyOf store m)
+  pure (fromMaybe "" text)
 
--- (a module's cache file written)
+-- (a module's entry written)
 writeCache : {e : HFunctor}
-           -> {{chk : check <: e}}
            -> {{disk : filesystem <: e}}
-           -> {{fx : exception FileError <: e}}
            -> String
            -> String
            -> Co e Unit
 writeCache m text = do
-  path <- cacheFile m
-  writeAll [(path, text)]
+  store <- Store.open ".heff/cache"
+  written <- Store.flush (Store.insert store (keyOf store m) text)
+  pure MkUnit
 
 -- (it holds 1/1 expectations)
 holdsOne : Ran -> Bool
@@ -224,8 +200,7 @@ cold = do
 
 -- (a run that says what the cold one said)
 saysAs : Ran -> Ran -> Bool
-saysAs before r =
-  succeeded r && r.out == before.out && r.err == before.err
+saysAs before r = succeeded r && r.out == before.out && r.err == before.err
 
 -- | a warm run says what the cold one said, the dependencies' files
 -- | untouched (thawed, not frozen again)
@@ -275,7 +250,9 @@ unusedLet : {e : HFunctor}
           -> Co e Unit
 unusedLet = do
   project
-      [ ("p.hf", "module p\n\nimport array as Array\n\nf : List Int -> Int\nf args = let xs = Array.fromList args in 0\n")
+      [ ( "p.hf"
+        , "module p\n\nimport array as Array\n\nf : List Int -> Int\nf args = let xs = Array.fromList args in 0\n"
+        )
       , ("q.hf", "module q\n\nimport p\n\n-- >>> f [1]\n-- 0\n")
       ]
   first <- heffIn ["check", "q.hf"]
@@ -301,7 +278,10 @@ digitsAt t i =
 tokenEnd : String -> Int -> Int
 tokenEnd t i =
   let d = digitsAt t i
-  in if d > 0 && d < 12 && i + d < String.length t && String.byteAt t (i + d) == 58
+  in if d > 0
+        && d < 12
+        && i + d < String.length t
+        && String.byteAt t (i + d) == 58
   then i + d + 1 + fromMaybe 0 (parseInt (String.slice t i (i + d)))
   else fromMaybe (String.length t) (String.indexOf t " " i)
 
@@ -316,7 +296,8 @@ tokensFrom t i =
 -- (a token, its last byte changed)
 altered : String -> String
 altered tok =
-  String.slice tok 0 (String.length tok - 1) ^ (if String.endsWith tok "x" then "y" else "x")
+  String.slice tok 0 (String.length tok - 1)
+  ^ (if String.endsWith tok "x" then "y" else "x")
 
 -- (the `k`th token altered)
 alteredAt : Int -> List String -> List String
@@ -343,10 +324,12 @@ mismatches =
   , ("module", alteredAt 1)
   , ("source-hash", alteredAt 2)
   , ("namespace-hash", alteredAt 7)
-  , ("import-left-out", (\ts ->
-       List.append
-         (List.take ts 5)
-         (debug (number (nth 5 ts) - 1) :: List.drop ts 8)))
+  , ( "import-left-out"
+    , (\ts ->
+         List.append
+           (List.take ts 5)
+           (debug (number (nth 5 ts) - 1) :: List.drop ts 8))
+    )
   , ("needed-hash", (\ts -> alteredAt (6 + 2 * number (nth 5 ts) + 2) ts))
   ]
 
@@ -414,7 +397,9 @@ commentOnly = do
   first <- cold
   before <- modified "b"
   writeAll
-      [ ("a.hf", "module a\n\n-- a comment\n\nnine : Int\nnine = 9\n\nunused : Int\nunused = 1\n")
+      [ ( "a.hf"
+        , "module a\n\n-- a comment\n\nnine : Int\nnine = 9\n\nunused : Int\nunused = 1\n"
+        )
       ]
   r <- heffIn ["test", "c.hf"]
   want "the watch still holds after a comment-only change" (holdsOne r) r
@@ -435,7 +420,9 @@ newName = do
   first <- cold
   before <- modified "b"
   writeAll
-      [ ("a.hf", "module a\n\nnine : Int\nnine = 9\n\nunused : Int\nunused = 1\n\nmore : Int\nmore = 2\n")
+      [ ( "a.hf"
+        , "module a\n\nnine : Int\nnine = 9\n\nunused : Int\nunused = 1\n\nmore : Int\nmore = 2\n"
+        )
       ]
   r <- heffIn ["check", "c.hf"]
   want "check after a new name in the dependency" (succeeded r) r
@@ -454,7 +441,9 @@ changedDefinition : {e : HFunctor}
 changedDefinition = do
   first <- cold
   writeAll
-      [ ("a.hf", "module a\n\nnine : Int\nnine = 90\n\nunused : Int\nunused = 1\n")
+      [ ( "a.hf"
+        , "module a\n\nnine : Int\nnine = 90\n\nunused : Int\nunused = 1\n"
+        )
       ]
   r <- heffIn ["test", "c.hf"]
   want
@@ -481,7 +470,9 @@ recordDefault : {e : HFunctor}
 recordDefault = do
   project
       [ ("d.hf", options 1)
-      , ("e.hf", "module e\n\nimport d\n\nsized : Int\nsized = sizeOf { name = \"e\" }\n")
+      , ( "e.hf"
+        , "module e\n\nimport d\n\nsized : Int\nsized = sizeOf { name = \"e\" }\n"
+        )
       , ("f.hf", "module f\n\nimport e\n\n-- >>> sized\n-- 1\n")
       ]
   r <- heffIn ["test", "f.hf"]
@@ -598,7 +589,9 @@ instanceArgument : {e : HFunctor}
 instanceArgument = do
   project
       [ ("j.hf", sames "Same")
-      , ("k.hf", "module k\n\nimport j\n\nfound : List Int -> Bool\nfound xs = isSame xs xs\n")
+      , ( "k.hf"
+        , "module k\n\nimport j\n\nfound : List Int -> Bool\nfound xs = isSame xs xs\n"
+        )
       , ("l.hf", "module l\n\nimport k\n\n-- >>> found [1]\n-- True\n")
       ]
   found <- heffIn ["test", "l.hf"]
@@ -635,8 +628,12 @@ mutualTypes : {e : HFunctor}
 mutualTypes = do
   project
       [ ("t.hf", tiedTypes "")
-      , ("u.hf", "module u\n\nimport t\n\nfirstKind : Expr -> Int\nfirstKind (Block (s :: _)) = case s of\n  Let _ _ -> 1\n  Do _ -> 2\nfirstKind _ = 0\n")
-      , ("v.hf", "module v\n\nimport u\nimport t\n\n-- >>> firstKind (Block [Do (Lit 1)])\n-- 2\n")
+      , ( "u.hf"
+        , "module u\n\nimport t\n\nfirstKind : Expr -> Int\nfirstKind (Block (s :: _)) = case s of\n  Let _ _ -> 1\n  Do _ -> 2\nfirstKind _ = 0\n"
+        )
+      , ( "v.hf"
+        , "module v\n\nimport u\nimport t\n\n-- >>> firstKind (Block [Do (Lit 1)])\n-- 2\n"
+        )
       ]
   r <- heffIn ["test", "v.hf"]
   want "a mutual block's types used from another module" (holdsOne r) r

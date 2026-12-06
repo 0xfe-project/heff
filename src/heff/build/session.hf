@@ -4,28 +4,33 @@ import co
 import heff.build.cache as Cache
 import heff.build.driver as Driver
 import heff.build.load as Load
+import heff.build.store as Store
 import std.ordmap as OrdMap
 import std.filesystem
-import heff.util.files as Files
-import std.path as Path
 
 type CacheAcc =
   { done : List Driver.Checked, hashes : OrdMap.OrdMap String String }
 
-cacheDir : Load.Paths -> String
-cacheDir ps = Load.under ps (Load.under ps ps.root ".heff") Cache.versionDir
+storeDir : Load.Paths -> String
+storeDir ps = Load.under ps (Load.under ps ps.root ".heff") "cache"
 
-cachePath : Load.Paths -> String -> String
-cachePath ps m = Load.under ps (cacheDir ps) (m ^ ".hc")
+cacheBudget : Int
+cacheBudget = 1073741824
 
-thawFromDisk : {e : HFunctor}
-             -> {{ev : filesystem <: e}}
-             -> Load.Paths
-             -> Driver.Source
-             -> CacheAcc
-             -> Co e (Maybe Driver.Thawed)
-thawFromDisk ps s acc = do
-  mtxt <- Files.readFile (cachePath ps s.module)
+elabKey : (module : String) -> String
+elabKey m = "elab " ^ Cache.version ^ " " ^ m
+
+elabKeys : List Driver.Source -> List String
+elabKeys sources = List.map (\(s : Driver.Source) -> elabKey s.module) sources
+
+thawFromStore : {e : HFunctor}
+              -> {{disk : filesystem <: e}}
+              -> Store.Store
+              -> Driver.Source
+              -> CacheAcc
+              -> Co e (Maybe Driver.Thawed)
+thawFromStore store s acc = do
+  mtxt <- Store.lookup store (elabKey s.module)
   pure (case mtxt of
     Just txt -> Cache.melt acc.hashes acc.done s txt
     Nothing -> Nothing)
@@ -50,64 +55,52 @@ cacheStepLean acc s th =
 
 elaborateThroughCache : {e : HFunctor}
                       -> {{ev : filesystem <: e}}
-                      -> Load.Paths
+                      -> Store.Store
                       -> List Driver.Source
                       -> CacheAcc
                       -> Co e CacheAcc
-elaborateThroughCache ps [] acc = pure acc
+elaborateThroughCache store [] acc = pure acc
 -- the file asked for, the last, is always elaborated: its watches and
 -- spans are wanted
-elaborateThroughCache ps [s] acc = pure (cacheStep acc s Nothing)
-elaborateThroughCache ps (s :: rest) acc = do
-  th <- thawFromDisk ps s acc
-  elaborateThroughCache ps rest (cacheStepLean acc s th)
+elaborateThroughCache store [s] acc = pure (cacheStep acc s Nothing)
+elaborateThroughCache store (s :: rest) acc = do
+  th <- thawFromStore store s acc
+  elaborateThroughCache store rest (cacheStepLean acc s th)
 
-freezeOne : {e : HFunctor}
-          -> {{ev : filesystem <: e}}
-          -> Load.Paths
-          -> CacheAcc
+frozenOne : CacheAcc
+          -> Store.Store
           -> (Driver.Source, Driver.Checked)
-          -> Co e Unit
-freezeOne ps acc (s, c) =
-  if c.cached || not (List.null c.diags) then pure MkUnit
+          -> Store.Store
+frozenOne acc store (s, c) =
+  if c.cached || not (List.null c.diags) then store
   else case Cache.freeze acc.hashes acc.done s c of
-    Just out -> do
-      ok <- Files.writeFile (cachePath ps c.module) out
-      pure MkUnit
-    Nothing -> pure MkUnit
+    Just out -> Store.insert store (elabKey c.module) out
+    Nothing -> store
 
-freezeAll : {e : HFunctor}
-          -> {{ev : filesystem <: e}}
-          -> Load.Paths
-          -> CacheAcc
-          -> List (Driver.Source, Driver.Checked)
-          -> Co e Unit
-freezeAll ps acc [] = pure MkUnit
-freezeAll ps acc (p :: rest) = do
-  freezeOne ps acc p
-  freezeAll ps acc rest
+type Cached = { acc : CacheAcc, store : Store.Store }
 
 cachedAcc : {e : HFunctor}
           -> {{ev : filesystem <: e}}
+          -> Store.Store
           -> Load.Loaded
-          -> Co e CacheAcc
-cachedAcc l = do
+          -> Co e Cached
+cachedAcc store l = do
   acc <-
-    elaborateThroughCache
-      l.paths
-      l.sources
-      { done = Nil, hashes = OrdMap.empty }
-  ok <- Files.makeDirectory (cacheDir l.paths)
-  freezeAll l.paths acc (List.zip l.sources acc.done)
-  pure acc
+    elaborateThroughCache store l.sources { done = Nil, hashes = OrdMap.empty }
+  flushed <-
+    Store.flush
+      (List.foldl (frozenOne acc) store (List.zip l.sources acc.done))
+  pure { acc = acc, store = flushed }
 
 cachedProgram : {e : HFunctor}
               -> {{ev : filesystem <: e}}
               -> Load.Loaded
               -> Co e (List Driver.Checked)
 cachedProgram l = do
-  acc <- cachedAcc l
-  pure acc.done
+  store <- Store.open (storeDir l.paths)
+  c <- cachedAcc store l
+  trimmed <- Store.trim c.store cacheBudget (elabKeys l.sources)
+  pure c.acc.done
 
 type Kept = { checked : Driver.Checked, frozen : String }
 
@@ -146,59 +139,56 @@ elaborateWhere : {e : HFunctor}
                -> {{ev : filesystem <: e}}
                -> (Driver.Source -> Bool)
                -> OrdMap.OrdMap String Kept
-               -> Load.Paths
+               -> Store.Store
                -> List Driver.Source
                -> WhereAcc
                -> Co e WhereAcc
-elaborateWhere full kept ps [] w = pure w
-elaborateWhere full kept ps (s :: rest) w =
-  if full s then elaborateWhere full kept ps rest (whereFull kept w s)
+elaborateWhere full kept store [] w = pure w
+elaborateWhere full kept store (s :: rest) w =
+  if full s then elaborateWhere full kept store rest (whereFull kept w s)
   else do
-    th <- thawFromDisk ps s w.acc
-    elaborateWhere full kept ps rest (whereThawed w s th)
+    th <- thawFromStore store s w.acc
+    elaborateWhere full kept store rest (whereThawed w s th)
+
+type Fresh = { kept : OrdMap.OrdMap String Kept, store : Store.Store }
 
 -- a text `full` takes may be one not on disk, a renaming tried: it is
 -- kept, not written to the cache
-keepFresh : {e : HFunctor}
-          -> {{ev : filesystem <: e}}
-          -> (Driver.Source -> Bool)
-          -> Load.Paths
+keepFresh : (Driver.Source -> Bool)
           -> CacheAcc
-          -> OrdMap.OrdMap String Kept
-          -> List (Driver.Source, Driver.Checked)
-          -> Co e (OrdMap.OrdMap String Kept)
-keepFresh full ps acc kept [] = pure kept
-keepFresh full ps acc kept ((s, c) :: rest) =
-  if not (List.null c.diags) then keepFresh full ps acc kept rest
+          -> Fresh
+          -> (Driver.Source, Driver.Checked)
+          -> Fresh
+keepFresh full acc f (s, c) =
+  if not (List.null c.diags) then f
   else case Cache.freeze acc.hashes acc.done s c of
     Just out ->
       if full s
-      then keepFresh
-          full
-          ps
-          acc
-          (OrdMap.insert kept s.path { checked = c, frozen = out })
-          rest
-      else do
-        ok <- Files.writeFile (cachePath ps c.module) out
-        keepFresh full ps acc kept rest
-    Nothing -> keepFresh full ps acc kept rest
+      then { f
+           | kept = OrdMap.insert f.kept s.path { checked = c, frozen = out }
+           }
+      else { f | store = Store.insert f.store (elabKey c.module) out }
+    Nothing -> f
 
 cachedWhere : {e : HFunctor}
             -> {{ev : filesystem <: e}}
             -> (Driver.Source -> Bool)
             -> OrdMap.OrdMap String Kept
-            -> Load.Paths
+            -> Store.Store
             -> List Driver.Source
             -> Co e Elaborated
-cachedWhere full kept ps sources = do
+cachedWhere full kept store sources = do
   w <-
     elaborateWhere
       full
       kept
-      ps
+      store
       sources
       { acc = { done = Nil, hashes = OrdMap.empty }, fresh = Nil }
-  ok <- Files.makeDirectory (cacheDir ps)
-  more <- keepFresh full ps w.acc kept (List.reverse w.fresh)
-  pure { program = w.acc.done, kept = more }
+  let more : Fresh =
+    List.foldl
+      (keepFresh full w.acc)
+      { kept = kept, store = store }
+      (List.reverse w.fresh)
+  flushed <- Store.flush more.store
+  pure { program = w.acc.done, kept = more.kept }

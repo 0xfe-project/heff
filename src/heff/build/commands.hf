@@ -23,6 +23,7 @@ import heff.lsp.report as Report
 import heff.syntax.fixity as Fixity
 import heff.syntax.format as Format
 import heff.util.files as Files
+import heff.util.hash as Hash
 import heff.util.hostpath as HostPath
 import std.filesystem
 import std.io
@@ -756,19 +757,17 @@ type BackIn =
   , hashes : OrdMap.OrdMap String String
   , modules : List String
   , fuel : Bool
+  , store : Store.Store
   }
-
-storeDirOf : Load.Paths -> String
-storeDirOf ps = Load.under ps (Load.under ps ps.root ".heff") "cache"
 
 backKey : String -> String -> String
 backKey id m = "back " ^ id ^ " " ^ m
 
-cacheBudget : Int
-cacheBudget = 1073741824
-
-backKeys : String -> List String -> List String
-backKeys id modules = List.map (backKey id) ("_" :: modules)
+usedKeys : String -> List String -> List String
+usedKeys id modules =
+  List.append
+    (List.map Session.elabKey modules)
+    (List.map (backKey id) ("_" :: modules))
 
 readBacks : {e : HFunctor}
           -> {{disk : filesystem <: e}}
@@ -971,9 +970,9 @@ keptWritten bi store dir id program texts backs done out =
          trimmed <-
            Store.trim
              stamped
-             cacheBudget (case real of
-               Right r -> stampKey id st r :: backKeys id bi.modules
-               Left _ -> backKeys id bi.modules)
+             Session.cacheBudget (case real of
+               Right r -> stampKey id st r :: usedKeys id bi.modules
+               Left _ -> usedKeys id bi.modules)
          done)
     (MkPair out.parts out.errors)
 
@@ -1024,7 +1023,7 @@ programOf : BackIn
           -> String
 programOf bi rt available r = case OrdMap.lookup bi.hashes r.key of
   Just rootHash ->
-    Cache.strHash
+    Hash.strHash
       (BackCache.programMadeOf
          r.key
          rootHash
@@ -1065,7 +1064,7 @@ keptParts : {e : HFunctor}
           -> Co e Unit
 keptParts bi dir rt done c available r = do
   id <- Identity.compilerIdentity
-  store <- Store.open (storeDirOf bi.paths)
+  let store = bi.store
   stamp <- stampOf store id dir
   let program = programOf bi rt available r
   standing <-
@@ -1134,8 +1133,8 @@ jsKeptWritten bi store outPath id texts backs done out =
                  , jss = out.jss
                  , works = Nil
                  }))
-           cacheBudget
-           (backKeys id bi.modules)
+           Session.cacheBudget
+           (usedKeys id bi.modules)
        done)
     out.output
 
@@ -1153,7 +1152,7 @@ jsKept : {e : HFunctor}
        -> Co e Unit
 jsKept bi outPath done c available r = do
   id <- Identity.compilerIdentity
-  store <- Store.open (storeDirOf bi.paths)
+  let store = bi.store
   texts <- if id == "" then pure Nil else readBacks store id ("_" :: bi.modules)
   jsKeptWritten
       bi
@@ -1249,12 +1248,13 @@ compileDiags bi sources file name outPath done badL checked = do
   if badL || anyErrors cs then exit 1
   else compileLast bi sources file name outPath done cs
 
-backInOf : Bool -> Load.Loaded -> Session.CacheAcc -> BackIn
-backInOf fuel l acc =
+backInOf : Bool -> Load.Loaded -> Session.Cached -> BackIn
+backInOf fuel l cached =
   { paths = l.paths
-  , hashes = acc.hashes
-  , modules = List.map (\(c : Driver.Checked) -> c.module) acc.done
+  , hashes = cached.acc.hashes
+  , modules = List.map (\(c : Driver.Checked) -> c.module) cached.acc.done
   , fuel = fuel
+  , store = cached.store
   }
 
 compileThen : {e : HFunctor}
@@ -1272,9 +1272,11 @@ compileThen : {e : HFunctor}
 compileThen fuel name outPath file done = do
   l <- load file
   badL <- printErrs "heff" l.errors 0
-  acc <- Session.cachedAcc l
+  store <- Store.open (Session.storeDir l.paths)
+  cached <- Session.cachedAcc store l
+  let acc = cached.acc
   compileDiags
-      (backInOf fuel l acc)
+      (backInOf fuel l cached)
       l.sources
       file
       name
@@ -1623,7 +1625,9 @@ cLoadedOr : {e : HFunctor}
           -> Co e Unit
 cLoadedOr fuel failed l name outPath file done = do
   badL <- printErrs "heff" l.errors 0
-  acc <- Session.cachedAcc l
+  store <- Store.open (Session.storeDir l.paths)
+  cached <- Session.cachedAcc store l
+  let acc = cached.acc
   cs0 <- refusedChecked "c" l.sources acc.done
   let cs = unfueledWarned fuel cs0
   putFileDiags cs
@@ -1633,7 +1637,7 @@ cLoadedOr fuel failed l name outPath file done = do
          (file ^ ": it does not check")
          (firstErrorOf cs))
   else compileLastC
-      (backInOf fuel l acc)
+      (backInOf fuel l cached)
       l.sources
       file
       name

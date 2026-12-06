@@ -3,18 +3,18 @@ module heff.build.store
 import bytes as Bytes
 import co
 import exception
-import heff.build.cache as Cache
 import heff.build.decoder as Decoder
 import heff.build.serial as Serial
 import heff.util.files as Files
 import std.file as File
 import std.filesystem
+import std.hashmap as HashMap
 import std.ordmap as OrdMap
 import std.path as Path
 import string as String
 
 format : String
-format = "heff-store/1"
+format = "heff-store/2"
 
 type Place = { segment : String, at : Int, bytes : Int }
 
@@ -34,17 +34,20 @@ inDirectory directory name = Path.join directory name
 indexPath : String -> Path.Path
 indexPath directory = inDirectory directory "index"
 
+sumOf : String -> String
+sumOf text = debug (HashMap.strHash text)
+
 recordText : String -> String -> String
 recordText key value =
   Serial.tokStr key
   ^ " "
   ^ Serial.tokStr value
   ^ " "
-  ^ Serial.tokStr (Cache.strHash value)
+  ^ Serial.tokStr (sumOf value)
 
 checked : String -> String -> String -> Decoder.Dec (String, String)
 checked key value sum =
-  if sum == Cache.strHash value then Decoder.pure (key, value)
+  if sum == sumOf value then Decoder.pure (key, value)
   else Decoder.fail
 
 record : Decoder.Dec (String, String)
@@ -296,17 +299,38 @@ placedIn segment places laid =
     places
     laid
 
+changedOnto : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> Store
+            -> OrdMap.OrdMap String String
+            -> List (String, String)
+            -> Co e (OrdMap.OrdMap String String)
+changedOnto s acc [] = pure acc
+changedOnto s acc ((key, value) :: rest) = case OrdMap.lookup s.places key of
+  Just p ->
+    if p.bytes == String.length (recordText key value)
+    then do
+      text <- recordAt s.directory p
+      changedOnto
+          s
+          (if valueFor key text == Just value then acc
+           else OrdMap.insert acc key value)
+          rest
+    else changedOnto s (OrdMap.insert acc key value) rest
+  Nothing -> changedOnto s (OrdMap.insert acc key value) rest
+
 flush : {e : HFunctor}
       -> {{disk : filesystem <: e}}
       -> Store
       -> Co e Store
-flush s =
-  if OrdMap.size s.pending == 0 then pure s
+flush s = do
+  pending <- changedOnto s OrdMap.empty (OrdMap.toList s.pending)
+  if OrdMap.size pending == 0 then pure { s | pending = OrdMap.empty }
   else do
     made <- Files.makeDirectory s.directory
-    let laid = laidOut s.pending
+    let laid = laidOut pending
     let text = String.join (List.reverse laid.records) " "
-    let segment = Cache.strHash text ^ segmentEnding
+    let segment = sumOf text ^ segmentEnding
     written <- writeWhole s.directory segment text
     if written
     then do

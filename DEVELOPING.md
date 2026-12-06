@@ -97,7 +97,7 @@ that against the tag, makes the release and the VS Code extension, tries
 each archive where there is a runner for it, and publishes them.
 
 `make clean` removes what the builds and the tests made under `.heff/`,
-keeping the caches (`vN/`, `bN/`, `cache/`, the parts zig built in `out/heff.o/`
+keeping the caches (`cache/`, the parts zig built in `out/heff.o/`
 and `out/native.o/`, and those built under ASan in
 `ref/native-asan.o/`); it never touches the seed.
 
@@ -186,7 +186,7 @@ the table.
 ## What is made
 
 All that is made is under `.heff/`: the compiler built (`out/`), the
-cache of compiled modules (`vN/`), the backends' cache (`cache/`), the
+cache of compiled modules and the backends' (`cache/`), the
 programs `heff build` makes (`bin/`, their C in `build/`), what `heff
 run` runs (`run/`), the tests' work directories (`ref/`), and zig's
 own cache of the parts it builds (`zig-cache/`, this checkout's alone,
