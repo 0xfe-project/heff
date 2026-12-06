@@ -1,4 +1,5 @@
 ---
+uuid: 23ac8a30-7b5e-42a9-958b-f91ff1c4852d
 title: A web service
 ---
 
@@ -234,7 +235,7 @@ done ts r n = finished n ts (todoAt n ts.list)
 `done` takes `n` too, what the path captures, as the routes below say.
 A handler is a function like any other, so it is checked as one, with
 no server around it: the lines under `-- | >>>` are tests of `heff
-test`, as in [the chapter on tests](tests.md).
+test`, as in [the chapter on tests](3724936e-1000-42d1-a355-8b246bb8a901).
 
 ```haskell
 -- (each event sent on each stream)
@@ -458,7 +459,7 @@ The router answers a path it has, asked for by a method it has not,
 (a `HEAD` is answered as the `GET`, its body not sent); any other
 request is `noPage`'s. A path may have more than this one: a segment a
 pattern matches, the rest of the path, a query's value or a header
-asked for, each on [std.http.router](../api/std/http/router.md).
+asked for, each on [[bde96e86-7ec6-5d1c-a26f-f4f08dedd810]].
 
 ## Serving, and stopping
 
@@ -666,6 +667,6 @@ too.
 The server has more to it than this chapter uses: time limits for slow
 clients, how much a stream may have waiting to be written, and
 WebSocket (`Upgraded`), each in
-[std.http.bocserver](../api/std/http/bocserver.md). For many streams at
-once, [std.http.broadcast](../api/std/http/broadcast.md) sends to them
+[[2ad507b6-503b-54b3-a370-0183abd8824c]]. For many streams at
+once, [[7260b86e-558b-5029-8b8a-c31276325e78]] sends to them
 from shards of their own, in parallel.

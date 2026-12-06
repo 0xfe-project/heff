@@ -1,4 +1,5 @@
 ---
+uuid: bf57b79d-cd13-41ed-9396-3874f999d8a9
 title: Runes and strings
 ---
 
@@ -62,22 +63,22 @@ report what n = "\(n) \(what): [\(what ^ "!")]"
 
 What is done with them is in the library:
 
-- strings: [`string`](../../api/string.md), imported as `import string
-  as String`, such as [`String.length`](../../api/string.md#length),
-  [`String.slice`](../../api/string.md#slice),
-  [`String.runes`](../../api/string.md#runes),
-  [`String.split`](../../api/string.md#split) and
-  [`String.join`](../../api/string.md#join);
-  [`String.mapBytes`](../../api/string.md#mapBytes),
-  [`String.mapRunes`](../../api/string.md#mapRunes) and
-  [`String.foldBytes`](../../api/string.md#foldBytes) go through a
+- strings: [`string`](4f632198-c3af-5a7e-9100-7eeb7bf41adc), imported as `import string
+  as String`, such as [`String.length`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#length),
+  [`String.slice`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#slice),
+  [`String.runes`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#runes),
+  [`String.split`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#split) and
+  [`String.join`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#join);
+  [`String.mapBytes`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#mapBytes),
+  [`String.mapRunes`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#mapRunes) and
+  [`String.foldBytes`](4f632198-c3af-5a7e-9100-7eeb7bf41adc#foldBytes) go through a
   string byte by byte or rune by rune without making a list of them;
-- what every module has, the [prelude](../../api/prelude.md)'s: `^`
+- what every module has, the [[b3d3406d-ad88-53c6-9782-2a0ffdccbffa]]'s: `^`
   joins two, and groups to the left: `s ^ a ^ b` is `(s ^ a) ^ b`, so a
   string that nothing else holds is grown in place; `==` and `<` compare
   two by their bytes; `parseInt` and `parseFloat` read a number;
   `for c in s` goes through its runes;
-- runes: [`rune`](../../api/rune.md), imported as `import rune as Rune`.
+- runes: [`rune`](b73efce9-f067-549c-b86a-9e1ec5d640c0), imported as `import rune as Rune`.
 
 JavaScript's own UTF-16 text is another type, `JSString`: see
-[Providers](../providers.md#jsstring).
+[[3600033b-030a-43a3-a2c1-96886cc86c16#jsstring]].

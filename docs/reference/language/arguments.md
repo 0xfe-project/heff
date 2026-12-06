@@ -1,4 +1,5 @@
 ---
+uuid: f668a55e-3ca8-479f-bcf4-0df4502e14d6
 title: Implicit and instance arguments
 ---
 
@@ -101,7 +102,7 @@ An instance is in scope:
 - in the definitions after it;
 - in the modules that import its module, by name or by alias;
 - in the modules that import one whose
-  [export list](modules.md#exports) names it;
+  [export list](8077505d-2b3a-474a-874d-d9634de13493#exports) names it;
 - not in the modules that import those.
 
 The same instance reached by two of these is one instance.
@@ -135,7 +136,7 @@ more than one is E0342, whatever their values. So an import can turn a
 search into an error, but never into a different answer. Evidence that
 an effect is in a world, `h <: e`, that no instance in scope is, is
 found by where `h` is in the world instead, as `(x := _)` finds it (see
-[giving the evidence](effects.md#giving-the-evidence)): none is E0355,
+[giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)): none is E0355,
 more than one E0356.
 
 An instance may take implicit and instance arguments of its own:
@@ -225,16 +226,16 @@ The prelude has three theories most types have:
 
 | Theory | Use | `"hi"` | `'a'` |
 |---|---|---|---|
-| [`Equality`](../../api/prelude.md#Equality) | `==`, `/=`, `equal` | | |
-| [`Debug`](../../api/prelude.md#Debug) | `debug x`: the value as source code | `"\"hi\""` | `"'a'"` |
-| [`Show`](../../api/prelude.md#Show) | `show x`: the value as text for a reader | `"hi"` | `"a"` |
+| [`Equality`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Equality) | `==`, `/=`, `equal` | | |
+| [`Debug`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Debug) | `debug x`: the value as source code | `"\"hi\""` | `"'a'"` |
+| [`Show`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Show) | `show x`: the value as text for a reader | `"hi"` | `"a"` |
 
 `Debug` is what tests use to print values, so two different values never
 look the same. `Show` is Rust's `Display`; `Debug` is its `Debug`.
 
 Which types have instances of them is on the
-[prelude's page](../../api/prelude.md); a fixed-width number's
-instances are in its module, such as [`int64`](../../api/int64.md).
+[prelude's page](b3d3406d-ad88-53c6-9782-2a0ffdccbffa); a fixed-width number's
+instances are in its module, such as [`int64`](3649f743-809f-5936-8350-3d1e61edac44).
 
 ## Coercions
 
@@ -255,7 +256,7 @@ hello = greet "ann"
 
 Where an expression of one type is given and another is expected, and
 the two do not unify, heff looks for an instance of the prelude's
-[`Coe`](../../api/prelude.md#Coe) of the two, `Coe String Name`, and
+[`Coe`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Coe) of the two, `Coe String Name`, and
 puts its `coe` around the expression: `greet "ann"` is
 `greet (coe "ann")`. The instance is found as an instance argument is,
 among those in scope, by the same rules. Otherwise nothing changes:
@@ -281,7 +282,7 @@ Rules:
 - `coe x` says it explicitly.
 
 The prelude has one coercion, `Coe (Lazy a) a`: a delayed value given
-where its value is wanted is forced ([Lazy values](lazy.md)).
+where its value is wanted is forced ([[ff47d36b-a785-464d-a4af-211a66f953a6]]).
 
 ## Errors
 

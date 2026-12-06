@@ -1,4 +1,5 @@
 ---
+uuid: 3600033b-030a-43a3-a2c1-96886cc86c16
 title: Providers
 ---
 
@@ -19,17 +20,17 @@ library declares them.
 
 ## Where each runs
 
-- `lib/std/`'s effects are the system's, with C providers: `std.io`,
-  `std.filesystem`, `std.process`, `std.progress`, `std.http`,
-  `std.net`, `std.reactor`, `std.signal`, `std.terminal`.
-- `std.crypto`'s signatures are C's alone, OpenSSL's libcrypto (3.0 or
+- `lib/std/`'s effects are the system's, with C providers: [[f9ba8603-b983-57f3-b731-c2f8b3fadf79]],
+  [[191ebf47-c40a-557b-8bb4-55519c829b30]], [[98bd4f04-e240-5e80-8017-55d2c577c385]], [[583362de-1cc6-5b41-bbda-9f50ab854088]], [[5f05e449-378f-5eeb-a152-a1ba075d6a05]],
+  [[86ca8fad-8695-5906-83ed-6db76d282a22]], [[bf9fe94d-bdd2-50be-ac34-fa1adfbe03d5]], [[f2e712f7-b945-5b10-86e8-eaa8bb458da8]], [[4ee35b36-f8a6-5635-a0f4-d7b2541a3869]].
+- [[a499e1ba-8c99-51e7-a1e8-c45333722049]]'s signatures are C's alone, OpenSSL's libcrypto (3.0 or
   later) linked into the program by pkg-config's `libcrypto`: a program
   importing it is built where libcrypto's headers and pkg-config are.
-- `std.reference` and `std.time` have both a C and a JavaScript
+- [[2eed8745-6c8c-5ae3-9ce9-276cd182d7b4]] and [[9e9ada91-3e90-557a-968f-c5bc7a91882d]] have both a C and a JavaScript
   provider.
-- `lib/browser/`'s are the browser's, JavaScript only: `browser.dom`,
-  `browser.http`, `browser.gpu` (WebGPU's; where the browser has no
-  WebGPU, `open` gives `Left`), and `browser.js`, which has only a type.
+- `lib/browser/`'s are the browser's, JavaScript only: [[91c41e01-5547-5895-8204-f07466466d43]],
+  [[5e2ca27c-fbf2-5ce0-8964-55c9294558bc]], [[94793ef6-73a2-5eef-8264-eed1d7e5f373]] (WebGPU's; where the browser has no
+  WebGPU, `open` gives `Left`), and [[1ea4f008-a3fc-563e-b290-6e0fb5905050]], which has only a type.
 
 A JavaScript provider that only runs in a page says so:
 `export const $host = "page"`.
@@ -39,7 +40,7 @@ A backend refuses what it cannot run, at the import:
 - a C program importing a module of `lib/browser/` is E0351;
 - a page importing an effect with only a C provider, or a module that
   imports one, is E0352. A module that imports only pure modules, such
-  as `std.path`, is fine.
+  as [[19380116-05a6-5431-b11f-6eaf22c39884]], is fine.
 
 An effect of a program's own with no provider for the backend is an
 error where it is used: it "is not provided here".
@@ -76,7 +77,7 @@ reads them with `heff_bytes_data`.
 
 ### JSString
 
-`browser.js`'s `JSString` is JavaScript's own UTF-16 text. `toJS` makes
+[[1ea4f008-a3fc-563e-b290-6e0fb5905050]]'s `JSString` is JavaScript's own UTF-16 text. `toJS` makes
 one from a `String`, and `fromJS` turns one back. A `JSString` field
 reaches a provider as a plain JavaScript string, with no helper.
 
@@ -206,7 +207,7 @@ cocoa = { libs = ["objc"], frameworks = ["AppKit", "CoreGraphics"] }
 - A flag several modules ask for is given once.
 - When neither pkg-config nor the C compiler knows where a library is,
   the program's `build.hf` says where to look, with `includeDirs` and
-  `libDirs` (see [Projects](projects.md#programs)).
+  `libDirs` (see [[6429c506-74e1-4500-a140-e764f48fe926#programs]]).
 - Programs are built for the machine they are built on, so pkg-config
   gives that machine's flags. A provider that uses a framework on macOS
   and something else elsewhere keeps the macOS part under
@@ -287,10 +288,10 @@ providers can.
 ## Scoped operations
 
 A thing that must be let go of, such as an open file, is acquired and
-let go of by operations of the effect's own, such as `std.file`'s `open`
+let go of by operations of the effect's own, such as [[6ccd1627-153c-59c3-b483-fb940fc2b460]]'s `open`
 and `close`, and held by a `with` that does both around its body, such
 as `with f := File.open path do`. See [a thing held by a
-`with`](../api/resource.md).
+`with`](5f4ec36b-0375-52e7-b276-35ae22fa892f).
 
 - The provider lets go of the thing once: an operation on it after is
   an error of the effect's (a file's, `EBADF`), never one on a thing
@@ -327,7 +328,7 @@ member of a struct of its own:
 | `cancel(w)` | undo it |
 
 The provider takes the first step itself. If it is not done, it returns
-`heff_outside(w, f, k)`: outside `std.reactor`, this waits there; inside,
+`heff_outside(w, f, k)`: outside [[bf9fe94d-bdd2-50be-ac34-fa1adfbe03d5]], this waits there; inside,
 the wait stays pending while other threads run, and `f` of its answer
 goes to `k` when it is done.
 

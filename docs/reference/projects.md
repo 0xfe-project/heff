@@ -1,4 +1,5 @@
 ---
+uuid: 6429c506-74e1-4500-a140-e764f48fe926
 title: Projects
 ---
 
@@ -104,13 +105,13 @@ defining `build`, of type `Build`:
 | `backend` | `C` for a native program, `Page` for a web page's script |
 | `run` | the definition run, usually `main` |
 | `ships` | files and directories of the project that `heff install` puts beside the program; default `[]` |
-| `fuel` | `True` to build it with fuel: every loop ticked, so that std.fuel's `limited` stops a loop with no operation in it, at a cost to every loop (see [Fuel](commands.md#fuel)); default `False` |
+| `fuel` | `True` to build it with fuel: every loop ticked, so that std.fuel's `limited` stops a loop with no operation in it, at a cost to every loop (see [Fuel](304ecefd-795a-4e09-8930-62ef3b79db3e#fuel)); default `False` |
 | `includeDirs` | directories where the C compiler also looks for headers, from the project's root when relative; default `[]` |
 | `libDirs` | directories where the C compiler also looks for libraries, from the project's root when relative; default `[]` |
 
 `includeDirs` and `libDirs` matter only where a module the program
 imports links a library that pkg-config does not know (see
-[Libraries and frameworks](providers.md#libraries-and-frameworks)).
+[Libraries and frameworks](3600033b-030a-43a3-a2c1-96886cc86c16#libraries-and-frameworks)).
 
 `heff build` builds every program into `.heff/bin/`. `heff install`
 builds them to run fastest, into `~/.heff/bin/`, with what they ship.
@@ -125,8 +126,8 @@ A program imports only what its backend has:
 
 | Modules | Backends |
 |---|---|
-| `lib/`'s own, such as `co`, `json`, `resource` | every backend |
-| `std.*` | `C`; but `std.reference`, `std.time`, `std.path`, `std.map`, `std.ordmap`, `std.set`, `std.hashmap`, `std.hashtable`, `std.cli`, `std.cli.interactive`, `std.terminal.widget`, `std.doc` and `std.math` work on every backend |
+| `lib/`'s own, such as [[6c5be583-e119-5f2c-ada6-a30611f26515]], [[41eb4b3f-3b59-5fe5-b7ce-49e4352f5cd5]], [[5f4ec36b-0375-52e7-b276-35ae22fa892f]] | every backend |
+| `std.*` | `C`; but [[2eed8745-6c8c-5ae3-9ce9-276cd182d7b4]], [[9e9ada91-3e90-557a-968f-c5bc7a91882d]], [[19380116-05a6-5431-b11f-6eaf22c39884]], [[ad23f4f1-ffbc-59c1-aaf6-dc0f70a4f48e]], [[1a251cac-0314-5e99-9b9d-06b629cddfa8]], [[a190a65e-c16a-58fe-a52f-63aa33810155]], [[9f8e1892-d1fa-52d6-90c8-be27d23881b1]], [[889b3637-5c86-5c6c-b25d-75a5ca2f9f56]], [[75db57e4-f473-5664-9930-e272477ebab5]], [[23037a52-dd5d-5564-a5bc-d0096d0e6125]], [[9fbdc566-53b6-559e-ac15-da2725fd5810]], [[ea799c8b-9b25-5ccc-af42-ea77a4c1cdcc]] and [[4ff712ba-5023-5f1b-99a4-7eacc72138fb]] work on every backend |
 | `browser.*` | `Page` |
 
 A C program importing a `browser.*` module is E0351, and a page

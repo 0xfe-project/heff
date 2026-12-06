@@ -1,4 +1,5 @@
 ---
+uuid: 304ecefd-795a-4e09-8930-62ef3b79db3e
 title: Commands
 ---
 
@@ -67,7 +68,7 @@ to what was typed, except for `heff` alone.
 | `--update` | write golden texts |
 | `--watch` | test again at each change |
 
-See [Tests](tests.md) and [Benchmarks](benchmarks.md).
+See [[4cb67160-65f2-4bc9-bbd4-9c3f74f6c93b]] and [[9e835a84-3b54-4e4a-9604-ef62e134d0d2]].
 
 ## Reference pages
 
@@ -78,7 +79,7 @@ as `heff check` prints it and its doc comment, the doc tests shown as
 examples. What the module claim does not list has no entry.
 
 - Without `--out`, the pages are printed. With `--out DIR`, a module
-  `std.path` is written to `DIR/std/path.md`, and `DIR/index.md`
+  [[19380116-05a6-5431-b11f-6eaf22c39884]] is written to `DIR/std/path.md`, and `DIR/index.md`
   lists the modules, each with the first sentence of its header
   comment.
 - Each definition's heading ends in `{#NAME}`, its anchor: the name

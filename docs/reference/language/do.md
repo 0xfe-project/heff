@@ -1,4 +1,5 @@
 ---
+uuid: 70780af9-97e2-4beb-a0a2-c0fe0836a5ea
 title: do
 ---
 
@@ -25,7 +26,7 @@ A `do` block is a computation written as statements:
 
 `x <- e` is `bind e (\x -> ...)`, using whatever `bind` and `pure` are
 in scope. No `Monad` instance is needed. A pattern that binds must
-match every value ([Patterns that bind](definitions.md#patterns-that-bind)).
+match every value ([Patterns that bind](32097da4-ab39-48e2-a8f3-48f49abf2e8d#patterns-that-bind)).
 
 ## Statements
 
@@ -57,7 +58,7 @@ firstLong ws = run do
 - `break` leaves the innermost loop; `continue` starts its next turn.
 - `return e` ends the whole block with `e`.
 - An `if` among the statements may have no `else`, an `if let p = e`
-  too ([expressions](definitions.md#expressions)). The arms of an `if`
+  too ([expressions](32097da4-ab39-48e2-a8f3-48f49abf2e8d#expressions)). The arms of an `if`
   or `case` among the statements are statements too.
 - `let p = e else s` binds `p`'s names for the statements after it when
   `e` matches `p`, and runs `s` otherwise. `s`, a statement or the
@@ -81,7 +82,7 @@ A lambda cannot set the block's variables, and cannot use `(<- c)`,
 variable's value at the time the lambda is made.
 
 `for` goes through anything with an
-[`Iterate`](../../api/prelude.md#Iterate) instance, such as a list, a
+[`Iterate`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Iterate) instance, such as a list, a
 string (each `Rune`) or `range a b`.
 
 ## Pure code
@@ -133,7 +134,7 @@ total words = do
   variables as they were when the `try` began.
 
 Releasing a resource is not `try`'s job: a resource is held by a `with`
-of its own effect, such as `with f := File.open path do` of `std.file`.
+of its own effect, such as `with f := File.open path do` of [[6ccd1627-153c-59c3-b483-fb940fc2b460]].
 
 ## with
 
@@ -158,7 +159,7 @@ said c = do
 ```
 
 `with e as x do` runs the statements under it as the body of the
-[`with`](../../api/resource.md) `e`, such as `withProcess c`, with `x`
+[`with`](5f4ec36b-0375-52e7-b276-35ae22fa892f) `e`, such as `withProcess c`, with `x`
 what it holds. It is `e (\x -> do ...)`, written as a
 statement. Where `e` hands its body a tuple, `with e as (a, b) do`
 takes it apart: `e (\p -> case p of (a, b) -> do ...)`.
@@ -217,7 +218,7 @@ but that closes nothing. The document is the page's, and the program
 still has it wherever it passed it on: in a handler set on an element
 and run later, or to another effect by value.
 
-There are custodians (the `custodian` module). A
+There are custodians (the [[b8786197-72a1-5c6e-ae54-468c943757ec]] module). A
 custodian is a runtime object that the program holds as a value. Every
 thing a `with` holds is in the custody of one, and `with k :=
 Custodian.custody do` is how a thing comes to be in `k`'s:
@@ -368,7 +369,7 @@ whole group is handed to the handler that owns what they are bound to,
 which decides what the names are in the body, when and where the body
 runs, and what happens at its end: here one behaviour on both cowns, `a`
 and `b` what they hold, written back when it ends; with
-`std.file`'s `open path`, a file opened, the body run with it,
+[[6ccd1627-153c-59c3-b483-fb940fc2b460]]'s `open path`, a file opened, the body run with it,
 and closed; with `r := BOC.await act`, `act` run outside every
 behaviour, and the body a behaviour once it has come to `r`.
 
@@ -459,7 +460,7 @@ the count it starts from, and `get` and `put` are its own count's. The
 holder's `held` is given the body as a computation of that world, and
 handles what it has beyond `e`, here by `runState`; the `with` comes to
 `("done", 60)`. The body's evidence is found in its world
-([giving the evidence](effects.md#giving-the-evidence)): an effect the
+([giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)): an effect the
 world adds is the body's own, even where `e` has it too, and `print`
 is `e`'s `stdio`, through the `io` in scope, with nothing written. A
 world `\w -> stdio <+> w` makes a `with` whose holder sends what its
@@ -509,5 +510,5 @@ later, `p` checked again, until it holds.
   A `with ... once` of a handler without one, a file or a custodian's
   custody, is a type error (E0341).
 
-`with`, `as` and `once` are [keywords](definitions.md#keywords): none
+`with`, `as` and `once` are [keywords](32097da4-ab39-48e2-a8f3-48f49abf2e8d#keywords): none
 is a name.

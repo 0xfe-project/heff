@@ -1,11 +1,12 @@
 ---
+uuid: ff8df0ce-d4d7-4354-9d6c-d2dad897d4d1
 title: Theories
 ---
 
 A theory says what a type has: `Equality` a type's equality, `Debug`
 how its values are written, `Coe` how one type is taken as another. An
 instance is a value of a theory, and an
-[instance argument](arguments.md#instance-arguments) asks for one.
+[instance argument](f668a55e-3ca8-479f-bcf4-0df4502e14d6#instance-arguments) asks for one.
 
 A theory's fields may be types, not only values:
 
@@ -154,6 +155,6 @@ prelude's, and an instance of one is no instance of the other.
 ## Instances
 
 How an instance is declared, and how heff finds one, is on
-[Implicit and instance arguments](arguments.md#declaring-an-instance).
+[[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]].
 The arithmetic and comparison operators are theories' operations: see
-[Operators are theories](operators.md#operators-are-theories).
+[Operators are theories](7783b2cf-5cf5-4daf-857f-d211473e2b0f#operators-are-theories).

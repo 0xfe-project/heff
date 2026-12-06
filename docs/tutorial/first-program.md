@@ -1,4 +1,5 @@
 ---
+uuid: a1df7bad-7a53-45d6-9306-a169846193b1
 title: A first program
 ---
 
@@ -88,7 +89,7 @@ its path under `src/`.
 
 `main`'s type says what it does: it is a computation (`Co stdio Unit`)
 in the world of the standard streams (`stdio`), and nothing else, so it
-can `print`. [Chapter 3](effects.md#printing-the-todos) explains worlds,
+can `print`. [[eb94eecc-6bc0-4420-8cc1-c2b5bc4edcc7#printing-the-todos]] explains worlds,
 and computations that run in any world that has what they need.
 
 ## Testing it
@@ -102,4 +103,4 @@ ok    test/greeting.hf  0/0, tests 1/1
 ```
 
 `heff test` checks the doc tests in `src/`, and runs the tests in
-`test/`. Chapter 6 covers tests in full.
+`test/`. [[3724936e-1000-42d1-a355-8b246bb8a901]] covers them in full.

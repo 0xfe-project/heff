@@ -1,4 +1,5 @@
 ---
+uuid: 4cb67160-65f2-4bc9-bbd4-9c3f74f6c93b
 title: Tests
 ---
 
@@ -76,10 +77,10 @@ printed with the seed to run it again (`--seed N`). The default seed is
 fixed, so every run is the same.
 
 Values are compared and printed by their `Debug`. A type of your own needs
-an instance: see [Implicit and instance arguments](language/arguments.md#declaring-an-instance).
+an instance: see [[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]].
 
 `agree` runs a program of commands on a system and on a model of it, and
-compares them. `test/check/ordmap.hf` holds `std.ordmap` to a list of pairs
+compares them. `test/check/ordmap.hf` holds [[1a251cac-0314-5e99-9b9d-06b629cddfa8]] to a list of pairs
 this way.
 
 ## Integration tests
@@ -104,7 +105,7 @@ tool =
 ```
 
 An integration test can also run commands and use files: it gets
-`std.process` and `std.filesystem` besides `check`, and what they throw
+[[98bd4f04-e240-5e80-8017-55d2c577c385]] and [[191ebf47-c40a-557b-8bb4-55519c829b30]] besides [[895dd8f6-3d10-5ba1-864d-653df5cdadce]], and what they throw
 (`exception ProcessError`, `exception FileError`). A throw the test does
 not hear fails it, saying the program or the path it was of.
 

@@ -1,10 +1,11 @@
 ---
+uuid: 45547642-12a2-49d2-87d7-cd12fba20791
 title: Packages
 ---
 
-The zipper of chapter 4 has nothing to do with todos: other programs
-could use it too. In this chapter it becomes a package of its own, and
-`hello` requires it.
+The zipper of [[d23cf876-19a6-4efc-a41f-a44c60d2be46#a-zipper]] has nothing
+to do with todos: other programs could use it too. In this chapter it
+becomes a package of its own, and `hello` requires it.
 
 ## A package of its own
 
@@ -65,4 +66,5 @@ $ hello
 ```
 
 `heff install` builds the program to run its fastest and puts it in
-`~/.heff/bin/`, which is on your `PATH` since chapter 1.
+`~/.heff/bin/`, which is on your `PATH` since
+[you installed heff](a1df7bad-7a53-45d6-9306-a169846193b1#installing).

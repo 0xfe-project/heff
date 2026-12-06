@@ -1,4 +1,5 @@
 ---
+uuid: b24de4f4-3e23-4889-bad9-24dfe2b901f3
 title: Numbers
 ---
 
@@ -73,17 +74,17 @@ prelude's `neg`, so it works for any type with a `Negation`. `f -x` is
 ## Operations
 
 Numbers are added, compared and divided by the prelude's operators,
-whose theories each number type has: see [Operators](operators.md).
+whose theories each number type has: see [[7783b2cf-5cf5-4daf-857f-d211473e2b0f]].
 How each type divides, rounds and wraps around is with its instances:
 
-- `Int` and `Float64`: [`prelude`](../../api/prelude.md), and an
-  `Int`'s bits in [`int`](../../api/int.md);
-- the fixed-width integers: [`int8`](../../api/int8.md),
-  [`int16`](../../api/int16.md), [`int32`](../../api/int32.md),
-  [`int64`](../../api/int64.md), [`uint8`](../../api/uint8.md),
-  [`uint16`](../../api/uint16.md), [`uint32`](../../api/uint32.md),
-  [`uint64`](../../api/uint64.md);
-- `Float32`: [`float32`](../../api/float32.md).
+- `Int` and `Float64`: [`prelude`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa), and an
+  `Int`'s bits in [`int`](917be748-d231-52c0-be1a-23eb3b4752d6);
+- the fixed-width integers: [`int8`](d11b1008-3ae0-570f-a8a9-464853ee70b6),
+  [`int16`](8be8b747-086b-597e-b0c2-1ffea33b6248), [`int32`](6ef816a0-285e-5b2a-9b2d-26dbc668aec2),
+  [`int64`](3649f743-809f-5936-8350-3d1e61edac44), [`uint8`](f8d67d49-0029-5d29-acad-088c0705889e),
+  [`uint16`](5ae32b5a-9112-5b7b-9dc3-ac5e76b00fe5), [`uint32`](78f1654c-a069-5e26-8e02-eeca30bf66e7),
+  [`uint64`](b2aea1e9-8268-5c68-ba48-5915590600f6);
+- `Float32`: [`float32`](df339424-1f9f-5333-a09e-f10c02d65d99).
 
 A fixed-width type's module is imported by a name, as they share their
 names (`import int64 as Int64`), and brings in its instances, so the
@@ -99,4 +100,4 @@ narrow x = Int8.fromInt (Int32.toInt x)
 ```
 
 How each backend stores numbers is in
-[Providers](../providers.md#numbers-and-runes).
+[[3600033b-030a-43a3-a2c1-96886cc86c16#numbers-and-runes]].

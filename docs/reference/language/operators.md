@@ -1,4 +1,5 @@
 ---
+uuid: 7783b2cf-5cf5-4daf-857f-d211473e2b0f
 title: Operators
 ---
 
@@ -73,7 +74,7 @@ larger a b = id $ (a `max` b) + 1
 ## The prelude's
 
 The prelude's operators, `+`, `==`, `&&`, `::`, `++`, `^`, `$` and the
-rest, and their fixities are on [its page](../../api/prelude.md).
+rest, and their fixities are on [its page](b3d3406d-ad88-53c6-9782-2a0ffdccbffa).
 
 ## Operators are theories
 
@@ -82,15 +83,15 @@ in Lean:
 
 | Operator | Theory | Operation |
 |---|---|---|
-| `+` | [`Addition`](../../api/prelude.md#Addition) | `add` |
-| `-` | [`Subtraction`](../../api/prelude.md#Subtraction) | `sub` |
-| `*` | [`Multiplication`](../../api/prelude.md#Multiplication) | `mul` |
-| `/` | [`Division`](../../api/prelude.md#Division) | `div` |
-| `%` | [`Remainder`](../../api/prelude.md#Remainder) | `mod` |
-| `/.` | [`FloatDivision`](../../api/prelude.md#FloatDivision) | `divide` |
-| `==` `/=` | [`Equality`](../../api/prelude.md#Equality) | `equal` |
-| `<` `<=` `>` `>=` | [`Order`](../../api/prelude.md#Order) | `lt` `le` |
-| `-x` | [`Negation`](../../api/prelude.md#Negation) | `neg` |
+| `+` | [`Addition`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Addition) | `add` |
+| `-` | [`Subtraction`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Subtraction) | `sub` |
+| `*` | [`Multiplication`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Multiplication) | `mul` |
+| `/` | [`Division`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Division) | `div` |
+| `%` | [`Remainder`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Remainder) | `mod` |
+| `/.` | [`FloatDivision`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#FloatDivision) | `divide` |
+| `==` `/=` | [`Equality`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Equality) | `equal` |
+| `<` `<=` `>` `>=` | [`Order`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Order) | `lt` `le` |
+| `-x` | [`Negation`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa#Negation) | `neg` |
 
 So `n + 1` finds the instance for `n`'s type, and a function can work
 for any type that has one:

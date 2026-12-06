@@ -1,10 +1,11 @@
 ---
+uuid: 0ee4f7fd-3392-415d-975c-2fd9fbef4b68
 title: A terminal app
 ---
 
-Chapter 4's program moves the cursor by itself. In this chapter you move
-it, with the keys of a terminal. Write it in `app/hello/main.hf`, in place
-of chapter 4's program:
+The program of [[d23cf876-19a6-4efc-a41f-a44c60d2be46#running-it]] moves
+the cursor by itself. In this chapter you move it, with the keys of a
+terminal. Write it in `app/hello/main.hf`, in place of that program:
 
 ```haskell
 module app.hello.main

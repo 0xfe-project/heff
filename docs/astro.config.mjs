@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
@@ -25,15 +25,53 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const site = 'https://dannypsnl.github.io/heff/';
 const codeFile = new URL('./api/code.json', import.meta.url);
 const code = existsSync(codeFile) ? JSON.parse(readFileSync(codeFile, 'utf8')) : {};
-function pageUrl(dir, url) {
+const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+function pagesByUuid() {
+  const found = new Map();
+  for (const file of globSync(['index.md', 'tutorial/**/*.md', 'reference/**/*.md', 'api/**/*.md'], { cwd: root })) {
+    const page = file.split(path.sep).join('/');
+    const header = /^---\n([\s\S]*?)\n---\n/.exec(readFileSync(path.join(root, file), 'utf8'))?.[1] ?? '';
+    const uuid = new RegExp(`^uuid: (${uuidPattern})$`, 'm').exec(header)?.[1];
+    const title = /^title: (.+)$/m.exec(header)?.[1].trim();
+    if (!uuid || !title) throw new Error(`${page}: a page needs a uuid and a title`);
+    if (found.has(uuid)) throw new Error(`${page}: uuid ${uuid} is already ${found.get(uuid).page}'s`);
+    found.set(uuid, { page, title });
+  }
+  return found;
+}
+function pageUrl(known, file, dir, url) {
+  const byUuid = new RegExp(`^(${uuidPattern})(#.*)?$`).exec(url);
+  if (byUuid) {
+    const target = known.get(byUuid[1]);
+    if (!target) throw new Error(`${file}: no page has the uuid ${byUuid[1]}`);
+    return pageUrl(known, file, '.', `${target.page}${byUuid[2] ?? ''}`);
+  }
   if (url.startsWith(site)) return `${base}/${url.slice(site.length)}`;
   const page = !url.includes(':') && /^([\w./-]+?)(\/?index)?\.md(#.*)?$/.exec(url);
   if (!page) return url;
   const to = path.posix.normalize(path.posix.join(dir, page[1]));
   return `${base}/${to === '.' ? '' : `${to}/`}${page[3] ?? ''}`;
 }
+function mentions(node) {
+  if (!node.children) return;
+  node.children = node.children.flatMap((child) => {
+    if (child.type !== 'text') return [child];
+    const mention = new RegExp(`\\[\\[(${uuidPattern})(#[^\\]\\s]+)?\\]\\]`, 'g');
+    const parts = [];
+    let from = 0;
+    for (const found of child.value.matchAll(mention)) {
+      if (found.index > from) parts.push({ type: 'text', value: child.value.slice(from, found.index) });
+      parts.push({ type: 'link', url: `${found[1]}${found[2] ?? ''}`, data: { mention: found[1] }, children: [] });
+      from = found.index + found[0].length;
+    }
+    if (from === 0) return [child];
+    if (from < child.value.length) parts.push({ type: 'text', value: child.value.slice(from) });
+    return parts;
+  });
+}
 function pages() {
   return (tree, file) => {
+    const known = pagesByUuid();
     const dir = path.posix.dirname(path.relative(root, file.path).split(path.sep).join('/'));
     const rendered = code[path.posix.relative(root, file.path.split(path.sep).join('/'))] ?? {};
     const walk = (node) => {
@@ -42,14 +80,21 @@ function pages() {
         else node.lang = 'heff';
       }
       if (node.type === 'blockquote') aside(node);
+      mentions(node);
       const last = node.type === 'heading' ? node.children.at(-1) : null;
       const id = last?.type === 'text' && / \{#([^}]+)\}$/.exec(last.value);
       if (id) {
         last.value = last.value.slice(0, -id[0].length);
         node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id: id[1] } };
       }
-      if (node.type === 'link') node.url = pageUrl(dir, node.url);
-      if (node.type === 'html') node.value = node.value.replace(/ href="([^"]*)"/g, (_, url) => ` href="${pageUrl(dir, url)}"`);
+      if (node.type === 'link') {
+        node.url = pageUrl(known, file.path, dir, node.url);
+        if (node.data?.mention) {
+          const target = known.get(node.data.mention);
+          node.children = [{ type: target.page.startsWith('api/') ? 'inlineCode' : 'text', value: target.title }];
+        }
+      }
+      if (node.type === 'html') node.value = node.value.replace(/ href="([^"]*)"/g, (_, url) => ` href="${pageUrl(known, file.path, dir, url)}"`);
       node.children?.forEach(walk);
     };
     walk(tree);

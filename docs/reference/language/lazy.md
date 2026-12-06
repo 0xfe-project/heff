@@ -1,4 +1,5 @@
 ---
+uuid: ff47d36b-a785-464d-a4af-211a66f953a6
 title: Lazy values
 ---
 
@@ -45,7 +46,7 @@ data Cell = MkCell ~Int String
 ## Spacing
 
 `~` is written close to what it delays, as `-` is to what it negates
-([Numbers](numbers.md#negative-literals)): `~` right before a name, a
+([[b24de4f4-3e23-4889-bad9-24dfe2b901f3#negative-literals]]): `~` right before a name, a
 number, a string, a rune, `(` or `[`, and not right after an operand,
 is this `~`. So:
 
@@ -63,7 +64,7 @@ call as `~(f x)`.
 `force : {a : Type} -> Lazy a -> a` computes the value. And where an
 `a` is wanted and a `Lazy a` is given, it is forced without writing
 `force`: the prelude has a coercion, `Coe (Lazy a) a`
-([Coercions](arguments.md#coercions)).
+([Coercions](f668a55e-3ca8-479f-bcf4-0df4502e14d6#coercions)).
 
 ```haskell
 square : Int -> Int
@@ -75,7 +76,7 @@ squareOf : ~Int -> Int
 squareOf l = square l
 ```
 
-An operator is a theory's ([Operators](operators.md)), whose instance
+An operator is a theory's ([[7783b2cf-5cf5-4daf-857f-d211473e2b0f]]), whose instance
 is looked for at the type given, so `l * 2` looks for one of `~Int`:
 write `force l * 2`.
 
@@ -102,7 +103,7 @@ taken apart by forcing it.
 ## Lazy lists
 
 A list whose rest is a `Lazy` is computed a cell at a time, as it is
-wanted, and may go on without end: the library's `seq`, `Seq a` a
+wanted, and may go on without end: the library's [[3b7e4405-319c-5d64-918e-0cd1a2e487e8]], `Seq a` a
 `~(Node a)`, with `Node a = End | Cons a ~(Node a)`.
 
 ```haskell

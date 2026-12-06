@@ -1,8 +1,9 @@
 ---
+uuid: e4150f7b-35dd-4979-8a4d-431c99dd4174
 title: Effects
 ---
 
-Effects are a library, [`co`](../../api/co.md): `import co` to use
+Effects are a library, [`co`](6c5be583-e119-5f2c-ada6-a30611f26515): `import co` to use
 them. The idea is from Yang and Wu's "Handling Higher-Order Effectful
 Operations with Judgemental Monadic Laws" (POPL 2026).
 
@@ -179,9 +180,9 @@ computation of the rest of the world, `Co e`, and leaves the rest
 untouched. The handler can ask for effects of `e` as instance arguments,
 as `printed` asks for stdio.
 
-The library has handlers ready, such as `state`'s
-[`runState`](../../api/state.md#runState) and `exception`'s
-[`attempt`](../../api/exception.md#attempt).
+The library has handlers ready, such as [[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
+[`runState`](20ce0c1c-776f-502a-9ea9-e177b1715978#runState) and [[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
+[`attempt`](18021dfd-595d-5cde-90ae-316cf90ed1c8#attempt).
 
 ### Resuming more than once
 
@@ -252,4 +253,4 @@ the handler's monad.
 
 `later (\u -> e)` delays `e` until the handler's monad runs it. This
 matters for handlers that run part of a computation elsewhere, such as
-`parallel`'s.
+[[0c8f6599-075d-58f7-84aa-2299b0a46732]]'s.

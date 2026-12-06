@@ -1,4 +1,5 @@
 ---
+uuid: 8077505d-2b3a-474a-874d-d9634de13493
 title: Modules
 ---
 
@@ -33,7 +34,7 @@ project, such as a test or a program, is named by its path from the
 project's root: `lib/` is no different.
 
 `import` looks for a module in the project's `src/`, then in the
-[library](../../api/index.md) that comes with heff, of heff's own
+[library](70da640e-59b8-5e96-afc3-ebf1f27d7334) that comes with heff, of heff's own
 version: the `lib/` beside heff, or where `HEFF_LIB` says. A file outside
 `src/` can also import files of the project by their paths from the
 root. A module found in two places is an error, and neither
@@ -81,12 +82,12 @@ import rune as Rune
 
 `import m` brings in every name `m` exposes. `import m as M` brings them
 in qualified only: `M.x`. `as`, as `import` is, is a
-[keyword](definitions.md#keywords).
+[keyword](32097da4-ab39-48e2-a8f3-48f49abf2e8d#keywords).
 
 Every module also has, without writing them:
 
-- `builtin` and `prelude`;
-- `list`, as `List`: `List.map`, `List.length`.
+- [[5f569f8f-d165-5405-8415-314fe820552b]] and [[b3d3406d-ad88-53c6-9782-2a0ffdccbffa]];
+- [[3c688d71-2b7b-53c7-a91e-08bd20a4a9f6]], as `List`: `List.map`, `List.length`.
 
 Writing one of these again (`import prelude`) is an error, but
 `import prelude as P` is allowed. Importing the same module twice is an

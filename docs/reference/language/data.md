@@ -1,4 +1,5 @@
 ---
+uuid: a2ccbd11-7867-46dc-9bb5-85ce79e4ec21
 title: Data and records
 ---
 
@@ -64,7 +65,7 @@ are named `instanceEqualityTree`, and so on, and each parameter asks for
 the same theory of its type, as in `{a : Type} -> {{eqA : Equality a}}
 -> Equality (Tree a)`. `Order` needs `Equality` in the same list. A
 field may be the type itself, `Tree a`, or another type of its
-[`mutual` block](definitions.md#order) that derives the same theories,
+[`mutual` block](32097da4-ab39-48e2-a8f3-48f49abf2e8d#order) that derives the same theories,
 but not hold one inside another type, as `List (Tree a)` does; such a
 type, one whose parameters are
 written `(x : T)`, and a `type` that is no record type write their
@@ -136,7 +137,7 @@ it, and nothing else, so it means the same wherever it is used: above,
 A record type may take parameters: `type Pair2 a = { first : a, second : a }`.
 
 A record's fields are values only; where a field is a type, write a
-[theory](theories.md).
+[theory](ff8df0ce-d4d7-4354-9d6c-d2dad897d4d1).
 
 ## Copying a record
 

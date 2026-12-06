@@ -1,10 +1,11 @@
 ---
+uuid: ea3e7cbf-35e7-4ce0-b339-08a8470edb01
 title: heff
 ---
 
-- [Tutorial](tutorial/first-program.md): heff, learned by writing it
-- [Reference](reference/language/modules.md): the language, its commands
-- [API](api/index.md): the library, a page for each module
+- [Tutorial](a1df7bad-7a53-45d6-9306-a169846193b1): heff, learned by writing it
+- [Reference](8077505d-2b3a-474a-874d-d9634de13493): the language, its commands
+- [[70da640e-59b8-5e96-afc3-ebf1f27d7334]]: the library, a page for each module
 
 ## Examples
 

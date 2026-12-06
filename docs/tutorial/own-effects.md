@@ -1,4 +1,5 @@
 ---
+uuid: d23cf876-19a6-4efc-a41f-a44c60d2be46
 title: Effects of your own
 ---
 
@@ -135,7 +136,8 @@ zipper's.
 
 ## Running it
 
-In `app/hello/main.hf`, keep `printTodos` from chapter 3, and add
+In `app/hello/main.hf`, keep `printTodos` from
+[[eb94eecc-6bc0-4420-8cc1-c2b5bc4edcc7#printing-the-todos]], and add
 `import hello.cursor` and `import hello.zipper` to the imports:
 
 ```haskell

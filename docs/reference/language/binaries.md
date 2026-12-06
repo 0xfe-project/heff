@@ -1,4 +1,5 @@
 ---
+uuid: e48640ac-a53d-4310-95ff-05b1b835149f
 title: Bytes, bits and binaries
 ---
 
@@ -20,7 +21,7 @@ packet _ = Nothing
 `Bytes` are bytes that are not text: a request body, what a socket
 read, a file's content. They never change once made.
 
-What is done with them is in [`bytes`](../../api/bytes.md), imported as
+What is done with them is in [`bytes`](4fd1803a-7470-52dc-a9f4-a82da7c144a9), imported as
 `import bytes as Bytes`; `==` works without importing it.
 
 `show` of bytes is their UTF-8 text, with U+FFFD for what is not
@@ -31,7 +32,7 @@ UTF-8. `debug` writes them as a binary.
 `Bits` are a bitstring of any length. `Bytes` are the case of whole
 bytes, kept apart because it is the common one.
 
-What is done with them is in [`bits`](../../api/bits.md), imported as
+What is done with them is in [`bits`](ba8a4cad-80f4-52ce-a98f-57f7a7645efe), imported as
 `import bits as Bits`.
 
 `show` of bits is each bit, `0` or `1`: `show b[5::3]` is

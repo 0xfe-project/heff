@@ -1,4 +1,5 @@
 ---
+uuid: eb94eecc-6bc0-4420-8cc1-c2b5bc4edcc7
 title: Interacting with the outside world
 ---
 
@@ -97,20 +98,20 @@ main = do
 ```
 
 `loadTodos "todos.txt"` gives it a string where a `Path` is expected:
-`std.path` takes a string as a path, read as the system the program runs
+[[19380116-05a6-5431-b11f-6eaf22c39884]] takes a string as a path, read as the system the program runs
 on writes one.
 
 `program` needs all three. `main`'s world, `stdio <+> filesystem`, has
 stdio and the files; `attempt FileError` runs `program` in that world,
 as `main`'s type says it, with `exception FileError` added on its left,
 and gives back `Left` what was thrown, or `Right` what `program` gave
-(see [handlers](../reference/language/effects.md#handlers) and
-[`attempt`](../api/exception.md#attempt)). Where nothing heard a throw,
+(see [handlers](e4150f7b-35dd-4979-8a4d-431c99dd4174#handlers) and
+[`attempt`](18021dfd-595d-5cde-90ae-316cf90ed1c8#attempt)). Where nothing heard a throw,
 `main` prints it.
 
 Here heff finds where each effect `program` and `print` ask for is in
 the world, `attempt`'s and `main`'s, and shows it so (see
-[giving the evidence](../reference/language/effects.md#giving-the-evidence)).
+[giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)).
 
 ```sh
 $ printf 'write the tutorial\nread the reference' > todos.txt
@@ -127,17 +128,17 @@ todos.txt: ENOENT: No such file or directory
 What `print` and `write` send to a file or a pipe is kept and written a
 buffer at a time, and all of it by the time the program ends; to a
 terminal, a line at a time. A program that runs for long, such as a
-server writing a log, calls [`flush`](../api/std/io.md#flush) to have
+server writing a log, calls [`flush`](f9ba8603-b983-57f3-b731-c2f8b3fadf79#flush) to have
 what it printed written now. The standard error keeps nothing.
 
-`readFile` gives a file's text; [`readBytes`](../api/std/filesystem.md#readBytes)
+`readFile` gives a file's text; [`readBytes`](191ebf47-c40a-557b-8bb4-55519c829b30#readBytes)
 gives its `Bytes`, as they are. A string is written as its bytes are, so
 `write (Bytes.asString b)` writes the bytes `b` to the output unchanged,
 and so does std.file's `withStdout` with `writeBytes`.
 `show` of bytes is for text: it reads them as UTF-8, and what is
 not UTF-8 becomes U+FFFD, which is not what a PNG wants.
 
-std.time has [`sleep`](../api/std/time.md#sleep), for a `Duration`
+std.time has [`sleep`](9e9ada91-3e90-557a-968f-c5bc7a91882d#sleep), for a `Duration`
 (std.duration), and two clocks: `now`, the time of day, an `Instant`
 (std.instant), and `monotonic`, a `Duration` that only goes forward and
 measures how long something took.

@@ -1,4 +1,5 @@
 ---
+uuid: 32097da4-ab39-48e2-a8f3-48f49abf2e8d
 title: Definitions
 ---
 
@@ -37,10 +38,10 @@ A pattern is one of:
 - `_`, which matches anything;
 - a tag applied to patterns, `Just x`, `MkPair a b`;
 - a tuple of patterns, `(a, b)`, `(a, b, c)`, or the unit, `()`
-  ([Unit and pairs](data.md#unit-and-pairs));
+  ([Unit and pairs](a2ccbd11-7867-46dc-9bb5-85ce79e4ec21#unit-and-pairs));
 - a list: `[]` or `x :: xs` as usual, `[x, y]` for a list of that length;
 - a number, string or rune literal;
-- a binary, `b[...]` ([Binaries](binaries.md)).
+- a binary, `b[...]` ([Binaries](e48640ac-a53d-4310-95ff-05b1b835149f)).
 
 Patterns nest: `Node x (c :: cs)`.
 
@@ -184,7 +185,7 @@ type's only one, such as `MkPair a b`. A pattern that can fail, `Just
 x` or a literal, is non-exhaustive (E0317), as a `case` that leaves a
 value out is. Write a `case`, `if let p = e then a else b`, or in a
 `do` block `let p = e else s`
-([do](do.md#statements)), which says what happens when it does not
+([[70780af9-97e2-4beb-a0a2-c0fe0836a5ea#statements]]), which says what happens when it does not
 match.
 
 A tag cannot fail where the matches around it have ruled out the
@@ -258,12 +259,12 @@ Four ways, each for its own case:
   the function and the values. A function that may abandon so says it
   in its name or its module's: a module's `unsafe` beside it has the
   same names, for an argument known to fit, giving the value itself
-  and abandoning where it does not. `array.unsafe`'s `Unsafe.set` and
-  `Unsafe.index` are for an index known in range; `bytes.unsafe`'s
-  `bytesSized` and `bits.unsafe`'s `bitsSized` for a size known within
-  the length; `rune.unsafe`'s `utf8Bytes`, `utf16Bytes` and
+  and abandoning where it does not. [[63683b82-ab13-58b2-ae42-2a257cd1c994]]'s `Unsafe.set` and
+  `Unsafe.index` are for an index known in range; [[99caa5a4-c1ee-5178-8d70-c53b0a2762a6]]'s
+  `bytesSized` and [[5703b6fb-b5e4-5ca5-b3a8-9fb82ec3240a]]'s `bitsSized` for a size known within
+  the length; [[0e93853d-e944-5e05-a828-a5eec379fe50]]'s `utf8Bytes`, `utf16Bytes` and
   `utf32Bytes` for a code point known to be a scalar value; and
-  `std.period.unsafe`'s `addToDate` and `addToTime` for a period known
+  [[f7b23b8f-b57e-591d-9e5d-d11107b3afd0]]'s `addToDate` and `addToTime` for a period known
   to fit. A binary's segments are these: `x::binary-size(n)` of fewer
   bytes abandons as `Unsafe.bytesSized` does. It is contained: a boc
   behaviour or a router's batch that abandons is lost alone, said on

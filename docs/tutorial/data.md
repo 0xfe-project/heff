@@ -1,9 +1,10 @@
 ---
+uuid: 517d3c1e-f48d-422c-946f-814c8aaa75a9
 title: Values, functions and data
 ---
 
-Chapter 1's program greets the world. From here on, you build something
-more useful: a todo list. Create `src/hello/todo.hf`, and add each
+The program of [[a1df7bad-7a53-45d6-9306-a169846193b1]] greets the world.
+From here on, you build something more useful: a todo list. Create `src/hello/todo.hf`, and add each
 definition in this chapter to it, in order, after its name:
 
 ```haskell
