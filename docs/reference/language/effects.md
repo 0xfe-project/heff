@@ -3,9 +3,10 @@ uuid: e4150f7b-35dd-4979-8a4d-431c99dd4174
 title: Effects
 ---
 
-Effects are a library, [`co`](6c5be583-e119-5f2c-ada6-a30611f26515): `import co` to use
-them. The idea is from Yang and Wu's "Handling Higher-Order Effectful
-Operations with Judgemental Monadic Laws" (POPL 2026).
+Effects are a library, [`co`](6c5be583-e119-5f2c-ada6-a30611f26515):
+`import co` to use them. The idea is from Yang and Wu's "Handling
+Higher-Order Effectful Operations with Judgemental Monadic Laws" (POPL
+2026).
 
 ## Computations
 
@@ -38,40 +39,40 @@ main = look
 
 ### Giving the evidence
 
-Evidence asked for and not given is found: the evidence in scope that
-is it, else, where the world is a sum by `<+>`, known at the call
+Evidence asked for and not given is found: the evidence in scope that is
+it, else, where the world is a sum by `<+>`, known at the call
 (`main`'s, say), the one place of `h` in it, put there by `InL`s and
 `InR`s. `(x := _)` asks for the place in the world, even where evidence
 in scope would do.
 
 A part of the world that is a world of its own, `e`, is reached through
-the evidence in scope that says where `h` is in `e`: in `attempt
-FileError c`, whose world is `exception FileError <+> e`, `c`'s `fx :
-exception FileError <: exception FileError <+> e` is `\p -> InL p`, and
-its `io` is `\p -> InR (io p)`, through the `io` in scope. A place of
-`h` in the world as it is comes before one through the evidence in
-scope: in a world `state Int <+> e`, as `runState`'s computation's,
-`get` is the first's, whatever `e` has. An effect in no place of the
-world is E0355; in more than one, E0356 (give the
-evidence there); an argument that is no `h <: e`, given `(x := _)`, or a
-world not known where the call is, E0357. The world must be known, not
-the effect's parameters: `state ?s <: state Int <+> e` is found by the
-one leaf `state ?s` fits, which says `s` is `Int`; so a `get` needs no
+the evidence in scope that says where `h` is in `e`: in
+`attempt FileError c`, whose world is `exception FileError <+> e`, `c`'s
+`fx : exception FileError <: exception FileError <+> e` is
+`\p -> InL p`, and its `io` is `\p -> InR (io p)`, through the `io` in
+scope. A place of `h` in the world as it is comes before one through the
+evidence in scope: in a world `state Int <+> e`, as `runState`'s
+computation's, `get` is the first's, whatever `e` has. An effect in no
+place of the world is E0355; in more than one, E0356 (give the evidence
+there); an argument that is no `h <: e`, given `(x := _)`, or a world
+not known where the call is, E0357. The world must be known, not the
+effect's parameters: `state ?s <: state Int <+> e` is found by the one
+leaf `state ?s` fits, which says `s` is `Int`; so a `get` needs no
 `(st := _)` to say whose it is. Where more than one leaf fits, the
 parameter is waited for, and E0356 at the end.
 
 A value of `h <: e` is a function, and shows where `h` is in `e`:
 
-| Evidence | Shows |
-|---|---|
-| `here h` | `h <: h` |
-| `inl h k` | `h <: h <+> k` |
-| `inr h k` | `k <: h <+> k` |
+| Evidence            | Shows                                     |
+| ------------------- | ----------------------------------------- |
+| `here h`            | `h <: h`                                  |
+| `inl h k`           | `h <: h <+> k`                            |
+| `inr h k`           | `k <: h <+> k`                            |
 | `\p -> InL (InR p)` | the second of three, `k <: h <+> k <+> j` |
 
 `<+>` groups to the left, and `<:` binds looser than it: `h <+> k <+> j`
-is `(h <+> k) <+> j`, and `h <: h <+> k` is `h <: (h <+> k)`. Give it
-by hand only where heff cannot choose: an effect in two places of the
+is `(h <+> k) <+> j`, and `h <: h <+> k` is `h <: (h <+> k)`. Give it by
+hand only where heff cannot choose: an effect in two places of the
 world.
 
 ## Defining an effect
@@ -180,8 +181,10 @@ computation of the rest of the world, `Co e`, and leaves the rest
 untouched. The handler can ask for effects of `e` as instance arguments,
 as `printed` asks for stdio.
 
-The library has handlers ready, such as [[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
-[`runState`](20ce0c1c-776f-502a-9ea9-e177b1715978#runState) and [[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
+The library has handlers ready, such as
+[[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
+[`runState`](20ce0c1c-776f-502a-9ea9-e177b1715978#runState) and
+[[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
 [`attempt`](18021dfd-595d-5cde-90ae-316cf90ed1c8#attempt).
 
 ### Resuming more than once
@@ -232,10 +235,11 @@ the answers appended. `handle every c` is then a function, given what
 each answer comes to, `\n -> [n]`.
 
 `R` may be a computation of the rest of the world, run later by a
-handler outside. For a handler of `choice <+> state Int`, `M` is `\a ->
-(a -> Co (state Int) (List Int)) -> Co (state Int) (List Int)`, and
-`malg` chooses by `bind (c (k True)) (\xs -> bind (c (k False)) (\ys ->
-val (xs ++ ys)))`, and does each operation of the state again:
+handler outside. For a handler of `choice <+> state Int`, `M` is
+`\a -> (a -> Co (state Int) (List Int)) -> Co (state Int) (List Int)`,
+and `malg` chooses by
+`bind (c (k True)) (\xs -> bind (c (k False)) (\ys -> val (xs ++ ys)))`,
+and does each operation of the state again:
 
 ```haskell
 InR (Get k) -> bind get (\s -> c (k s))

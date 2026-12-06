@@ -28,9 +28,9 @@ from the top; the first that matches is used.
 
 An equation may have conditions, `f p | c = e`, several `| c = e` on
 lines under its head: the first whose condition holds gives the result,
-and where none does, the equations after it are tried. Its `where` is
-in scope in the conditions as in the bodies; the equations after it are
-run under that `where`, so a definition of it must not be named by them.
+and where none does, the equations after it are tried. Its `where` is in
+scope in the conditions as in the bodies; the equations after it are run
+under that `where`, so a definition of it must not be named by them.
 
 A pattern is one of:
 
@@ -39,7 +39,8 @@ A pattern is one of:
 - a tag applied to patterns, `Just x`, `MkPair a b`;
 - a tuple of patterns, `(a, b)`, `(a, b, c)`, or the unit, `()`
   ([Unit and pairs](a2ccbd11-7867-46dc-9bb5-85ce79e4ec21#unit-and-pairs));
-- a list: `[]` or `x :: xs` as usual, `[x, y]` for a list of that length;
+- a list: `[]` or `x :: xs` as usual, `[x, y]` for a list of that
+  length;
 - a number, string or rune literal;
 - a binary, `b[...]` ([Binaries](e48640ac-a53d-4310-95ff-05b1b835149f)).
 
@@ -47,9 +48,9 @@ Patterns nest: `Node x (c :: cs)`.
 
 ### More names, one type
 
-A signature may name more than one definition: `x, y, z : T` is
-`x : T`, `y : T` and `z : T`. Each name still needs its own equations,
-after the signature, each name's together, in any order:
+A signature may name more than one definition: `x, y, z : T` is `x : T`,
+`y : T` and `z : T`. Each name still needs its own equations, after the
+signature, each name's together, in any order:
 
 ```haskell
 -- | the smaller and the larger of two
@@ -64,20 +65,20 @@ comment above the signature is each name's, as `heff doc` and a hover
 show. `heff fmt` keeps the signatures as they are written: it neither
 joins separate ones nor splits one of more names.
 
-The same works in a `where` and a `mutual` block, for a theory's
-fields (`first, second : a -> a`) and for a record type's
-(`{ x, y : Int }`, each with the type, and the default if one is
-given, of the field after it).
+The same works in a `where` and a `mutual` block, for a theory's fields
+(`first, second : a -> a`) and for a record type's (`{ x, y : Int }`,
+each with the type, and the default if one is given, of the field after
+it).
 
 ## Keywords
 
-These words are keywords, and nothing is named by one:
-`data`, `type`, `theory`, `primitive`, `instance`, `mutual`, `import`,
-`as`, `case`, `of`, `if`, `then`, `else`, `do`, `where`, `once`, `let`, `in`,
-`mut`, `while`, `for`, `break`, `continue`, `return`, `try`, `catch`,
-`with`, `test`, `abandon`, `infixl`, `infixr`, `infix`; and the
-built-in types' names, `Type`, `Int`, `String`, `Rune`, `Array` and
-the sized numbers (`Int8` to `UInt64`, `Float32`, `Float64`).
+These words are keywords, and nothing is named by one: `data`, `type`,
+`theory`, `primitive`, `instance`, `mutual`, `import`, `as`, `case`,
+`of`, `if`, `then`, `else`, `do`, `where`, `once`, `let`, `in`, `mut`,
+`while`, `for`, `break`, `continue`, `return`, `try`, `catch`, `with`,
+`test`, `abandon`, `infixl`, `infixr`, `infix`; and the built-in types'
+names, `Type`, `Int`, `String`, `Rune`, `Array` and the sized numbers
+(`Int8` to `UInt64`, `Float32`, `Float64`).
 
 ## Expressions
 
@@ -144,8 +145,8 @@ scale n = case n of
   and `c`, which sees `p`'s names, is `True`; where `c` is not, the arms
   after it are tried. A pattern may have several `| c -> e`, each on a
   line of its own under it, tried from the top. Such an arm does not
-  cover its pattern: the values `c` rejects need an arm after it
-  (E0317 otherwise).
+  cover its pattern: the values `c` rejects need an arm after it (E0317
+  otherwise).
 - `if c then a else b` is `a` where `c` is `True`.
 - `if let p = e then a else b` is `a` where `e` matches `p`, `p`'s names
   bound in `a`, and `b` where it does not; `b` sees none of them. `p`
@@ -160,12 +161,12 @@ scale n = case n of
   `\(a, b) -> e` takes its argument apart.
 - `[e | x <- xs, c, let y = f x]` is the list of `e` for each `x` of the
   list `xs` where `c` holds, `y` named in the clauses after it and in
-  `e`; a clause sees the names of those before it, so `[(x, y) | x <-
-  xs, y <- f x]` goes through `f x` for each `x`. `p <- xs` takes each
-  element apart by the pattern `p`, `(a, b) <- ps`, and passes over the
-  elements that do not match: `[x | Just x <- ms]` is the values of the
-  `Just`s, as in Haskell. It is `List.map` or `List.concatMap` of a
-  lambda.
+  `e`; a clause sees the names of those before it, so
+  `[(x, y) | x <- xs, y <- f x]` goes through `f x` for each `x`.
+  `p <- xs` takes each element apart by the pattern `p`, `(a, b) <- ps`,
+  and passes over the elements that do not match: `[x | Just x <- ms]`
+  is the values of the `Just`s, as in Haskell. It is `List.map` or
+  `List.concatMap` of a lambda.
 - A lambda whose type is not known where it is written waits until the
   rest of the definition says it. Where nothing ever does, it is taken
   as an explicit function, `a -> b`:
@@ -178,22 +179,22 @@ scale n = case n of
 
 ### Patterns that bind
 
-A pattern that binds without a `case`, in `let p = e`, `\p -> e`, and
-a `do` block's `p <- e` and `with e as p`, must match every value of
-its type: names, `_`, tuples and units of them, and a tag that is its
-type's only one, such as `MkPair a b`. A pattern that can fail, `Just
-x` or a literal, is non-exhaustive (E0317), as a `case` that leaves a
-value out is. Write a `case`, `if let p = e then a else b`, or in a
-`do` block `let p = e else s`
-([[70780af9-97e2-4beb-a0a2-c0fe0836a5ea#statements]]), which says what happens when it does not
-match.
+A pattern that binds without a `case`, in `let p = e`, `\p -> e`, and a
+`do` block's `p <- e` and `with e as p`, must match every value of its
+type: names, `_`, tuples and units of them, and a tag that is its type's
+only one, such as `MkPair a b`. A pattern that can fail, `Just x` or a
+literal, is non-exhaustive (E0317), as a `case` that leaves a value out
+is. Write a `case`, `if let p = e then a else b`, or in a `do` block
+`let p = e else s`
+([[70780af9-97e2-4beb-a0a2-c0fe0836a5ea#statements]]), which says what
+happens when it does not match.
 
-A tag cannot fail where the matches around it have ruled out the
-others. In an arm of a `case` on a local (or of an equation, or in the
+A tag cannot fail where the matches around it have ruled out the others.
+In an arm of a `case` on a local (or of an equation, or in the
 statements after a `let p = e else s`), that local, a name bound to it,
-a field of it and an argument of the tag matched can only have the
-tags the arm leaves them, and a `case` on one needs no case for a tag
-ruled out. A name bound again, a `let mut` variable set, or a lambda's
+a field of it and an argument of the tag matched can only have the tags
+the arm leaves them, and a `case` on one needs no case for a tag ruled
+out. A name bound again, a `let mut` variable set, or a lambda's
 parameter is another value, which no match has looked at.
 
 ```haskell
@@ -207,14 +208,13 @@ first xs = let Cons h t = xs in h
 An arm no value can take is warned of. It is a warning, not an error:
 the definition is accepted as it is.
 
-- An arm of a `case` whose tag the matches around have ruled out for
-  the same value, by the same rule as above, is W0358. So is a `_`
-  whose every tag they have ruled out. The warning says where the arm
-  (or the match) that ruled it out is.
-- An arm whose every value the arms above it match (its tag again, a
-  `_` after arms of every tag, `Cons a (Cons b c)` after `_`), and an
-  equation whose every argument the equations above it match, are
-  W0359.
+- An arm of a `case` whose tag the matches around have ruled out for the
+  same value, by the same rule as above, is W0358. So is a `_` whose
+  every tag they have ruled out. The warning says where the arm (or the
+  match) that ruled it out is.
+- An arm whose every value the arms above it match (its tag again, a `_`
+  after arms of every tag, `Cons a (Cons b c)` after `_`), and an
+  equation whose every argument the equations above it match, are W0359.
 
 ```haskell
 size : List Int -> Int
@@ -231,16 +231,16 @@ pick 1 = 1          -- W0359: never used
 ```
 
 Only arms the source writes in a `case` are warned of, and equations:
-not those of an `if` (an `if let` too), of `&&` and `||`, of a `do` block's
-`let p = e else s`, nor the ones the compiler adds; nor an arm inside
-one already warned of. An equation of names after equations of every
-tag is not warned of, nor such an arm of a `case` of nested patterns:
-which tags the type has is not looked at there.
+not those of an `if` (an `if let` too), of `&&` and `||`, of a `do`
+block's `let p = e else s`, nor the ones the compiler adds; nor an arm
+inside one already warned of. An equation of names after equations of
+every tag is not warned of, nor such an arm of a `case` of nested
+patterns: which tags the type has is not looked at there.
 
-| Code | Meaning |
-|---|---|
-| E0317 | a match, or a pattern that binds, leaves a value out |
-| W0358 | an arm the matches around rule out |
+| Code  | Meaning                                                     |
+| ----- | ----------------------------------------------------------- |
+| E0317 | a match, or a pattern that binds, leaves a value out        |
+| W0358 | an arm the matches around rule out                          |
 | W0359 | an arm, or an equation, the ones above match every value of |
 
 ## When a function cannot answer
@@ -256,31 +256,35 @@ Four ways, each for its own case:
   one with days.
 - A precondition the caller broke abandons with words:
   `abandonWith "Unsafe.set: index 5 out of range for length 3"`, naming
-  the function and the values. A function that may abandon so says it
-  in its name or its module's: a module's `unsafe` beside it has the
-  same names, for an argument known to fit, giving the value itself
-  and abandoning where it does not. [[63683b82-ab13-58b2-ae42-2a257cd1c994]]'s `Unsafe.set` and
-  `Unsafe.index` are for an index known in range; [[99caa5a4-c1ee-5178-8d70-c53b0a2762a6]]'s
-  `bytesSized` and [[5703b6fb-b5e4-5ca5-b3a8-9fb82ec3240a]]'s `bitsSized` for a size known within
-  the length; [[0e93853d-e944-5e05-a828-a5eec379fe50]]'s `utf8Bytes`, `utf16Bytes` and
-  `utf32Bytes` for a code point known to be a scalar value; and
-  [[f7b23b8f-b57e-591d-9e5d-d11107b3afd0]]'s `addToDate` and `addToTime` for a period known
-  to fit. A binary's segments are these: `x::binary-size(n)` of fewer
-  bytes abandons as `Unsafe.bytesSized` does. It is contained: a boc
-  behaviour or a router's batch that abandons is lost alone, said on
-  stderr, and the others go on; in a plain `main` the program says it
-  and exits 1. Fuel's limit, a test's runner and the language server
-  catch it as any abandon.
-- A failure the caller is to handle, I/O or a parse with a reason, is
-  an `exception` throw.
-- `panic` is for what cannot happen, an invariant of the code's own,
-  and for the runtime's failures: the program ends at once.
+  the function and the values. A function that may abandon so says it in
+  its name or its module's: a module's `unsafe` beside it has the same
+  names, for an argument known to fit, giving the value itself and
+  abandoning where it does not.
+  [[63683b82-ab13-58b2-ae42-2a257cd1c994]]'s `Unsafe.set` and
+  `Unsafe.index` are for an index known in range;
+  [[99caa5a4-c1ee-5178-8d70-c53b0a2762a6]]'s `bytesSized` and
+  [[5703b6fb-b5e4-5ca5-b3a8-9fb82ec3240a]]'s `bitsSized` for a size
+  known within the length; [[0e93853d-e944-5e05-a828-a5eec379fe50]]'s
+  `utf8Bytes`, `utf16Bytes` and `utf32Bytes` for a code point known to
+  be a scalar value; and [[f7b23b8f-b57e-591d-9e5d-d11107b3afd0]]'s
+  `addToDate` and `addToTime` for a period known to fit. A binary's
+  segments are these: `x::binary-size(n)` of fewer bytes abandons as
+  `Unsafe.bytesSized` does. It is contained: a boc behaviour or a
+  router's batch that abandons is lost alone, said on stderr, and the
+  others go on; in a plain `main` the program says it and exits 1.
+  Fuel's limit, a test's runner and the language server catch it as any
+  abandon.
+- A failure the caller is to handle, I/O or a parse with a reason, is an
+  `exception` throw.
+- `panic` is for what cannot happen, an invariant of the code's own, and
+  for the runtime's failures: the program ends at once.
 
-`abandon`, the keyword, is control: it says nothing, and is caught
-where `abandonWith` is.
+`abandon`, the keyword, is control: it says nothing, and is caught where
+`abandonWith` is.
 
-`String.byteAt`'s `-1` and `String.runeAt`'s width 0 are the end of the string, what a
-scanner stops at, as a port's end of input is: not an error.
+`String.byteAt`'s `-1` and `String.runeAt`'s width 0 are the end of the
+string, what a scanner stops at, as a port's end of input is: not an
+error.
 
 ## Order
 
@@ -311,8 +315,8 @@ The block is built as one record of its definitions, so:
   (`ones : List Int` is refused).
 
 Types that name each other go under `mutual` as well: a `data` or a
-record `type` there sees every type of the block. The block may hold
-the functions over them too.
+record `type` there sees every type of the block. The block may hold the
+functions over them too.
 
 ```haskell
 mutual

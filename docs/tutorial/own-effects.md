@@ -33,8 +33,8 @@ toList z = List.reverse z.before ++ (z.focus :: z.after)
 ```
 
 A zipper keeps the list split where the cursor is: the element under the
-cursor is `focus`, the ones before it are in `before`, nearest first, and
-the ones after it are in `after`. For the list `a b c d e` with the
+cursor is `focus`, the ones before it are in `before`, nearest first,
+and the ones after it are in `after`. For the list `a b c d e` with the
 cursor on `c`:
 
 ```

@@ -26,9 +26,10 @@ definition. The lines under it, up to a blank `-- |` line or the next
 - The definition and everything above it are in scope.
 - A function is shown as `#fun`, and a type as `#erased`.
 - A doc test with no expected value is only type checked.
-- `heff promote FILE` writes each doc test's value as its expected value.
-- A doc test that is not right above a definition is checked where it is,
-  as a watch, with a warning.
+- `heff promote FILE` writes each doc test's value as its expected
+  value.
+- A doc test that is not right above a definition is checked where it
+  is, as a watch, with a warning.
 - The language server shows doc tests when you hover the definition.
 
 ## Watches
@@ -76,12 +77,13 @@ A property that fails is shrunk to a small counterexample, which is
 printed with the seed to run it again (`--seed N`). The default seed is
 fixed, so every run is the same.
 
-Values are compared and printed by their `Debug`. A type of your own needs
-an instance: see [[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]].
+Values are compared and printed by their `Debug`. A type of your own
+needs an instance: see
+[[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]].
 
 `agree` runs a program of commands on a system and on a model of it, and
-compares them. `test/check/ordmap.hf` holds [[1a251cac-0314-5e99-9b9d-06b629cddfa8]] to a list of pairs
-this way.
+compares them. `test/check/ordmap.hf` holds
+[[1a251cac-0314-5e99-9b9d-06b629cddfa8]] to a list of pairs this way.
 
 ## Integration tests
 
@@ -105,15 +107,17 @@ tool =
 ```
 
 An integration test can also run commands and use files: it gets
-[[98bd4f04-e240-5e80-8017-55d2c577c385]] and [[191ebf47-c40a-557b-8bb4-55519c829b30]] besides [[895dd8f6-3d10-5ba1-864d-653df5cdadce]], and what they throw
+[[98bd4f04-e240-5e80-8017-55d2c577c385]] and
+[[191ebf47-c40a-557b-8bb4-55519c829b30]] besides
+[[895dd8f6-3d10-5ba1-864d-653df5cdadce]], and what they throw
 (`exception ProcessError`, `exception FileError`). A throw the test does
 not hear fails it, saying the program or the path it was of.
 
 - `heff test` builds the file's tests into a C program, and runs each
   integration test in a process of its own.
 - Each runs in a new, empty directory, removed afterwards.
-- Each has a time limit, a minute unless `withinTime MS` says otherwise. At
-  the limit, it and every process it started are killed.
+- Each has a time limit, a minute unless `withinTime MS` says otherwise.
+  At the limit, it and every process it started are killed.
 - They run at once, up to `--jobs N`, else `HEFF_TEST_JOBS`, else half
   the machine's cores.
 - Its environment has `HEFF`, the heff running it, and `HEFF_TEST_ROOT`,
@@ -150,8 +154,8 @@ directory.
 
 Each subtest runs in a process of its own: the test runs again from the
 start, doing only the subtests on the way. So a test must do the same
-each time up to its subtests, and name them the same way, each name once,
-with no `/`.
+each time up to its subtests, and name them the same way, each name
+once, with no `/`.
 
 ## Golden texts
 

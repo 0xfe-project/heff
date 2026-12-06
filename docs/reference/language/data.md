@@ -20,8 +20,8 @@ type may take parameters: `data Tree a = Node a (List (Tree a))`.
 
 ### Tags
 
-A tag takes its type from where it is used, so two data types may have
-a tag of the same name:
+A tag takes its type from where it is used, so two data types may have a
+tag of the same name:
 
 ```haskell
 data Light = Red | Amber | Green
@@ -37,8 +37,8 @@ pen = Red
 
 So something around a tag must say its type: a signature, as above; a
 function it is given to, `paint Red` where `paint : Ink -> String`; or
-the tag itself, `(Red : Ink)`. A tag with nothing to say its type, as
-in `let x = Red`, will cause an error.
+the tag itself, `(Red : Ink)`. A tag with nothing to say its type, as in
+`let x = Red`, will cause an error.
 
 ### Deriving
 
@@ -58,18 +58,20 @@ field equal), `Order` (tags in the order they are declared, then the
 fields, first to last) and `Debug` (`C (x) (y)`, each field's `debug`),
 and std.hashmap's `Hash` where it is imported (the tag's place, then
 each field's `hash`, `combine`d in order). A record type derives them
-too, after its body (`type Point = { x : Int, y : Int } deriving
-(Equality, Debug)`): its fields compared in the order they are declared,
-and written as the source writes the record, `{ x = 1, y = 2 }`. They
-are named `instanceEqualityTree`, and so on, and each parameter asks for
-the same theory of its type, as in `{a : Type} -> {{eqA : Equality a}}
--> Equality (Tree a)`. `Order` needs `Equality` in the same list. A
-field may be the type itself, `Tree a`, or another type of its
-[`mutual` block](32097da4-ab39-48e2-a8f3-48f49abf2e8d#order) that derives the same theories,
-but not hold one inside another type, as `List (Tree a)` does; such a
-type, one whose parameters are
-written `(x : T)`, and a `type` that is no record type write their
-instances by hand.
+too, after its body
+(`type Point = { x : Int, y : Int } deriving (Equality, Debug)`): its
+fields compared in the order they are declared, and written as the
+source writes the record, `{ x = 1, y = 2 }`. They are named
+`instanceEqualityTree`, and so on, and each parameter asks for the same
+theory of its type, as in
+`{a : Type} -> {{eqA : Equality a}} -> Equality (Tree a)`. `Order` needs
+`Equality` in the same list. A field may be the type itself, `Tree a`,
+or another type of its
+[`mutual` block](32097da4-ab39-48e2-a8f3-48f49abf2e8d#order) that
+derives the same theories, but not hold one inside another type, as
+`List (Tree a)` does; such a type, one whose parameters are written
+`(x : T)`, and a `type` that is no record type write their instances by
+hand.
 
 ## Unit and pairs
 
@@ -94,12 +96,12 @@ done = ()
 What a tuple is depends on the type expected of it. Where a type is
 expected, `()` is the type `Unit` and `(A, B)` is `Pair A B`:
 `List (String, Int)`, `f (a := (Int, String))`, or the result of a
-function that gives a type. Anywhere else, `()` is a `Unit` and
-`(a, b)` a `Pair`, and each says its type where a tag alone would not:
-`pure ()` needs nothing around it to say what it is. A type may hold
-a pair as a value, `Indexed (0, 0)` where `Indexed : (Int, Int) ->
-Type`. Where nothing is expected, a tuple is a value, unless its first
-part is a type: `id (Int, String)` is the type.
+function that gives a type. Anywhere else, `()` is a `Unit` and `(a, b)`
+a `Pair`, and each says its type where a tag alone would not: `pure ()`
+needs nothing around it to say what it is. A type may hold a pair as a
+value, `Indexed (0, 0)` where `Indexed : (Int, Int) -> Type`. Where
+nothing is expected, a tuple is a value, unless its first part is a
+type: `id (Int, String)` is the type.
 
 The same forms are patterns, nested as deep as needed: `(x, y)`,
 `(a, (b, c))`, `()`.
@@ -134,7 +136,8 @@ out, and gets `d`. A default may use definitions and the fields before
 it, and nothing else, so it means the same wherever it is used: above,
 `label` is `name` unless given.
 
-A record type may take parameters: `type Pair2 a = { first : a, second : a }`.
+A record type may take parameters:
+`type Pair2 a = { first : a, second : a }`.
 
 A record's fields are values only; where a field is a type, write a
 [theory](ff8df0ce-d4d7-4354-9d6c-d2dad897d4d1).
@@ -155,11 +158,11 @@ loud : Opts
 loud = { quiet | name = "loud" }
 ```
 
-`{ r | x = v }` is a new record: `r`'s fields, but `x` is `v`; `r` itself
-is unchanged. Several fields can be set, each once, in any order. A
-path sets a field of a field: `{ s | pos.x = 1.0 }` is
+`{ r | x = v }` is a new record: `r`'s fields, but `x` is `v`; `r`
+itself is unchanged. Several fields can be set, each once, in any order.
+A path sets a field of a field: `{ s | pos.x = 1.0 }` is
 `{ s | pos = { s.pos | x = 1.0 } }`.
 
-A field not set takes `r`'s value, even if it has a default: `loud.label`
-is still `"quiet"`. Defaults apply when a record is built, not when it
-is copied.
+A field not set takes `r`'s value, even if it has a default:
+`loud.label` is still `"quiet"`. Defaults apply when a record is built,
+not when it is copied.

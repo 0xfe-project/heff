@@ -18,25 +18,26 @@ packet _ = Nothing
 
 ## Bytes
 
-`Bytes` are bytes that are not text: a request body, what a socket
-read, a file's content. They never change once made.
+`Bytes` are bytes that are not text: a request body, what a socket read,
+a file's content. They never change once made.
 
-What is done with them is in [`bytes`](4fd1803a-7470-52dc-a9f4-a82da7c144a9), imported as
+What is done with them is in
+[`bytes`](4fd1803a-7470-52dc-a9f4-a82da7c144a9), imported as
 `import bytes as Bytes`; `==` works without importing it.
 
-`show` of bytes is their UTF-8 text, with U+FFFD for what is not
-UTF-8. `debug` writes them as a binary.
+`show` of bytes is their UTF-8 text, with U+FFFD for what is not UTF-8.
+`debug` writes them as a binary.
 
 ## Bits
 
 `Bits` are a bitstring of any length. `Bytes` are the case of whole
 bytes, kept apart because it is the common one.
 
-What is done with them is in [`bits`](ba8a4cad-80f4-52ce-a98f-57f7a7645efe), imported as
+What is done with them is in
+[`bits`](ba8a4cad-80f4-52ce-a98f-57f7a7645efe), imported as
 `import bits as Bits`.
 
-`show` of bits is each bit, `0` or `1`: `show b[5::3]` is
-`"101"`.
+`show` of bits is each bit, `0` or `1`: `show b[5::3]` is `"101"`.
 
 ## Binaries
 
@@ -62,13 +63,13 @@ header tag len = b[tag::8, len::16-big]
 
 A spec is these parts, joined by `-`, each at most once:
 
-| Part | Values | Default |
-|---|---|---|
-| type | `integer`, `binary` (or `bytes`), `bits` (or `bitstring`), `float`, `utf8`, `utf16`, `utf32` | a string is `binary`, a float literal `float`, a rune literal `utf8`, anything else `integer` |
-| size | a number, or `size(n)` with `n` a number or a name | an integer 8, a float 64, bytes and bits all of them |
-| unit | `unit(n)`, 1 to 256: what the size counts, in bits | 1, or 8 for bytes |
-| endianness | `big`, `little` | `big` |
-| sign | `unsigned`, `signed` (for reading) | `unsigned` |
+| Part       | Values                                                                                       | Default                                                                                       |
+| ---------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| type       | `integer`, `binary` (or `bytes`), `bits` (or `bitstring`), `float`, `utf8`, `utf16`, `utf32` | a string is `binary`, a float literal `float`, a rune literal `utf8`, anything else `integer` |
+| size       | a number, or `size(n)` with `n` a number or a name                                           | an integer 8, a float 64, bytes and bits all of them                                          |
+| unit       | `unit(n)`, 1 to 256: what the size counts, in bits                                           | 1, or 8 for bytes                                                                             |
+| endianness | `big`, `little`                                                                              | `big`                                                                                         |
+| sign       | `unsigned`, `signed` (for reading)                                                           | `unsigned`                                                                                    |
 
 - An integer is 1 to 64 bits. A float is 64 or 32.
 - A code point, `utf8` and the others, is as long as its encoding, and
@@ -116,8 +117,8 @@ A binary pattern takes a value apart by the same segments, left to
 right:
 
 - A segment is a name, `_`, or a literal that must be there.
-- A size can be a name bound by an earlier segment of the same
-  pattern, so a length can be read and then used.
+- A size can be a name bound by an earlier segment of the same pattern,
+  so a length can be read and then used.
 - Only the last segment may have no size: it takes all that is left.
 - A code point matches only if it is well-formed.
 - A value that does not match goes on to the next equation.

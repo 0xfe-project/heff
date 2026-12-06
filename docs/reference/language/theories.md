@@ -3,10 +3,11 @@ uuid: ff8df0ce-d4d7-4354-9d6c-d2dad897d4d1
 title: Theories
 ---
 
-A theory says what a type has: `Equality` a type's equality, `Debug`
-how its values are written, `Coe` how one type is taken as another. An
+A theory says what a type has: `Equality` a type's equality, `Debug` how
+its values are written, `Coe` how one type is taken as another. An
 instance is a value of a theory, and an
-[instance argument](f668a55e-3ca8-479f-bcf4-0df4502e14d6#instance-arguments) asks for one.
+[instance argument](f668a55e-3ca8-479f-bcf4-0df4502e14d6#instance-arguments)
+asks for one.
 
 A theory's fields may be types, not only values:
 
@@ -36,8 +37,8 @@ theory Counter where
   name : String = "counter"
 ```
 
-`theory`, its name, `where`, then its fields, one a line. A field's
-type may mention the fields before it: `start` is a `T`.
+`theory`, its name, `where`, then its fields, one a line. A field's type
+may mention the fields before it: `start` is a `T`.
 
 A field may have a default, `x : A = d`, as a record's may. A default
 may use definitions and the fields before it, and nothing else.
@@ -58,8 +59,8 @@ are. The fields may use them.
 A parameter is given with the theory's name: `Addition Int` is a theory
 of its own, and every value of it adds `Int`s. An instance search looks
 for `Addition Int`, so a parameter is what the search matches. A field
-is each value's own: two values of `Pointed` have the same type, whatever
-their `t`.
+is each value's own: two values of `Pointed` have the same type,
+whatever their `t`.
 
 `Addition Int` is a `Theory`, not a `Type`. So a `type` cannot name it:
 `type AddInt = Addition Int` is refused.
@@ -78,9 +79,9 @@ floatZero : Zero
 floatZero = { intZero | t = Float64, zero = 0.0 }
 ```
 
-A value of a theory is built as a record is: each field, in the
-theory's order, leaving out those with a default. A parameter is no
-field: `{ add = intAdd }` is an `Addition Int`. `x.f` reads a field.
+A value of a theory is built as a record is: each field, in the theory's
+order, leaving out those with a default. A parameter is no field:
+`{ add = intAdd }` is an `Addition Int`. `x.f` reads a field.
 
 It is copied as a record is too, `{ r | x = v }`. Where a field's type
 mentions another field, a copy that sets that field sets the one that
@@ -141,10 +142,10 @@ yet: the check is what makes it known.
 
 So the instances of a theory are told apart by its parameters alone. A
 theory with no parameter has one instance in scope at most: an instance
-declared `Zero @ { t = Int }` and another declared `Zero @ { t = String }`
-are both instances of `Zero`, and a search finds the two (E0342). To have
-an instance for each type, make the type a parameter,
-`theory Zero (t : Type)`.
+declared `Zero @ { t = Int }` and another declared
+`Zero @ { t = String }` are both instances of `Zero`, and a search finds
+the two (E0342). To have an instance for each type, make the type a
+parameter, `theory Zero (t : Type)`.
 
 ## Each theory is a type of its own
 
@@ -155,6 +156,6 @@ prelude's, and an instance of one is no instance of the other.
 ## Instances
 
 How an instance is declared, and how heff finds one, is on
-[[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]].
-The arithmetic and comparison operators are theories' operations: see
+[[f668a55e-3ca8-479f-bcf4-0df4502e14d6#declaring-an-instance]]. The
+arithmetic and comparison operators are theories' operations: see
 [Operators are theories](7783b2cf-5cf5-4daf-857f-d211473e2b0f#operators-are-theories).

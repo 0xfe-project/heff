@@ -3,41 +3,41 @@ uuid: 304ecefd-795a-4e09-8930-62ef3b79db3e
 title: Commands
 ---
 
-| Command | What it does |
-|---|---|
-| `heff init [DIR]` | make a project: a module, a program and a test |
-| `heff build` | check every module of `src/`, and build every program into `.heff/bin/` |
-| `heff run FILE [ARGS...]` | build and run a file's `main` |
-| `heff test [FILE...]` | check doc tests and watches, and run tests; no FILE: `src/` and `test/` |
-| `heff bench [FILE...]` | run benchmarks; no FILE: `bench/` |
-| `heff install [DIR]` | build the project to run fastest, into `~/.heff/bin/` |
-| `heff get [PATH[@VERSION]]` | fetch the packages required; with PATH, require it first: at VERSION, a branch's or a commit's pseudo-version, else its newest |
-| `heff publish VERSION` | check the project, tag it `vVERSION`, and push the tag |
-| `heff dev [APP...]` | build and run the project, again at each change |
-| `heff fmt [--check] FILE...` | format files in place |
-| `heff check FILE` | print a file's interface and its errors |
-| `heff doc [FILE...] [--out DIR]` | write each module's reference page; no FILE: `src/` |
-| `heff promote FILE` | write each doc test's and watch's value as its expectation |
-| `heff compile FILE OUT --backend=MODE [--name NAME]` | compile a file to `page`, `esm` or `c`; `page` and `c` run `main`, or NAME |
-| `heff explain FILE` | print the type checker's trace |
-| `heff type-at FILE OFFSET...` | print what the name at each offset is, and its type |
-| `heff lsp` | run the language server on stdin and stdout |
-| `heff version` | print heff's version |
-| `heff help [COMMAND]` | list the commands, or one command's flags |
-| `heff completions SHELL` | print completions for `fish`, `bash` or `zsh`, and the shell function that keeps the command chosen in `heff`'s app in the history |
+| Command                                              | What it does                                                                                                                       |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `heff init [DIR]`                                    | make a project: a module, a program and a test                                                                                     |
+| `heff build`                                         | check every module of `src/`, and build every program into `.heff/bin/`                                                            |
+| `heff run FILE [ARGS...]`                            | build and run a file's `main`                                                                                                      |
+| `heff test [FILE...]`                                | check doc tests and watches, and run tests; no FILE: `src/` and `test/`                                                            |
+| `heff bench [FILE...]`                               | run benchmarks; no FILE: `bench/`                                                                                                  |
+| `heff install [DIR]`                                 | build the project to run fastest, into `~/.heff/bin/`                                                                              |
+| `heff get [PATH[@VERSION]]`                          | fetch the packages required; with PATH, require it first: at VERSION, a branch's or a commit's pseudo-version, else its newest     |
+| `heff publish VERSION`                               | check the project, tag it `vVERSION`, and push the tag                                                                             |
+| `heff dev [APP...]`                                  | build and run the project, again at each change                                                                                    |
+| `heff fmt [--check] FILE...`                         | format files in place                                                                                                              |
+| `heff check FILE`                                    | print a file's interface and its errors                                                                                            |
+| `heff doc [FILE...] [--out DIR]`                     | write each module's reference page; no FILE: `src/`                                                                                |
+| `heff promote FILE`                                  | write each doc test's and watch's value as its expectation                                                                         |
+| `heff compile FILE OUT --backend=MODE [--name NAME]` | compile a file to `page`, `esm` or `c`; `page` and `c` run `main`, or NAME                                                         |
+| `heff explain FILE`                                  | print the type checker's trace                                                                                                     |
+| `heff type-at FILE OFFSET...`                        | print what the name at each offset is, and its type                                                                                |
+| `heff lsp`                                           | run the language server on stdin and stdout                                                                                        |
+| `heff version`                                       | print heff's version                                                                                                               |
+| `heff help [COMMAND]`                                | list the commands, or one command's flags                                                                                          |
+| `heff completions SHELL`                             | print completions for `fish`, `bash` or `zsh`, and the shell function that keeps the command chosen in `heff`'s app in the history |
 
 `heff help COMMAND` lists a command's flags. Flags go anywhere among the
 words, as `getopt_long` reads them: `-b c`, `--backend=c`, `--`.
 
 `heff` alone, on a terminal, opens an app of the commands: type to
-filter them, Enter to fill in a command's arguments in a form, and
-Enter again to run it. A command missing what it needs (`heff run`, no
-FILE) opens its form, filled in with what was given; Esc leaves it.
+filter them, Enter to fill in a command's arguments in a form, and Enter
+again to run it. A command missing what it needs (`heff run`, no FILE)
+opens its form, filled in with what was given; Esc leaves it.
 
 The shell runs what is chosen there, and keeps it in its history, when
-it has sourced the completions (`heff completions fish | source`, `eval
-"$(heff completions bash)"`). zsh keeps the command chosen in addition
-to what was typed, except for `heff` alone.
+it has sourced the completions (`heff completions fish | source`,
+`eval "$(heff completions bash)"`). zsh keeps the command chosen in
+addition to what was typed, except for `heff` alone.
 
 ## Building and running
 
@@ -60,31 +60,32 @@ to what was typed, except for `heff` alone.
 
 `heff test` flags:
 
-| Flag | Meaning |
-|---|---|
+| Flag           | Meaning                          |
+| -------------- | -------------------------------- |
 | `--run REGEXP` | only the tests whose names match |
-| `--seed N` | the seed for properties |
-| `--jobs N` | integration tests run at once |
-| `--update` | write golden texts |
-| `--watch` | test again at each change |
+| `--seed N`     | the seed for properties          |
+| `--jobs N`     | integration tests run at once    |
+| `--update`     | write golden texts               |
+| `--watch`      | test again at each change        |
 
-See [[4cb67160-65f2-4bc9-bbd4-9c3f74f6c93b]] and [[9e835a84-3b54-4e4a-9604-ef62e134d0d2]].
+See [[4cb67160-65f2-4bc9-bbd4-9c3f74f6c93b]] and
+[[9e835a84-3b54-4e4a-9604-ef62e134d0d2]].
 
 ## Reference pages
 
 `heff doc` makes a Markdown page of each module: its title the module's
-name, the module's header comment (the comment above its `module`
-line), then each definition it exposes, in order, with its signature
-as `heff check` prints it and its doc comment, the doc tests shown as
+name, the module's header comment (the comment above its `module` line),
+then each definition it exposes, in order, with its signature as
+`heff check` prints it and its doc comment, the doc tests shown as
 examples. What the module claim does not list has no entry.
 
 - Without `--out`, the pages are printed. With `--out DIR`, a module
-  [[19380116-05a6-5431-b11f-6eaf22c39884]] is written to `DIR/std/path.md`, and `DIR/index.md`
-  lists the modules, each with the first sentence of its header
-  comment.
+  [[19380116-05a6-5431-b11f-6eaf22c39884]] is written to
+  `DIR/std/path.md`, and `DIR/index.md` lists the modules, each with the
+  first sentence of its header comment.
 - Each definition's heading ends in `{#NAME}`, its anchor: the name
-  itself, `#foldMap`; an operator's is `op-` and a word for each of
-  its characters, `<+>` is `#op-lt-plus-gt`.
+  itself, `#foldMap`; an operator's is `op-` and a word for each of its
+  characters, `<+>` is `#op-lt-plus-gt`.
 - A module that does not check has no page; its errors are said, and
   `heff doc` fails.
 
@@ -143,15 +144,15 @@ Go to definition and references work for locals as well as globals: a
 local's definition is its binder (a parameter, a `let`, a pattern, a
 lambda's, `<-`, `let mut`, `for`, a `where` definition), and its
 references are the uses of that binder alone, not of a name it shadows
-or one that shadows it.  A global's references are found across the
+or one that shadows it. A global's references are found across the
 project: qualified and aliased uses, operators and their fixity
 declarations, tags, record and theory fields, the module claim's entry,
-and names in doc tests.  Only the files whose text has the name are
+and names in doc tests. Only the files whose text has the name are
 elaborated for that, the rest read from the cache, so a project of
 hundreds of files answers in about a second.
 
-A code action splits a variable of an equation into cases: the
-equation is written again for each tag of the variable's type.
+A code action splits a variable of an equation into cases: the equation
+is written again for each tag of the variable's type.
 
 ```haskell
 len : List Int -> Int
@@ -161,12 +162,13 @@ len [] = 0
 len (x :: xs1) = 0
 ```
 
-A quick fix writes a file's module claim where it is missing (E0156)
-or names the module otherwise (E0157): `module` and the name the file's
-path gives it.  An editor asks for that name by `heff/moduleName`, whose
+A quick fix writes a file's module claim where it is missing (E0156) or
+names the module otherwise (E0157): `module` and the name the file's
+path gives it. An editor asks for that name by `heff/moduleName`, whose
 `textDocument` is the file, and gets the name, or `null` for a manifest
 or a file no module claim can name; the VS Code extension writes the
-module claim of an empty `.hf` file this way when it is opened, as one just made is.
+module claim of an empty `.hf` file this way when it is opened, as one
+just made is.
 
 ## Progress
 
@@ -184,9 +186,9 @@ Other calls take stack:
 - A C program has a 1 GiB stack: recursion millions deep. When it runs
   out, the program says `heff: stack overflow` and exits with 2. A
   thread of boc's pool has a 256 MiB stack; when it runs out, the
-  program ends the same way, at once, the other behaviours stopped
-  where they are.
-  `-DHEFF_MAIN_STACK=BYTES` when building its C sets another size.
+  program ends the same way, at once, the other behaviours stopped where
+  they are. `-DHEFF_MAIN_STACK=BYTES` when building its C sets another
+  size.
 - A JavaScript program runs on the stack of what loads it, room for
   about ten thousand calls. Deeper, it throws a `RangeError`.
 
@@ -197,25 +199,25 @@ What must go deeper should use a tail call (`List.foldl`, not
 
 std.fuel's `limited n c` runs `c` on `n` of fuel: `Just` its answer, or
 `Nothing` where it runs out first, the rest of `c` not run. It is a
-watchdog, not a time slice: a computation that runs out is stopped, never
-resumed (in C jumped out of, as a failure is; in JavaScript, thrown out
-of).
+watchdog, not a time slice: a computation that runs out is stopped,
+never resumed (in C jumped out of, as a failure is; in JavaScript,
+thrown out of).
 
-What the fuel counts depends on how the program is built, and this is
-an abstraction leak there is no way around:
+What the fuel counts depends on how the program is built, and this is an
+abstraction leak there is no way around:
 
 - **Built with fuel** -- `fuel = True` in its build.hf, `--fuel` to
   `heff compile`, `heff run`, `heff test` (its integration tests) or
-  `heff bench` -- the compiler ticks the program: a
-  decrement and a branch at the entry of every function that may be
-  entered again before it ends (one calling a function of its own
-  recursive group, or a closure), so every loop ticks, even one with no
-  operation in it, and `limited` stops it near its limit.
+  `heff bench` -- the compiler ticks the program: a decrement and a
+  branch at the entry of every function that may be entered again before
+  it ends (one calling a function of its own recursive group, or a
+  closure), so every loop ticks, even one with no operation in it, and
+  `limited` stops it near its limit.
 - **Built without** -- the default -- nothing is ticked but the world's
   operations: `limited` stops `c` only at one, and a pure loop with none
-  runs past its limit, to its end or for ever. heff warns (W0390) at each
-  use of `limited` in such a program. The program is compiled exactly as
-  if there were no fuel at all: not a byte of it differs.
+  runs past its limit, to its end or for ever. heff warns (W0390) at
+  each use of `limited` in such a program. The program is compiled
+  exactly as if there were no fuel at all: not a byte of it differs.
 
 ```haskell
 import co
@@ -230,8 +232,8 @@ stopped = Fuel.limited 100000 (later (\u -> spin 0))  -- Nothing, with fuel
 
 It cannot be avoided because pure code carries no effect: the compiler
 cannot tell which code runs under a limit, so a program built with fuel
-pays for the ticks in every loop, limited or not. A tick is cheap, but it
-is a branch to a call, which keeps the C compiler from unrolling or
+pays for the ticks in every loop, limited or not. A tick is cheap, but
+it is a branch to a call, which keeps the C compiler from unrolling or
 vectorising a loop round it. So a tight loop -- one calling itself last
 and nothing in its rounds -- is ticked once a batch of its rounds, its
 body copied as many times as make about sixty-four of the compiler's
@@ -243,26 +245,24 @@ counted loop -- one testing an index against a bound it keeps, the index
 stepped by a constant, as an array's walk does -- is tested once a batch
 for all its rounds going round, and then runs them with no test between
 them, its reads of the array in range unchecked; its last rounds, fewer
-than a batch, go one at a time.
-Measured (one machine, median of three):
+than a batch, go one at a time. Measured (one machine, median of three):
 
-| | without fuel | a tick each round | batched |
-|---|---|---|---|
-| a loop counting to a thousand | 638 ns | 783 ns | 610 ns |
-| a thousand gets and puts of a state handler | 459 ns | 595 ns | 411 ns |
-| summing an array of floats, 10⁹ elements | 0.53 s, 2.24 G instructions | 0.73 s, 12.2 G | 0.53 s, 2.34 G (counted) |
-| the compiler's C, built with fuel | 30.95 MB | 31.45 MB | 33.57 MB |
-
+|                                             | without fuel                | a tick each round | batched                  |
+| ------------------------------------------- | --------------------------- | ----------------- | ------------------------ |
+| a loop counting to a thousand               | 638 ns                      | 783 ns            | 610 ns                   |
+| a thousand gets and puts of a state handler | 459 ns                      | 595 ns            | 411 ns                   |
+| summing an array of floats, 10⁹ elements    | 0.53 s, 2.24 G instructions | 0.73 s, 12.2 G    | 0.53 s, 2.34 G (counted) |
+| the compiler's C, built with fuel           | 30.95 MB                    | 31.45 MB          | 33.57 MB                 |
 
 So only a program that must stop pure work it does not trust should be
 built with fuel.
 
-- A limit within a limit gets at most what is left of the outer one,
-  and what it uses is the outer's. Where the inner runs out of its own,
-  it is `Nothing` and the outer goes on; where it runs out of what was
-  left of the outer, the outer is `Nothing` too.
-- An abandon inside is handed on as it came. A failure inside (a
-  panic, the runtime's) ends the program, as anywhere.
+- A limit within a limit gets at most what is left of the outer one, and
+  what it uses is the outer's. Where the inner runs out of its own, it
+  is `Nothing` and the outer goes on; where it runs out of what was left
+  of the outer, the outer is `Nothing` too.
+- An abandon inside is handed on as it came. A failure inside (a panic,
+  the runtime's) ends the program, as anywhere.
 - The count is each thread's: a behaviour of boc's spawned inside runs
   on a thread of its pool, with no limit. In JavaScript the limit is the
   computation's too: it holds across an operation that finishes later (a
@@ -271,5 +271,5 @@ built with fuel.
 - What the stopped computation had not finished is left undone, as an
   abandon leaves it. A `with`'s release it skips is not run: the thing
   is let go of by its finalizer, as where a continuation is dropped --
-  where its last reference is dropped. What only the stopped frames
-  held on C is leaked, as an abandon's.
+  where its last reference is dropped. What only the stopped frames held
+  on C is leaked, as an abandon's.

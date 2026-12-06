@@ -3,9 +3,9 @@ uuid: 3724936e-1000-42d1-a355-8b246bb8a901
 title: Tests
 ---
 
-The doc test of [[a1df7bad-7a53-45d6-9306-a169846193b1#testing-it]] checks
-one value. In this chapter you test the cursor, the zipper and the
-screen, in `test/todos.hf`:
+The doc test of [[a1df7bad-7a53-45d6-9306-a169846193b1#testing-it]]
+checks one value. In this chapter you test the cursor, the zipper and
+the screen, in `test/todos.hf`:
 
 ```haskell
 module test.todos

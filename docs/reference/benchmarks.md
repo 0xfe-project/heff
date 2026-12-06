@@ -61,12 +61,12 @@ program. It runs once, then again with larger counts, until a run takes
 the bench time. The last run is printed: its count, and per operation,
 its nanoseconds, bytes allocated and objects allocated.
 
-| Flag | Meaning |
-|---|---|
-| `--time D` | the bench time: a duration (`500ms`, `1.5s`, `2m`), or a count (`100x`); default `1s` |
-| `--count N` | run each benchmark N times, a line each |
-| `--run REGEXP` | only the benchmarks whose names match, as `heff test --run` |
-| `--json` | a line of JSON for each run instead |
+| Flag           | Meaning                                                                               |
+| -------------- | ------------------------------------------------------------------------------------- |
+| `--time D`     | the bench time: a duration (`500ms`, `1.5s`, `2m`), or a count (`100x`); default `1s` |
+| `--count N`    | run each benchmark N times, a line each                                               |
+| `--run REGEXP` | only the benchmarks whose names match, as `heff test --run`                           |
+| `--json`       | a line of JSON for each run instead                                                   |
 
 A benchmark that fails prints `--- FAIL: NAME` and why; one skipped,
 `--- SKIP: NAME`. `heff bench` exits 1 if a benchmark fails, a file does

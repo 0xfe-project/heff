@@ -31,13 +31,13 @@ cd hello
 
 This makes a project with one module, one program, and one test:
 
-| File | What it is |
-|---|---|
-| `package.hf` | the package: its name and the heff it is for |
-| `src/hello.hf` | a module, `hello` |
-| `app/hello/main.hf` | a program |
-| `app/hello/build.hf` | how that program is built |
-| `test/greeting.hf` | a test |
+| File                 | What it is                                   |
+| -------------------- | -------------------------------------------- |
+| `package.hf`         | the package: its name and the heff it is for |
+| `src/hello.hf`       | a module, `hello`                            |
+| `app/hello/main.hf`  | a program                                    |
+| `app/hello/build.hf` | how that program is built                    |
+| `test/greeting.hf`   | a test                                       |
 
 ## Running it
 
@@ -84,13 +84,14 @@ main = do
   print (greeting "world")
 ```
 
-`import hello` brings in the module above. A module's name is
-its path under `src/`.
+`import hello` brings in the module above. A module's name is its path
+under `src/`.
 
 `main`'s type says what it does: it is a computation (`Co stdio Unit`)
 in the world of the standard streams (`stdio`), and nothing else, so it
-can `print`. [[eb94eecc-6bc0-4420-8cc1-c2b5bc4edcc7#printing-the-todos]] explains worlds,
-and computations that run in any world that has what they need.
+can `print`. [[eb94eecc-6bc0-4420-8cc1-c2b5bc4edcc7#printing-the-todos]]
+explains worlds, and computations that run in any world that has what
+they need.
 
 ## Testing it
 

@@ -5,13 +5,13 @@ title: Numbers
 
 ## Types
 
-| Type | What it is |
-|---|---|
-| `Int` | an integer of any size |
-| `Float64` | an IEEE 754 double |
-| `Int8` `Int16` `Int32` `Int64` | fixed-width integers, two's complement |
-| `UInt8` `UInt16` `UInt32` `UInt64` | fixed-width unsigned integers |
-| `Float32` | an IEEE 754 single |
+| Type                               | What it is                             |
+| ---------------------------------- | -------------------------------------- |
+| `Int`                              | an integer of any size                 |
+| `Float64`                          | an IEEE 754 double                     |
+| `Int8` `Int16` `Int32` `Int64`     | fixed-width integers, two's complement |
+| `UInt8` `UInt16` `UInt32` `UInt64` | fixed-width unsigned integers          |
+| `Float32`                          | an IEEE 754 single                     |
 
 ## Literals
 
@@ -61,11 +61,11 @@ mode = 0o644
 A `-` right before a digit is the literal's sign, unless it comes right
 after an operand with no space. So:
 
-| Written | Means |
-|---|---|
-| `a - 1`, `a-1` | subtraction |
-| `f -1` | `f` applied to `-1` |
-| `-128` as an `Int8` | its least value |
+| Written             | Means               |
+| ------------------- | ------------------- |
+| `a - 1`, `a-1`      | subtraction         |
+| `f -1`              | `f` applied to `-1` |
+| `-128` as an `Int8` | its least value     |
 
 A `-` right before a name or `(` negates it: `-p.x`, `-(f y)`. It is the
 prelude's `neg`, so it works for any type with a `Negation`. `f -x` is
@@ -74,15 +74,21 @@ prelude's `neg`, so it works for any type with a `Negation`. `f -x` is
 ## Operations
 
 Numbers are added, compared and divided by the prelude's operators,
-whose theories each number type has: see [[7783b2cf-5cf5-4daf-857f-d211473e2b0f]].
-How each type divides, rounds and wraps around is with its instances:
+whose theories each number type has: see
+[[7783b2cf-5cf5-4daf-857f-d211473e2b0f]]. How each type divides, rounds
+and wraps around is with its instances:
 
-- `Int` and `Float64`: [`prelude`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa), and an
-  `Int`'s bits in [`int`](917be748-d231-52c0-be1a-23eb3b4752d6);
-- the fixed-width integers: [`int8`](d11b1008-3ae0-570f-a8a9-464853ee70b6),
-  [`int16`](8be8b747-086b-597e-b0c2-1ffea33b6248), [`int32`](6ef816a0-285e-5b2a-9b2d-26dbc668aec2),
-  [`int64`](3649f743-809f-5936-8350-3d1e61edac44), [`uint8`](f8d67d49-0029-5d29-acad-088c0705889e),
-  [`uint16`](5ae32b5a-9112-5b7b-9dc3-ac5e76b00fe5), [`uint32`](78f1654c-a069-5e26-8e02-eeca30bf66e7),
+- `Int` and `Float64`:
+  [`prelude`](b3d3406d-ad88-53c6-9782-2a0ffdccbffa), and an `Int`'s bits
+  in [`int`](917be748-d231-52c0-be1a-23eb3b4752d6);
+- the fixed-width integers:
+  [`int8`](d11b1008-3ae0-570f-a8a9-464853ee70b6),
+  [`int16`](8be8b747-086b-597e-b0c2-1ffea33b6248),
+  [`int32`](6ef816a0-285e-5b2a-9b2d-26dbc668aec2),
+  [`int64`](3649f743-809f-5936-8350-3d1e61edac44),
+  [`uint8`](f8d67d49-0029-5d29-acad-088c0705889e),
+  [`uint16`](5ae32b5a-9112-5b7b-9dc3-ac5e76b00fe5),
+  [`uint32`](78f1654c-a069-5e26-8e02-eeca30bf66e7),
   [`uint64`](b2aea1e9-8268-5c68-ba48-5915590600f6);
 - `Float32`: [`float32`](df339424-1f9f-5333-a09e-f10c02d65d99).
 

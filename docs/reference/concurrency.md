@@ -6,33 +6,33 @@ title: Concurrency
 heff's concurrency is a few libraries over one effect of the runtime's,
 boc. Which to reach for:
 
-What the program wants | What it uses
---- | ---
-several things going on at once, sharing state | boc: behaviours on cowns, `with x := c do ...`
-to wait on the world (a socket, a sleep, a request) holding nothing | boc's `with r := BOC.await act do ...`
-the first of two to come back, or a time limit | `with r := BOC.awaitFirst a b do ...`
-many waits at once, their answers in the order asked | `with rs := BOC.awaitAll acts do ...`
-a pure function of each of a list, on every core | `BOC.parMap f xs k`
-things ended together: connections, commands, files | custodian: `with k := Custodian.custody do ...`, `Custodian.shutdown k`
-values made one at a time, as they are asked for | stream: `Stream.yield`, `Stream.source`
-random values for property tests | generator
-an effect whose operations another program does | remote
-a handler of its own for "these two in parallel" | parallel
-an HTTP server | std.http.router's `served`
+| What the program wants                                              | What it uses                                                            |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| several things going on at once, sharing state                      | boc: behaviours on cowns, `with x := c do ...`                          |
+| to wait on the world (a socket, a sleep, a request) holding nothing | boc's `with r := BOC.await act do ...`                                  |
+| the first of two to come back, or a time limit                      | `with r := BOC.awaitFirst a b do ...`                                   |
+| many waits at once, their answers in the order asked                | `with rs := BOC.awaitAll acts do ...`                                   |
+| a pure function of each of a list, on every core                    | `BOC.parMap f xs k`                                                     |
+| things ended together: connections, commands, files                 | custodian: `with k := Custodian.custody do ...`, `Custodian.shutdown k` |
+| values made one at a time, as they are asked for                    | stream: `Stream.yield`, `Stream.source`                                 |
+| random values for property tests                                    | generator                                                               |
+| an effect whose operations another program does                     | remote                                                                  |
+| a handler of its own for "these two in parallel"                    | parallel                                                                |
+| an HTTP server                                                      | std.http.router's `served`                                              |
 
-boc is the runtime's: the others are libraries, and a program picks
-what it needs. boc, std.http.bocserver and std.http.broadcast are
-marked unstable: what they offer may change in a release.
+boc is the runtime's: the others are libraries, and a program picks what
+it needs. boc, std.http.bocserver and std.http.broadcast are marked
+unstable: what they offer may change in a release.
 
 ## boc
 
-A cown holds a value. A behaviour is spawned on cowns; later, once,
-it is given what they hold and gives back what they are to hold after
-it. Behaviours whose cowns overlap run one after another, in the
-causal order of their spawns: of two spawned by the same body, the
-first runs first. The others run at once, on as many threads as the
-machine has cores. A behaviour takes its cowns all at once, so
-behaviours never deadlock on them.
+A cown holds a value. A behaviour is spawned on cowns; later, once, it
+is given what they hold and gives back what they are to hold after it.
+Behaviours whose cowns overlap run one after another, in the causal
+order of their spawns: of two spawned by the same body, the first runs
+first. The others run at once, on as many threads as the machine has
+cores. A behaviour takes its cowns all at once, so behaviours never
+deadlock on them.
 
 ```haskell
 import boc as BOC
@@ -51,12 +51,12 @@ main = do
     print (show t)
 ```
 
-A behaviour runs to its end and never waits on the world. What it
-would wait for, a `with` awaits: `with r := BOC.await act do body`
-runs `act` outside every behaviour, and once it has come to its value,
-`body` is a behaviour of its own, given it. Nothing joins a behaviour:
-what it comes to is passed on, to a behaviour after it on a cown, or to
-the body after an `awaitAll` or a `parMap`.
+A behaviour runs to its end and never waits on the world. What it would
+wait for, a `with` awaits: `with r := BOC.await act do body` runs `act`
+outside every behaviour, and once it has come to its value, `body` is a
+behaviour of its own, given it. Nothing joins a behaviour: what it comes
+to is passed on, to a behaviour after it on a cown, or to the body after
+an `awaitAll` or a `parMap`.
 
 ## Collecting results
 
@@ -80,8 +80,8 @@ main = do
     print (debug (List.map statusOf rs))
 ```
 
-`BOC.parMap f xs k` computes `f` of each of `xs`, each in a behaviour
-of its own, and gives `k` what they came to, in order. `f` is a pure
+`BOC.parMap f xs k` computes `f` of each of `xs`, each in a behaviour of
+its own, and gives `k` what they came to, in order. `f` is a pure
 function: work that waits on the world is `awaitAll`'s.
 
 ```haskell
@@ -97,9 +97,8 @@ main = BOC.parMap (\n -> n * n) (List.range 1 10) (\squares -> print (debug squa
 
 What a `with` holds is in the custody of a custodian, and a custodian's
 `shutdown` ends all of it at once, and runs what it was given
-(`manage`). Leaving a `with k := Custodian.custody do` does not shut
-`k` down: a block whose `stop`s are to run as it ends shuts it down
-last.
+(`manage`). Leaving a `with k := Custodian.custody do` does not shut `k`
+down: a block whose `stop`s are to run as it ends shuts it down last.
 
 ```haskell
 import co
@@ -116,10 +115,10 @@ main = do
     pure ()
 ```
 
-A behaviour, and an act it awaits, runs with the custodian current
-where it was spawned. Shutting a custodian down gives up the acts
-awaited in it, so a server is stopped by shutting down the custody its
-acts were awaited in. No shutdown stops a behaviour.
+A behaviour, and an act it awaits, runs with the custodian current where
+it was spawned. Shutting a custodian down gives up the acts awaited in
+it, so a server is stopped by shutting down the custody its acts were
+awaited in. No shutdown stops a behaviour.
 
 ## The others
 
@@ -129,10 +128,10 @@ acts were awaited in. No shutdown stops a behaviour.
 - generator: random values for check's properties, each shrinking to
   smaller ones. It is no lazy sequence; that is stream.
 - parallel: an operation, `parallelIn l r`, whose handler says how the
-  two run. Its own handlers run them one after the other; work on
-  every core is `parMap`.
+  two run. Its own handlers run them one after the other; work on every
+  core is `parMap`.
 - remote: an effect shared by a client and a server, each a handler of
   it, its operations sent over a transport (std.remote's HTTP, or a
   page's `fetch`).
-- std.reactor: a thread's own waits, started in a group and asked for
-  as they finish. boc waits through it; a program rarely needs it.
+- std.reactor: a thread's own waits, started in a group and asked for as
+  they finish. boc waits through it; a program rarely needs it.

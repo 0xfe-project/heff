@@ -45,11 +45,11 @@ import string as String
 
 ## What it keeps
 
-The server, std.http.bocserver, runs on boc's behaviours. A cown holds
-a value; a behaviour on a cown is given what it holds, and gives back
-what it is to hold after it. The service keeps one: the todos, the
-events of their changes not yet told, its news, and the event streams
-open, to tell them to.
+The server, std.http.bocserver, runs on boc's behaviours. A cown holds a
+value; a behaviour on a cown is given what it holds, and gives back what
+it is to hold after it. The service keeps one: the todos, the events of
+their changes not yet told, its news, and the event streams open, to
+tell them to.
 
 ```haskell
 -- | the todos, the events of their changes not yet told, and the event
@@ -100,17 +100,17 @@ listed ts r =
     (asked (HTTP.query "status" r) ts.list)
 ```
 
-std.http.router hands each request to its route's handler. `listed`
-is one: a function, of what the todos hold, `ts`, and the request, to
-a response: text (`HTTP.plain`), or JSON (`HTTP.json`). It does
-nothing but compute the response, so it can throw nothing; a handler
-that has something wrong to say answers it, a `400` or a `404`.
+std.http.router hands each request to its route's handler. `listed` is
+one: a function, of what the todos hold, `ts`, and the request, to a
+response: text (`HTTP.plain`), or JSON (`HTTP.json`). It does nothing
+but compute the response, so it can throw nothing; a handler that has
+something wrong to say answers it, a `400` or a `404`.
 
-`HTTP.query "status" r` is the value the request's query gives
-`status`, if it gives one: `/todos?status=open` asks for the open todos.
+`HTTP.query "status" r` is the value the request's query gives `status`,
+if it gives one: `/todos?status=open` asks for the open todos.
 `HTTP.requestHeader "Accept" r` is the request's `Accept` header, its
-name's case not minded: a client that asks for `text/plain` is given
-the titles, a line each.
+name's case not minded: a client that asks for `text/plain` is given the
+titles, a line each.
 
 ## A stream of events
 
@@ -154,9 +154,9 @@ events board r =
 
 `events` answers with a stream (`Streamed`): a head, a status and its
 headers, then a body sent a piece at a time. Its `opened` is given the
-stream's sender once the head is on its way: `joined` keeps it with
-the todos, by its number (`senderNumber`), and `ts := ...` sets what
-the cown holds after the behaviour. Its `gone` is called once the client has
+stream's sender once the head is on its way: `joined` keeps it with the
+todos, by its number (`senderNumber`), and `ts := ...` sets what the
+cown holds after the behaviour. Its `gone` is called once the client has
 gone, and `left` takes it out. `SSE.headers` makes the stream one of
 server-sent events, as a browser's `EventSource` reads them. While the
 service has nothing to say, the server sends the stream a comment now
@@ -195,11 +195,10 @@ posted : Todos -> HTTP.ServerRequest -> Pair Todos HTTP.Response
 posted ts r = titled ts (String.trim (Bytes.asString r.body))
 ```
 
-`posted` is given what the todos hold too, and gives back what they
-are to hold after it, beside its response: a `Pair`. `added` adds the
-todos, and an `added` event for each, written as `SSE.event` writes an
-event, its type (`Event`) and its data (`Data`), to the news, to be
-told.
+`posted` is given what the todos hold too, and gives back what they are
+to hold after it, beside its response: a `Pair`. `added` adds the todos,
+and an `added` event for each, written as `SSE.event` writes an event,
+its type (`Event`) and its data (`Data`), to the news, to be told.
 
 ```haskell
 -- (the `n`th todo, counted from 1)
@@ -232,10 +231,10 @@ done : Todos -> HTTP.ServerRequest -> Int -> Pair Todos HTTP.Response
 done ts r n = finished n ts (todoAt n ts.list)
 ```
 
-`done` takes `n` too, what the path captures, as the routes below say.
-A handler is a function like any other, so it is checked as one, with
-no server around it: the lines under `-- | >>>` are tests of `heff
-test`, as in [the chapter on tests](3724936e-1000-42d1-a355-8b246bb8a901).
+`done` takes `n` too, what the path captures, as the routes below say. A
+handler is a function like any other, so it is checked as one, with no
+server around it: the lines under `-- | >>>` are tests of `heff test`,
+as in [the chapter on tests](3724936e-1000-42d1-a355-8b246bb8a901).
 
 ```haskell
 -- (each event sent on each stream)
@@ -269,14 +268,13 @@ waiting for the write). `todos board` is the todos as the routes keep
 them, `Router.kept`: once a batch of requests has changed them, the
 router gives `settled` what they hold, in that batch's behaviour, and
 writes back what it gives. So each batch's news is told once, in the
-order the list took the changes, and the todos are written once a
-batch.
+order the list took the changes, and the todos are written once a batch.
 
 ## Answering later
 
-A handler need not answer at once. `POST /import?from=URL` asks
-another list, at `URL`, for its todos, through std.http's client, and
-answers once they have come:
+A handler need not answer at once. `POST /import?from=URL` asks another
+list, at `URL`, for its todos, through std.http's client, and answers
+once they have come:
 
 ```haskell
 -- (the todos at `url`, asked for as text)
@@ -329,29 +327,29 @@ imported board r (Just url) = do
 imported board r Nothing = pure (Whole (HTTP.plain 400 "from=URL wanted\n"))
 ```
 
-`imported` comes to a computation of the server's world, which comes
-to the answer. The router runs it as an act it awaits: outside every
-behaviour, so that it may wait on the world -- here for the other
-list's answer -- no thread and no cown held meanwhile, the connection
-read no further. What it fails at is a value, `Left`, and an answer
-too, a `502`. Once the titles have come, a behaviour on the todos adds
-them and tells their news, `settled`; the client is answered after
-that behaviour is spawned, so a request it sends next is taken after
-the todos have them.
+`imported` comes to a computation of the server's world, which comes to
+the answer. The router runs it as an act it awaits: outside every
+behaviour, so that it may wait on the world -- here for the other list's
+answer -- no thread and no cown held meanwhile, the connection read no
+further. What it fails at is a value, `Left`, and an answer too, a
+`502`. Once the titles have come, a behaviour on the todos adds them and
+tells their news, `settled`; the client is answered after that behaviour
+is spawned, so a request it sends next is taken after the todos have
+them.
 
 The act is of the server's world: it can ask through std.http because
-that world has `HTTP.http`, which `imported`'s type says (`{{web :
-HTTP.http <: e}}`). The other list is asked for `text/plain`, so a
-service like this one answers with its titles.
+that world has `HTTP.http`, which `imported`'s type says
+(`{{web : HTTP.http <: e}}`). The other list is asked for `text/plain`,
+so a service like this one answers with its titles.
 
 ## Waiting for a change
 
-A client that wants to hear of the next todo can ask `GET
-/todos?after=3`, a long poll: the todos after the third, answered once
-there are some, however long that takes. A route on a state has a
-slot, a cown the router puts its requests in, and a waiter on it,
-which takes them; for the routes so far, the router's own. This
-route's waiter is the service's:
+A client that wants to hear of the next todo can ask
+`GET /todos?after=3`, a long poll: the todos after the third, answered
+once there are some, however long that takes. A route on a state has a
+slot, a cown the router puts its requests in, and a waiter on it, which
+takes them; for the routes so far, the router's own. This route's waiter
+is the service's:
 
 ```haskell
 -- (whether there is a todo after the `n`th, which `a` waits for)
@@ -383,20 +381,20 @@ later board slot = do
     q := Array.keepIf (\a -> not (newer ts a)) q
 ```
 
-`later` is given the route's slot, a `Router.Slot e Int`: the
-requests put in it and not yet answered, each a `Router.Asked`, its
-request, its responder (`a.respond`), and what its path captured,
-`captured`, the `after` it asks for. `with q := slot` and `ts :=
-board.todos` under it is one behaviour on the slot and the todos, and
+`later` is given the route's slot, a `Router.Slot e Int`: the requests
+put in it and not yet answered, each a `Router.Asked`, its request, its
+responder (`a.respond`), and what its path captured, `captured`, the
+`after` it asks for. `with q := slot` and `ts := board.todos` under it
+is one behaviour on the slot and the todos, and
 `once Array.any (newer ts) q` its condition: it runs only once some
 request waits for fewer todos than there are. Until then it lets go of
 both cowns and waits for a behaviour to write one of them -- a request
-put in the slot, or the todos changed -- and then checks again. Once
-it holds, it waits again first; hands the requests it can answer to
-`answered`, a behaviour of its own (`BOC.task`); and keeps the others
-in the slot. So were answering them to fail, those alone would be lost,
-and the route would wait on. Nothing keeps a list of who waits: the
-todos' writes wake the waiter.
+put in the slot, or the todos changed -- and then checks again. Once it
+holds, it waits again first; hands the requests it can answer to
+`answered`, a behaviour of its own (`BOC.task`); and keeps the others in
+the slot. So were answering them to fail, those alone would be lost, and
+the route would wait on. Nothing keeps a list of who waits: the todos'
+writes wake the waiter.
 
 ## Routes
 
@@ -426,22 +424,22 @@ std.http.router routes a request by its method and its path. A service
 says its routes in a `do` block, one a line: the method (`Router.get`,
 `Router.post`), the path, and the handler; or, for a waiter of the
 service's own, `Router.waiting` and the method. That is the service's
-`RouteRegister`, an instance, so that the router finds the routes by
-the board's type. The first route of a path and method that takes a
-request answers it, so `later`'s, which takes only a request with an
-`after`, comes before `listed`'s.
+`RouteRegister`, an instance, so that the router finds the routes by the
+board's type. The first route of a path and method that takes a request
+answers it, so `later`'s, which takes only a request with an `after`,
+comes before `listed`'s.
 
-`Router.on (todos board) done` is `done` on the todos: the router
-gives it what they hold. Its requests are put in its route's slot, each
-by a behaviour on that cown alone, and its waiter takes them a batch at
-a time, by a behaviour on the todos: each request given to `done` in
-turn, the todos the one before gave back, `settled` given the last,
-and the todos written back once; the answers are then sent by a
-behaviour of their own, so the todos are let go of at once. A handler
-that only reads the todos, `listed`, is on the cown itself,
-`board.todos`, and given what it holds by a behaviour of its own; the
-todos are not written. `imported` and `events` are of the request
-alone, answered where the request is found.
+`Router.on (todos board) done` is `done` on the todos: the router gives
+it what they hold. Its requests are put in its route's slot, each by a
+behaviour on that cown alone, and its waiter takes them a batch at a
+time, by a behaviour on the todos: each request given to `done` in turn,
+the todos the one before gave back, `settled` given the last, and the
+todos written back once; the answers are then sent by a behaviour of
+their own, so the todos are let go of at once. A handler that only reads
+the todos, `listed`, is on the cown itself, `board.todos`, and given
+what it holds by a behaviour of its own; the todos are not written.
+`imported` and `events` are of the request alone, answered where the
+request is found.
 
 A path is its segments, joined by `/`. A string is a segment of that
 text, and `Router.int` a segment read as an `Int`: `done`'s, after the
@@ -455,11 +453,11 @@ a pair of the state and a response, an answer such as a stream, or a
 computation that comes to an answer.
 
 The router answers a path it has, asked for by a method it has not,
-`405`, its `Allow` the methods it has, `HEAD` too where it has `GET`
-(a `HEAD` is answered as the `GET`, its body not sent); any other
-request is `noPage`'s. A path may have more than this one: a segment a
-pattern matches, the rest of the path, a query's value or a header
-asked for, each on [[bde96e86-7ec6-5d1c-a26f-f4f08dedd810]].
+`405`, its `Allow` the methods it has, `HEAD` too where it has `GET` (a
+`HEAD` is answered as the `GET`, its body not sent); any other request
+is `noPage`'s. A path may have more than this one: a segment a pattern
+matches, the rest of the path, a query's value or a header asked for,
+each on [[bde96e86-7ec6-5d1c-a26f-f4f08dedd810]].
 
 ## Serving, and stopping
 
@@ -526,28 +524,27 @@ main = do
       printErr ("web: " ^ String.join (List.map show conflicts) "; ")
 ```
 
-`Router.serving` finds the board's routes, and compiles them, once,
-into what a request is found its route by, then makes each route's slot
-and spawns its waiter; where they cannot be served, two routes of one
-method and path, say, it is a `Left`, each conflict said, before any
-slot is made or anything is listened on.
-`Net.withListener` listens on the port, and holds the listener with a
-`with`, a `With s Net.TcpListener` in a region `s` of its own, for its
-body, `served`. Where the port cannot be listened on, it is a `Left`,
-and `listenedOr` says why.
+`Router.serving` finds the board's routes, and compiles them, once, into
+what a request is found its route by, then makes each route's slot and
+spawns its waiter; where they cannot be served, two routes of one method
+and path, say, it is a `Left`, each conflict said, before any slot is
+made or anything is listened on. `Net.withListener` listens on the port,
+and holds the listener with a `with`, a `With s Net.TcpListener` in a
+region `s` of its own, for its body, `served`. Where the port cannot be
+listened on, it is a `Left`, and `listenedOr` says why.
 
-`BocServer.serve Empty l handler` comes back at once: the server runs
-in its behaviours, each connection a cown of its own, each request
-handed to the router (`Router.dispatch`) in a behaviour on it. The
-router finds the route there, holding no cown: it answers a handler of
-the request alone there, and puts any other request in its route's
-slot, by a behaviour on that cown alone, so a request to one route
-never waits for another's. Nothing throws, so the server's error type
-is `Empty`. `served` then awaits a signal: SIGTERM, as `kill` and
-service managers send, or Ctrl-C. Once one comes, it closes the
-listener, and the server stops: the event streams are ended, and each
-connection is closed once the request in hand is answered. The program
-ends once nothing of the server is left.
+`BocServer.serve Empty l handler` comes back at once: the server runs in
+its behaviours, each connection a cown of its own, each request handed
+to the router (`Router.dispatch`) in a behaviour on it. The router finds
+the route there, holding no cown: it answers a handler of the request
+alone there, and puts any other request in its route's slot, by a
+behaviour on that cown alone, so a request to one route never waits for
+another's. Nothing throws, so the server's error type is `Empty`.
+`served` then awaits a signal: SIGTERM, as `kill` and service managers
+send, or Ctrl-C. Once one comes, it closes the listener, and the server
+stops: the event streams are ended, and each connection is closed once
+the request in hand is answered. The program ends once nothing of the
+server is left.
 
 `main`'s world names what the service does: boc's behaviours, the
 standard streams, std.http's client, sockets, the time the server keeps
@@ -565,8 +562,8 @@ $ .heff/bin/web
 listening on http://127.0.0.1:8080
 ```
 
-In a second terminal, listen to the events, `-N` so that curl shows
-each as it comes:
+In a second terminal, listen to the events, `-N` so that curl shows each
+as it comes:
 
 ```sh
 $ curl -N localhost:8080/events
@@ -661,12 +658,10 @@ listening on http://127.0.0.1:8080
 ^Cstopping on SIGINT
 ```
 
-The server ends the event stream, and the curl listening to it ends
-too.
+The server ends the event stream, and the curl listening to it ends too.
 
 The server has more to it than this chapter uses: time limits for slow
-clients, how much a stream may have waiting to be written, and
-WebSocket (`Upgraded`), each in
-[[2ad507b6-503b-54b3-a370-0183abd8824c]]. For many streams at
-once, [[7260b86e-558b-5029-8b8a-c31276325e78]] sends to them
+clients, how much a stream may have waiting to be written, and WebSocket
+(`Upgraded`), each in [[2ad507b6-503b-54b3-a370-0183abd8824c]]. For many
+streams at once, [[7260b86e-558b-5029-8b8a-c31276325e78]] sends to them
 from shards of their own, in parallel.

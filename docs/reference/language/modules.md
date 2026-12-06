@@ -23,29 +23,29 @@ count (MkCounter n) = n
 A module is one file. Its name is its path, with `.` for `/` and without
 `.hf`:
 
-| File | Module |
-|---|---|
-| `src/parse/surface.hf` | `parse.surface` |
-| `test/helpers.hf` | `test.helpers` |
-| `app/hello/main.hf` | `app.hello.main` |
+| File                   | Module           |
+| ---------------------- | ---------------- |
+| `src/parse/surface.hf` | `parse.surface`  |
+| `test/helpers.hf`      | `test.helpers`   |
+| `app/hello/main.hf`    | `app.hello.main` |
 
 Under `src/`, the path starts after `src/`. A file elsewhere in the
 project, such as a test or a program, is named by its path from the
 project's root: `lib/` is no different.
 
 `import` looks for a module in the project's `src/`, then in the
-[library](70da640e-59b8-5e96-afc3-ebf1f27d7334) that comes with heff, of heff's own
-version: the `lib/` beside heff, or where `HEFF_LIB` says. A file outside
-`src/` can also import files of the project by their paths from the
-root. A module found in two places is an error, and neither
+[library](70da640e-59b8-5e96-afc3-ebf1f27d7334) that comes with heff, of
+heff's own version: the `lib/` beside heff, or where `HEFF_LIB` says. A
+file outside `src/` can also import files of the project by their paths
+from the root. A module found in two places is an error, and neither
 file is loaded.
 
 ## The module claim
 
 Every file starts with its module claim, `module` and its name, before
 its imports. A missing module claim is E0156, and one with another name
-is E0157. `package.hf` and a program's `build.hf` are the exception: they are read as data, not
-loaded as modules, and have no module claim.
+is E0157. `package.hf` and a program's `build.hf` are the exception:
+they are read as data, not loaded as modules, and have no module claim.
 
 ## Exports
 
@@ -55,9 +55,9 @@ module parse.surface (parse, Token, Tree(..), (<+>))
 
 The list after the name says what an importer sees:
 
-- A name not in the list belongs to the module. An importer does not
-  see it, as a name or as an instance; `M.x` of it, through an alias,
-  is E0353.
+- A name not in the list belongs to the module. An importer does not see
+  it, as a name or as an instance; `M.x` of it, through an alias, is
+  E0353.
 - A data type listed as `T` is seen without its tags: an importer can
   use the type, but cannot build or match its values with the tags
   (E0353). `T(..)` exposes the tags too.
@@ -86,8 +86,10 @@ in qualified only: `M.x`. `as`, as `import` is, is a
 
 Every module also has, without writing them:
 
-- [[5f569f8f-d165-5405-8415-314fe820552b]] and [[b3d3406d-ad88-53c6-9782-2a0ffdccbffa]];
-- [[3c688d71-2b7b-53c7-a91e-08bd20a4a9f6]], as `List`: `List.map`, `List.length`.
+- [[5f569f8f-d165-5405-8415-314fe820552b]] and
+  [[b3d3406d-ad88-53c6-9782-2a0ffdccbffa]];
+- [[3c688d71-2b7b-53c7-a91e-08bd20a4a9f6]], as `List`: `List.map`,
+  `List.length`.
 
 Writing one of these again (`import prelude`) is an error, but
 `import prelude as P` is allowed. Importing the same module twice is an
@@ -128,10 +130,10 @@ Tags are not definitions: two data types may have tags of the same name.
 
 ## Errors
 
-| Code | Meaning |
-|---|---|
-| E0153 | a name defined twice |
+| Code  | Meaning                                                                                                              |
+| ----- | -------------------------------------------------------------------------------------------------------------------- |
+| E0153 | a name defined twice                                                                                                 |
 | E0155 | an export list names something twice, an imported name that is not an instance, or `(..)` on what is not a data type |
-| E0156 | the module claim is missing |
-| E0157 | the module claim names another module |
-| E0353 | a name or a tag the module does not export |
+| E0156 | the module claim is missing                                                                                          |
+| E0157 | the module claim names another module                                                                                |
+| E0353 | a name or a tag the module does not export                                                                           |

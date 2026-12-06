@@ -3,9 +3,9 @@ uuid: 45547642-12a2-49d2-87d7-cd12fba20791
 title: Packages
 ---
 
-The zipper of [[d23cf876-19a6-4efc-a41f-a44c60d2be46#a-zipper]] has nothing
-to do with todos: other programs could use it too. In this chapter it
-becomes a package of its own, and `hello` requires it.
+The zipper of [[d23cf876-19a6-4efc-a41f-a44c60d2be46#a-zipper]] has
+nothing to do with todos: other programs could use it too. In this
+chapter it becomes a package of its own, and `hello` requires it.
 
 ## A package of its own
 
@@ -26,8 +26,8 @@ package : Package
 package = { module = "github.com/you/zipper", heff = "0.7.0" }
 ```
 
-`module` is where the package lives, and its last part, `zipper`, is
-the first part of its modules' names.
+`module` is where the package lives, and its last part, `zipper`, is the
+first part of its modules' names.
 
 ## Requiring it
 
@@ -48,8 +48,8 @@ package =
 
 `require` names the package, where it lives and the version `hello`
 needs. `replace` takes it from the directory next to `hello` instead,
-while you work on both. In `src/hello/cursor.hf` and `app/hello/main.hf`,
-`import hello.zipper` becomes `import zipper.list`.
+while you work on both. In `src/hello/cursor.hf` and
+`app/hello/main.hf`, `import hello.zipper` becomes `import zipper.list`.
 
 ```sh
 $ heff build
