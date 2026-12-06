@@ -40,6 +40,9 @@ const seedOf = out ++ "/heff.seed";
 // ZIG_LOCAL_CACHE_DIR, begun afresh each run)
 const zigCache = ".heff/zig-cache";
 
+// (what src/heff/build/identity.provider.c reads)
+const identityName = "HEFF_COMPILER_IDENTITY";
+
 // (for any machine of this kind, not only this one: zig's default is this
 // machine's processor, whose instructions another may not have)
 const flags = [_][]const u8{ "-mcpu=baseline", "-O2", "-w" } ++ noUnwind[0..unwound(builtin.os.tag == .windows)].*;
@@ -189,7 +192,10 @@ const Bootstrap = struct {
     /// there are cores, then the objects linked.  (zig's own cache knows
     /// a C file by its path, time and inode, not by what is in it, so it
     /// builds again a part written again, as every part is in a CI's
-    /// checkout or its cache restored.)
+    /// checkout or its cache restored.)  The part that asks which
+    /// compiler it is of (`identityName`) is given the hash of all the
+    /// parts and of what they are built with: two programs of the same C
+    /// built the same way are one compiler to heff's caches.
     fn cc(b: *const Bootstrap, who: []const u8, into: []const u8, directory: []const u8, to: []const u8, compile: []const []const u8, link: []const []const u8) bool {
         const files = b.filesOf(directory, &.{".c"}) orelse return false;
         b.root.createDirPath(b.io, into) catch return false;
@@ -198,14 +204,28 @@ const Bootstrap = struct {
         madeOf.update(std.mem.join(b.arena, " ", compile) catch return false);
         madeOf.update(b.read(b.concat(&.{ directory, "/heff.h" })) orelse "");
         const objects = b.arena.alloc([]const u8, files.len) catch return false;
+        const texts = b.arena.alloc([]const u8, files.len) catch return false;
+        var all = madeOf;
+        for (files, texts) |file, *text| {
+            text.* = b.read(b.concat(&.{ directory, "/", file })) orelse return false;
+            all.update(file);
+            all.update(&std.mem.toBytes(@as(u64, text.len)));
+            all.update(text.*);
+        }
+        var digest: [32]u8 = undefined;
+        all.final(&digest);
+        const identity = b.concat(&.{ "-D", identityName, "=\"", &std.fmt.bytesToHex(digest, .lower), "\"" });
         var anew: std.ArrayList(Job) = .empty;
-        for (files, 0..) |file, k| {
-            const object = b.objectOf(into, madeOf, directory, file, file[0 .. file.len - 2]) orelse return false;
+        for (files, texts, 0..) |file, text, k| {
+            const asks = std.mem.indexOf(u8, text, identityName) != null;
+            const defines: []const []const u8 = if (asks) &.{identity} else &.{};
+            const object = b.objectOf(into, madeOf, defines, text, file[0 .. file.len - 2]) orelse return false;
             objects[k] = object;
             if (b.modified(object) != null) continue;
             const argv = std.mem.concat(b.arena, []const u8, &.{
                 &.{ b.zig, "cc" },
                 compile,
+                defines,
                 &.{ "-c", b.concat(&.{ directory, "/", file }), "-o", b.concat(&.{ object, ".part" }) },
             }) catch return false;
             anew.append(b.arena, .{ .argv = argv, .object = object }) catch return false;
@@ -226,12 +246,13 @@ const Bootstrap = struct {
         return true;
     }
 
-    /// The object a part of `directory` is kept as, in `into`: named
-    /// `stem`, then by the hash of what all of its kind are made of,
-    /// `madeOf`, and the part; and known as one of this build's.
-    fn objectOf(b: *const Bootstrap, into: []const u8, madeOf: std.crypto.hash.sha2.Sha256, directory: []const u8, file: []const u8, stem: []const u8) ?[]const u8 {
-        const bytes = b.read(b.concat(&.{ directory, "/", file })) orelse return null;
+    /// The object a part is kept as, in `into`: named `stem`, then by
+    /// the hash of what all of its kind are made of, `madeOf`, what is
+    /// defined for it alone, and the part, `bytes`; and known as one of
+    /// this build's.
+    fn objectOf(b: *const Bootstrap, into: []const u8, madeOf: std.crypto.hash.sha2.Sha256, defines: []const []const u8, bytes: []const u8, stem: []const u8) ?[]const u8 {
         var part = madeOf;
+        for (defines) |define| part.update(define);
         part.update(bytes);
         var digest: [32]u8 = undefined;
         part.final(&digest);

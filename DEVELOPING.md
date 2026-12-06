@@ -205,8 +205,11 @@ A program compiled through it is the program compiled without it, byte
 for byte (`heff test test/backcache.hf`).  Its entries are of the compiler that wrote them,
 each compiler's kept beside the others':
 another compiler (a heff built anew) makes its own, so nothing is to
-be bumped when the backend changes.  `bN/compiler` is a copy of that
-compiler, by which it knows itself without hashing itself each time.
+be bumped when the backend changes.  A compiler knows itself by the
+hash of the C it is built of and of what built it, which `zig build`
+gives the part that asks (`src/heff/build/identity.provider.c`): the
+first stage and the heff it compiles, of the same C, are one compiler.
+A compiler built without it keeps no backend cache.
 
 ## The editors
 
