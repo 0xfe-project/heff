@@ -53,6 +53,13 @@ isMadeOwn o = Presyntax.isMadeName o.name
 
 type AliasQ = { module : String, alias : String }
 
+-- | what a module and all it is made of give a module made of them:
+-- | `modules` of them, in the order they were checked
+type Reach = { modules : Int, globals : Globals.Globals }
+
+noReach : Reach
+noReach = { modules = 0, globals = Globals.emptyGlobals }
+
 type Checked =
   { module : String
   , path : String
@@ -68,6 +75,7 @@ type Checked =
   , fixities : Fixity.Fixities
   , cached : Bool
   , exposes : Maybe (List Import.Exposed)
+  , reach : Reach
   }
 
 givenAfter : List String -> String -> String -> String -> Bool -> Source
@@ -124,8 +132,19 @@ envOne c g =
           (mergeBroken c.top.globals.broken g)
           c.own))
 
-envOf : List Checked -> List Checked -> Globals.Globals
-envOf done needed = List.foldl (\g c -> envOne c g) Globals.emptyGlobals needed
+type Based = { at : Int, base : Reach }
+
+basedStep : Based -> Checked -> Based
+basedStep b c =
+  { at = b.at + 1
+  , base = if c.reach.modules == b.at + 1 then c.reach else b.base
+  }
+
+-- | the reach of the last of `needed` that is made of all before it: a
+-- | module is checked after what it is made of, so it is, where it is
+-- | made of as many as come before it
+baseOf : List Checked -> Reach
+baseOf needed = (List.foldl basedStep { at = 0, base = noReach } needed).base
 
 type Imported = { name : String, key : String, module : String }
 
@@ -224,8 +243,14 @@ withHiddenOne g c =
        (hiddenOwn c))
     (sealedIn c.exposes c.own)
 
-withHidden : List Checked -> Globals.Globals -> Globals.Globals
-withHidden needed g = List.foldl withHiddenOne g needed
+reachWith : Reach -> Checked -> Reach
+reachWith r c =
+  { modules = r.modules + 1, globals = withHiddenOne (envOne c r.globals) c }
+
+reachOf : List Checked -> Reach
+reachOf needed =
+  let base = baseOf needed
+  in List.foldl reachWith base (List.drop needed base.modules)
 
 brokenName : Checked -> String -> Maybe Imported
 brokenName c k =
@@ -483,6 +508,7 @@ mkChecked m path shown source decls top diags own deps opens aliases fixities ca
   , fixities = fixities
   , cached = cached
   , exposes = exposes
+  , reach = noReach
   }
 
 importNames : List Import.Import -> List String
@@ -1156,9 +1182,9 @@ elabDirect : List Checked
            -> Import.Imports
            -> Maybe Thawed
            -> List Checked
-           -> List Checked
+           -> Reach
            -> Checked
-elabDirect done s imps thaw direct needed =
+elabDirect done s imps thaw direct reach =
   elabFrom
     done
     s
@@ -1173,7 +1199,7 @@ elabDirect done s imps thaw direct needed =
           (aliasOpen
              done
              (implicitNames imps)
-             (withHidden needed (envOf done needed))
+             reach.globals
              direct)
           (aliasPairs imps.imports)))
 
@@ -1243,22 +1269,7 @@ twiceDiag done imps c t =
 
 withDiags : Checked -> List Diag -> Checked
 withDiags c [] = c
-withDiags c ds =
-  mkChecked
-    c.module
-    c.path
-    c.shown
-    c.source
-    c.decls
-    c.top
-    (List.append c.diags ds)
-    c.own
-    c.deps
-    c.opens
-    c.aliases
-    c.fixities
-    c.cached
-    c.exposes
+withDiags c ds = { c | diags = List.append c.diags ds }
 
 withTwice : List Checked -> Import.Imports -> List Checked -> Checked -> Checked
 withTwice done imps needed c =
@@ -1279,19 +1290,22 @@ elabMadeOf : List Checked
            -> List Checked
            -> Checked
 elabMadeOf done s imps thaw needed =
-  withTwice
-    done
-    imps
-    needed
-    (elabDirect
-       done
-       s
-       imps
-       thaw
-       (List.keepIf
-          (\(c : Checked) -> List.elem c.module (openNames imps.imports))
-          done)
-       needed)
+  let reach = reachOf needed
+  in let c =
+    withTwice
+      done
+      imps
+      needed
+      (elabDirect
+         done
+         s
+         imps
+         thaw
+         (List.keepIf
+            (\(c : Checked) -> List.elem c.module (openNames imps.imports))
+            done)
+         reach)
+  in { c | reach = reachWith reach c }
 
 elabNeeding : List Checked
             -> Source
@@ -1311,6 +1325,18 @@ elabWith : List Checked -> Source -> Import.Imports -> Maybe Thawed -> Checked
 elabWith done s imps thaw =
   elabNeeding done s imps thaw (closure done (importNames imps.imports))
 
+-- | a module checked among others than `done`, its reach made of `done`
+reachedIn : List Checked -> Checked -> Checked
+reachedIn done c =
+  let reached = closure done c.deps
+  in { c
+     | reach =
+         reachWith
+           (reachOf
+              (List.keepIf (\(d : Checked) -> List.elem d.module reached) done))
+           c
+     }
+
 -- | a module `thaw` has is not read or elaborated: its definitions come
 -- | back through `topThawed` as they were stored
 elabNext : List Checked -> Source -> Maybe Thawed -> Checked
@@ -1327,60 +1353,38 @@ checkProgram sources =
 
 lean : Checked -> Checked
 lean c =
-  mkChecked
-    c.module
-    c.path
-    c.shown
-    c.source
-    c.decls
-    (TopLevel.mkTop
-       c.top.globals
-       c.top.diags
-       c.top.keys
-       c.top.broken
-       c.top.watches
-       c.top.tests
-       c.top.spans
-       (List.map Environment.leanInfo c.top.infos)
-       Nil
-       c.top.unreached)
-    c.diags
-    c.own
-    c.deps
-    c.opens
-    c.aliases
-    c.fixities
-    c.cached
-    c.exposes
+  { c
+  | top =
+      TopLevel.mkTop
+        c.top.globals
+        c.top.diags
+        c.top.keys
+        c.top.broken
+        c.top.watches
+        c.top.tests
+        c.top.spans
+        (List.map Environment.leanInfo c.top.infos)
+        Nil
+        c.top.unreached
+  }
 
 -- | a language server never shows the trace
 traceless : Checked -> Checked
 traceless c =
-  mkChecked
-    c.module
-    c.path
-    c.shown
-    c.source
-    c.decls
-    (TopLevel.mkTop
-       c.top.globals
-       c.top.diags
-       c.top.keys
-       c.top.broken
-       c.top.watches
-       c.top.tests
-       c.top.spans
-       c.top.infos
-       Nil
-       c.top.unreached)
-    c.diags
-    c.own
-    c.deps
-    c.opens
-    c.aliases
-    c.fixities
-    c.cached
-    c.exposes
+  { c
+  | top =
+      TopLevel.mkTop
+        c.top.globals
+        c.top.diags
+        c.top.keys
+        c.top.broken
+        c.top.watches
+        c.top.tests
+        c.top.spans
+        c.top.infos
+        Nil
+        c.top.unreached
+  }
 
 checkProgramLean : List Source -> List Checked
 checkProgramLean sources =
