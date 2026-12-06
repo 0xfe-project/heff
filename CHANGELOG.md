@@ -5,7 +5,7 @@
 ### Language
 
 - A module's export list can name an instance it imports, `module m (HashMap.instanceHashString)`; its importers then have it in scope as if `m` declared it.
-- String interpolation: `"n = \(n)"` is `"n = " ^ show n`; `\(` no longer stands for `(`.
+- String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
 
 ### Standard library
