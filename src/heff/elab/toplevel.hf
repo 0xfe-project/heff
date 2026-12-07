@@ -1855,9 +1855,7 @@ keepSt st acc =
 
 -- | under the key `k` itself, not one `k` is a name of
 knownEntry : Globals.Globals -> String -> Bool
-knownEntry g k = case Globals.keyedEntry g k of
-  Just _ -> True
-  Nothing -> False
+knownEntry g k = Globals.hasEntry g k
 
 -- | a primitive declared again, an error heff.build.driver's `withTwice`
 -- | says, leaves the first where it was
@@ -2109,8 +2107,9 @@ type ThawedDef =
   , key : String
   , isInstance : Bool
   , span : Params.Span
-  , ty : Syntax.Ty
-  , body : Syntax.Tm
+  , prim : Bool
+  , ty : Lazy Syntax.Ty
+  , body : Lazy Syntax.Tm
   , knot : List String
   }
 
@@ -2118,15 +2117,17 @@ mkThawedDef : String
             -> String
             -> Bool
             -> Params.Span
-            -> Syntax.Ty
-            -> Syntax.Tm
+            -> Bool
+            -> Lazy Syntax.Ty
+            -> Lazy Syntax.Tm
             -> List String
             -> ThawedDef
-mkThawedDef name key isInstance span ty body knot =
+mkThawedDef name key isInstance span prim ty body knot =
   { name = name
   , key = key
   , isInstance = isInstance
   , span = span
+  , prim = prim
   , ty = ty
   , body = body
   , knot = knot
@@ -2153,52 +2154,67 @@ thawKeep acc d g =
 
 -- | the name is the module's own definition's, a primitive's too, as
 -- | `topTake` has it
-thawEntry : TopResult -> ThawedDef -> Globals.Entry -> Globals.Globals
+thawEntry : TopResult -> ThawedDef -> Lazy Globals.Entry -> Globals.Globals
 thawEntry acc d e =
   withInstance
     d.isInstance
     d.key
     d.name
-    (Globals.addOwn d.name d.key (Globals.addEntry d.key e acc.globals))
+    (Globals.addOwn d.name d.key (Globals.addLazyEntry d.key e acc.globals))
 
+thawedEntry : Globals.Globals -> ThawedDef -> Globals.Entry
+thawedEntry g d = entryFor g d.key d.prim (force d.ty) (force d.body)
+
+-- | a definition's entry is made where it is first asked for: a module
+-- | thawed is read and evaluated only as far as it is used
 thawGlobals : TopResult -> ThawedDef -> Globals.Globals
 thawGlobals acc d =
-  thawEntry acc d (entryFor acc.globals d.key (isPrimB d.body) d.ty d.body)
+  let g = acc.globals
+  in thawEntry acc d (~(thawedEntry g d))
 
 thawOne : TopResult -> ThawedDef -> TopResult
 thawOne acc d =
   -- a primitive declared again: the first stays, as `addElaborated` has it
-  if isPrimB d.body && knownEntry acc.globals d.key
+  if d.prim && Globals.hasEntry acc.globals d.key
   then thawKeep acc d (Globals.addOwn d.name d.key acc.globals)
   else thawKeep acc d (thawGlobals acc d)
 
 thawedKnotted : ThawedDef -> Top.Knotted
-thawedKnotted d = { key = d.key, ty = d.ty, body = d.body }
+thawedKnotted d = { key = d.key, ty = force d.ty, body = force d.body }
 
 knotEntry : Globals.Globals -> ThawedDef -> Value.V -> Globals.Entry
 knotEntry g d v =
-  { syntax = d.body, tySyntax = d.ty, value = v, type_ = Top.typeOf g d.ty }
+  { syntax = force d.body
+  , tySyntax = force d.ty
+  , value = v
+  , type_ = Top.typeOf g (force d.ty)
+  }
+
+tiedEntry : Globals.Globals
+          -> Lazy (List (String, Value.V))
+          -> ThawedDef
+          -> Globals.Entry
+tiedEntry g vs d = case List.lookup d.key (force vs) of
+  Just v -> knotEntry g d v
+  Nothing -> thawedEntry g d
 
 thawTied : Globals.Globals
-         -> List (String, Value.V)
+         -> Lazy (List (String, Value.V))
          -> TopResult
          -> ThawedDef
          -> TopResult
-thawTied g vs acc d = case List.lookup d.key vs of
-  Just v -> thawKeep acc d (thawEntry acc d (knotEntry g d v))
-  Nothing -> thawOne acc d
+thawTied g vs acc d = thawKeep acc d (thawEntry acc d (~(tiedEntry g vs d)))
 
 thawedKey : ThawedDef -> String
 thawedKey d = d.key
 
 thawKnot : TopResult -> List ThawedDef -> TopResult
 thawKnot acc ds =
-  withKnot
+  let g = acc.globals
+  in withKnot
     (List.map thawedKey ds)
     (List.foldl
-       (thawTied
-          acc.globals
-          (Top.knotValues acc.globals (List.map thawedKnotted ds)))
+       (thawTied g (~(Top.knotValues g (List.map thawedKnotted ds))))
        acc
        ds)
 
