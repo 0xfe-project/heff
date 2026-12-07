@@ -53,12 +53,17 @@ isMadeOwn o = Presyntax.isMadeName o.name
 
 type AliasQ = { module : String, alias : String }
 
--- | what a module and all it is made of give a module made of them:
--- | `modules` of them, in the order they were checked
-type Reach = { modules : Int, globals : Globals.Globals }
+-- | what a module and all it is made of, `covered`, give a module made
+-- | of them
+type Reach =
+  { modules : Int
+  , covered : OrdMap.OrdMap String Unit
+  , globals : Globals.Globals
+  }
 
 noReach : Reach
-noReach = { modules = 0, globals = Globals.emptyGlobals }
+noReach =
+  { modules = 0, covered = OrdMap.empty, globals = Globals.emptyGlobals }
 
 type Imported = { name : String, key : String, module : String }
 
@@ -135,7 +140,7 @@ mergeBroken b g = List.foldl (\g2 k -> Globals.addBroken k g2) g (OrdMap.keys b)
 withDefined : Globals.Globals -> Defined -> Globals.Globals
 withDefined g d =
   if Globals.hasEntry g d.key then g
-  else Globals.addAbsentEntry d.key d.entry g
+  else Globals.addImportedEntry d.key d.entry g
 
 envOne : Checked -> Globals.Globals -> Globals.Globals
 envOne c g =
@@ -143,20 +148,6 @@ envOne c g =
     withDefined
     (mergeBroken c.top.globals.broken g)
     (force c.exports).defined
-
-type Based = { at : Int, base : Reach }
-
-basedStep : Based -> Checked -> Based
-basedStep b c =
-  { at = b.at + 1
-  , base = if c.reach.modules == b.at + 1 then c.reach else b.base
-  }
-
--- | the reach of the last of `needed` that is made of all before it: a
--- | module is checked after what it is made of, so it is, where it is
--- | made of as many as come before it
-baseOf : List Checked -> Reach
-baseOf needed = (List.foldl basedStep { at = 0, base = noReach } needed).base
 
 keyNameIn : String -> String -> String
 keyNameIn m k =
@@ -338,12 +329,66 @@ withHiddenOne g c =
 
 reachWith : Reach -> Checked -> Reach
 reachWith r c =
-  { modules = r.modules + 1, globals = withHiddenOne (envOne c r.globals) c }
+  { modules = r.modules + 1
+  , covered = OrdMap.insert r.covered c.module MkUnit
+  , globals = withHiddenOne (envOne c r.globals) c
+  }
 
+type Ordered = { seen : OrdMap.OrdMap String Unit, newestFirst : List String }
+
+orderedWith : Ordered -> Defined -> Ordered
+orderedWith o d =
+  if OrdMap.member o.seen d.key then o
+  else { seen = OrdMap.insert o.seen d.key MkUnit
+       , newestFirst = d.key :: o.newestFirst
+       }
+
+-- | the definitions of `modules`, in the order they were checked, the
+-- | newest first
+orderOf : List Checked -> List String
+orderOf modules =
+  (List.foldl
+     (\o (c : Checked) -> List.foldl orderedWith o (exportsOf c).defined)
+     { seen = OrdMap.empty, newestFirst = Nil }
+     modules).newestFirst
+
+inOrderOf : List Checked -> Reach -> Reach
+inOrderOf modules r =
+  { r | globals = Globals.madeOfInOrder (~(orderOf modules)) r.globals }
+
+widerOf : Reach -> Checked -> Reach
+widerOf r c = if c.reach.modules > r.modules then c.reach else r
+
+definesAnew : Globals.Globals -> Checked -> Bool
+definesAnew g c =
+  List.all
+    (\(d : Defined) -> not (Globals.hasEntry g d.key))
+    (exportsOf c).defined
+
+reachOver : Reach -> List Checked -> Maybe Reach
+reachOver r [] = Just r
+reachOver r (c :: rest) =
+  if definesAnew r.globals c then reachOver (reachWith r c) rest else Nothing
+
+-- | From the widest reach among `needed`, the rest of them added. A key
+-- | one of the rest defines there already is defined twice, an error:
+-- | which of the two stays is the first checked, so all are added in
+-- | the order they were checked
 reachOf : List Checked -> Reach
 reachOf needed =
-  let base = baseOf needed
-  in List.foldl reachWith base (List.drop needed base.modules)
+  let widest = List.foldl widerOf noReach needed
+  in inOrderOf
+    needed (case reachOver
+        widest
+        (List.keepIf
+           (\(c : Checked) -> not (OrdMap.member widest.covered c.module))
+           needed) of
+      Just r -> r
+      Nothing -> List.foldl reachWith noReach needed)
+
+reachAfter : List Checked -> Checked -> Reach
+reachAfter needed c =
+  inOrderOf (List.append needed [c]) (reachWith (reachOf needed) c)
 
 importedOf : List Checked -> List Imported
 importedOf direct =
@@ -1374,7 +1419,7 @@ elabMadeOf done s imps thaw needed =
             (\(c : Checked) -> List.elem c.module (openNames imps.imports))
             done)
          reach)
-  in { c | reach = reachWith reach c }
+  in { c | reach = inOrderOf (List.append needed [c]) (reachWith reach c) }
 
 elabNeeding : List Checked
             -> Source
@@ -1400,9 +1445,8 @@ reachedIn done c =
   let reached = closure done c.deps
   in { c
      | reach =
-         reachWith
-           (reachOf
-              (List.keepIf (\(d : Checked) -> List.elem d.module reached) done))
+         reachAfter
+           (List.keepIf (\(d : Checked) -> List.elem d.module reached) done)
            c
      }
 
