@@ -616,6 +616,16 @@ lazyInf elab sp c@(At (CType _) _) = do
   pure (Rules.lazyType sp j)
 lazyInf elab sp c = elab.infer (Presyntax.toInferable (IsCheckable c))
 
+headVarOf : Presyntax.Inferable -> Maybe String
+headVarOf n = case (Presyntax.infSpineOf (Presyntax.unNominal n)).head of
+  At (IVar x) _ -> Just x
+  _ -> Nothing
+
+synHeadOf : Presyntax.Inferable -> Rules.Syn -> Rules.Syn
+synHeadOf n j = case headVarOf n of
+  Just x -> Rules.autoRecSyn (Params.spanOf n) x j
+  Nothing -> j
+
 elabInfer : Elaborators -> Presyntax.Inferable -> Elab Rules.Syn
 elabInfer elab (At (IVar x) sp) = pure (Rules.find sp x)
 elabInfer elab (At (INotationVar x ksp said) sp) =
@@ -629,7 +639,7 @@ elabInfer elab (At (IRune c) _) = pure (Rules.litRune c)
 elabInfer elab (At (IApp h args) whole) = do
   s0 <- elab.infer h
   s <- elimAll elab (appSpan whole (Params.spanOf h)) s0 args
-  pure (s)
+  pure (synHeadOf (At (IApp h args) whole) s)
 elabInfer elab (At (IAnn n0 n1) _) = do
   cc <- elab.check n0
   t <- elab.typ n1
@@ -682,6 +692,12 @@ treeFailed elab (Just see) scrutN err = do
        pm <- Rules.runSyn (see scrut) e
        failClauses 3 err))
 
+seenBound : Maybe (Rules.Syn -> Rules.Syn)
+          -> Presyntax.Inferable
+          -> Rules.Syn
+          -> Rules.Syn
+seenBound see n s = seen see (synHeadOf n s)
+
 -- | `see` sees what the scrutinee infers (`let p = e` refuses a pattern
 -- | that can fail)
 elabMatch : Elaborators
@@ -700,12 +716,28 @@ elabMatch elab sp see scrutN casesN =
     seeArms (namedTwice Nil (tagSpans casesN))
     scrut <- elab.infer scrutN
     cases <- traverse (mo := instanceMonadCo) (\m -> doCase elab m) casesN
-    pure
-        (Rules.sumElim
-           sp
-           (seen see scrut)
-           (tagSpans casesN)
-           (Dict.fromList cases))
+    let direct =
+      Rules.sumElim
+        sp
+        (seen see scrut)
+        (tagSpans casesN)
+        (Dict.fromList cases)
+    case (headVarOf scrutN, Clauses.caseTree sp casesN) of
+      (Just x, Right r) -> do
+        named <- elab.infer (At (IVar r.scrutinee) (Params.spanOf scrutN))
+        pure
+            (Rules.recScrutinee
+               x
+               (Rules.caseLet
+                  r.scrutinee
+                  (seenBound see scrutN scrut)
+                  (Rules.sumElim
+                     sp
+                     named
+                     (tagSpans casesN)
+                     (Dict.fromList cases)))
+               direct)
+      _ -> pure direct
   -- nested patterns, literals, a name for the whole value: compiled into
   -- the flat matches above, on a name for the scrutinee, bound once
   else case Clauses.caseTree sp casesN of
@@ -717,7 +749,11 @@ elabMatch elab sp see scrutN casesN =
              (Clauses.unreachedAlts casesN))
       scrut <- elab.infer scrutN
       body <- elab.check r.tree
-      pure (Rules.caseLet r.scrutinee (seen see scrut) body)
+      pure
+          (Rules.caseLet
+             r.scrutinee
+             (seenBound see scrutN scrut)
+             body)
 
 elabCheckAsWritten : Elaborators -> Presyntax.Checkable -> Elab Rules.Chk
 elabCheckAsWritten elab n@(At (CLam x _ body) _) = do
@@ -753,7 +789,7 @@ elabCheckAsWritten elab (At (CLetIn rhsN alt0) sp) = case alt0 of
   At (MkAlt (At (PatVar x) _) Nothing bodyN) _ -> do
     rhs <- elab.infer rhsN
     body <- recoveringChk (elab.check bodyN)
-    pure (Rules.caseLet x rhs body)
+    pure (Rules.caseLet x (synHeadOf rhsN rhs) body)
   At (MkAlt p _ _) _ ->
     if altHasOp alt0
     then pure
