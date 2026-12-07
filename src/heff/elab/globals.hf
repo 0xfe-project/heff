@@ -33,6 +33,7 @@ type Globals =
   , before : Lazy (List String)
   , entries : OrdMap.OrdMap String (Lazy Entry)
   , aliases : OrdMap.OrdMap String String
+  , qualified : OrdMap.OrdMap String (OrdMap.OrdMap String String)
   , broken : OrdMap.OrdMap String Unit
   , ambiguous : OrdMap.OrdMap String (List String)
   , places : OrdMap.OrdMap String String
@@ -47,6 +48,7 @@ emptyGlobals =
   , before = ~Nil
   , entries = OrdMap.empty
   , aliases = OrdMap.empty
+  , qualified = OrdMap.empty
   , broken = OrdMap.empty
   , ambiguous = OrdMap.empty
   , places = OrdMap.empty
@@ -77,8 +79,84 @@ underBroken g x = qualifierBrokenFrom 0
       || qualifierBrokenFrom (j + 1)
     Nothing -> False
 
+qualifiedIn : Globals -> String -> Int -> Maybe String
+qualifiedIn g x dot = case OrdMap.lookup g.qualified (String.slice x 0 dot) of
+  Just named -> OrdMap.lookup named (String.slice x (dot + 1) (String.length x))
+  Nothing -> Nothing
+
+qualifiedAs : Globals -> String -> Maybe String
+qualifiedAs g x =
+  if OrdMap.null g.qualified then Nothing
+  else case String.indexOf x "." 0 of
+    Just dot -> qualifiedIn g x dot
+    Nothing -> Nothing
+
+-- | the key `x` stands for: `A.y`, by what the module imported as `A`
+-- | names `y`, comes before a name of an open import
+aliasOf : Globals -> String -> Maybe String
+aliasOf g x = case qualifiedAs g x of
+  Just k -> Just k
+  Nothing -> OrdMap.lookup g.aliases x
+
+-- | every name with the key it stands for, by name
+aliasList : Globals -> List (String, String)
+aliasList g =
+  OrdMap.toList
+    (OrdMap.foldl
+       (\all a named ->
+          OrdMap.foldl
+            (\all2 y k -> OrdMap.insert all2 (a ^ "." ^ y) k)
+            all
+            named)
+       g.aliases
+       g.qualified)
+
+laterName : String -> String -> String
+laterName x y = if compare x y == GT then x else y
+
+-- | each key with the last name, of all there are, that stands for it
+lastNames : Globals -> OrdMap.OrdMap String String
+lastNames g =
+  OrdMap.foldl
+    (\names a named ->
+       OrdMap.foldl
+         (\names2 y k -> OrdMap.update names2 k (a ^ "." ^ y) laterName)
+         names
+         named)
+    (OrdMap.foldl
+       (\names x k ->
+          if aliasOf g x == Just k then OrdMap.update names k x laterName
+          else names)
+       OrdMap.empty
+       g.aliases)
+    g.qualified
+
+firstOf : Maybe String -> Maybe String -> Maybe String
+firstOf (Just x) (Just y) = Just (if compare y x == LT then y else x)
+firstOf (Just x) Nothing = Just x
+firstOf Nothing y = y
+
+namedBy : String -> (String, String) -> Bool
+namedBy k p = snd p == k
+
+-- | the first name, of all there are, that stands for `k`
+nameOf : Globals -> String -> Maybe String
+nameOf g k =
+  OrdMap.foldl
+    (\found a named ->
+       firstOf
+         found (case List.find (namedBy k) (OrdMap.toList named) of
+           Just p -> Just (a ^ "." ^ fst p)
+           Nothing -> Nothing))
+    (case List.find
+       (\(p : (String, String)) -> aliasOf g (fst p) == Just k)
+       (OrdMap.toList g.aliases) of
+     Just p -> Just (fst p)
+     Nothing -> Nothing)
+    g.qualified
+
 isBroken : Globals -> String -> Bool
-isBroken g x = case OrdMap.lookup g.aliases x of
+isBroken g x = case aliasOf g x of
   Just k -> OrdMap.member g.broken k
   Nothing -> OrdMap.member g.broken x || underBroken g x
 
@@ -117,6 +195,25 @@ hasEntry g k = OrdMap.member g.entries k
 
 addAlias : String -> String -> Globals -> Globals
 addAlias name key g = { g | aliases = OrdMap.insert g.aliases name key }
+
+-- | `import M as alias`: `alias.y` for each `y` of `named`, what `M`
+-- | gives. An alias two imports share names what both give, the later
+-- | first.
+addQualified : (alias : String)
+             -> OrdMap.OrdMap String String
+             -> Globals
+             -> Globals
+addQualified alias named g =
+  if String.contains alias "."
+  then OrdMap.foldl (\g2 y k -> addAlias (alias ^ "." ^ y) k g2) g named
+  else { g
+       | qualified =
+           OrdMap.insert
+             g.qualified
+             alias (case OrdMap.lookup g.qualified alias of
+               Just earlier -> OrdMap.union named earlier
+               Nothing -> named)
+       }
 
 addPlace : String -> String -> Globals -> Globals
 addPlace k place g = { g | places = OrdMap.insert g.places k place }
@@ -180,7 +277,7 @@ resolvedTo g x k = case OrdMap.lookup g.entries k of
 resolve : Globals -> String -> Resolved
 resolve g x = case OrdMap.lookup g.ambiguous x of
   Just ks -> Ambiguous ks
-  Nothing -> case OrdMap.lookup g.aliases x of
+  Nothing -> case aliasOf g x of
     Just k -> resolvedTo g x k
     Nothing ->
       if OrdMap.member g.hidden x then unresolved g x else resolvedTo g x x
@@ -189,7 +286,7 @@ resolve g x = case OrdMap.lookup g.ambiguous x of
 definedKey : Globals -> String -> Maybe String
 definedKey g x = case OrdMap.lookup g.ambiguous x of
   Just _ -> Nothing
-  Nothing -> case OrdMap.lookup g.aliases x of
+  Nothing -> case aliasOf g x of
     Just k -> if hasEntry g k then Just k else Nothing
     Nothing ->
       if OrdMap.member g.hidden x || not (hasEntry g x) then Nothing
@@ -211,7 +308,7 @@ ambiguousMsg g x ks =
 lazyEntry : Globals -> String -> Maybe (Lazy Entry)
 lazyEntry g k = case OrdMap.lookup g.entries k of
   Just e -> Just e
-  Nothing -> case OrdMap.lookup g.aliases k of
+  Nothing -> case aliasOf g k of
     Just k2 -> OrdMap.lookup g.entries k2
     Nothing -> Nothing
 
