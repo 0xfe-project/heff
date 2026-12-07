@@ -60,6 +60,21 @@ type Reach = { modules : Int, globals : Globals.Globals }
 noReach : Reach
 noReach = { modules = 0, globals = Globals.emptyGlobals }
 
+type Imported = { name : String, key : String, module : String }
+
+mkImported : String -> String -> String -> Imported
+mkImported name key module2 = { name = name, key = key, module = module2 }
+
+-- | what a module gives one that imports it. `given`: every name an
+-- | open import of it brings
+type Exports =
+  { exposed : List Own
+  , hidden : List Own
+  , sealed : List Own
+  , given : List Imported
+  , instances : List Globals.Instance
+  }
+
 type Checked =
   { module : String
   , path : String
@@ -76,6 +91,7 @@ type Checked =
   , cached : Bool
   , exposes : Maybe (List Import.Exposed)
   , reach : Reach
+  , exports : Lazy Exports
   }
 
 givenAfter : List String -> String -> String -> String -> Bool -> Source
@@ -146,82 +162,156 @@ basedStep b c =
 baseOf : List Checked -> Reach
 baseOf needed = (List.foldl basedStep { at = 0, base = noReach } needed).base
 
-type Imported = { name : String, key : String, module : String }
-
-mkImported : String -> String -> String -> Imported
-mkImported name key module2 = { name = name, key = key, module = module2 }
-
 keyNameIn : String -> String -> String
 keyNameIn m k =
   if String.startsWith k (m ^ ".")
   then String.slice k (String.length m + 1) (String.length k)
   else k
 
-importedInstanceKeyed : String
-                      -> Globals.Globals
-                      -> Maybe String
-                      -> Maybe Globals.Instance
-importedInstanceKeyed m g (Just k) =
-  List.find
-    (\(i : Globals.Instance) -> i.key == k && not (i.module == m))
+importedInstances : String
+                  -> Globals.Globals
+                  -> OrdMap.OrdMap String Globals.Instance
+importedInstances m g =
+  List.foldl
+    (\found (i : Globals.Instance) ->
+       if i.module == m || OrdMap.member found i.key then found
+       else OrdMap.insert found i.key i)
+    OrdMap.empty
     (Globals.instancesOf g)
-importedInstanceKeyed m g Nothing = Nothing
-
-importedInstanceNamed : String
-                      -> Globals.Globals
-                      -> String
-                      -> Maybe Globals.Instance
-importedInstanceNamed m g x = importedInstanceKeyed m g (Globals.definedKey g x)
 
 reexportedAs : Maybe Globals.Instance -> Maybe Imported
 reexportedAs (Just i) =
   Just (mkImported (keyNameIn i.module i.key) i.key i.module)
 reexportedAs Nothing = Nothing
 
+reexportAmong : Globals.Globals
+              -> OrdMap.OrdMap String Globals.Instance
+              -> String
+              -> Maybe Imported
+reexportAmong g imported x = case Globals.definedKey g x of
+  Just k -> reexportedAs (OrdMap.lookup imported k)
+  Nothing -> Nothing
+
 reexportNamed : Checked -> String -> Maybe Imported
 reexportNamed c x =
-  reexportedAs (importedInstanceNamed c.module c.top.globals x)
+  reexportAmong c.top.globals (importedInstances c.module c.top.globals) x
 
-reexportsIn : Checked -> Maybe (List Import.Exposed) -> List Imported
-reexportsIn c (Just es) =
-  List.mapMaybe (\(x : Import.Exposed) -> reexportNamed c x.name) es
-reexportsIn c Nothing = Nil
+reexportsIn : String
+            -> Globals.Globals
+            -> Maybe (List Import.Exposed)
+            -> List Imported
+reexportsIn m g (Just es) =
+  let imported = importedInstances m g
+  in List.mapMaybe
+    (\(x : Import.Exposed) -> reexportAmong g imported x.name)
+    es
+reexportsIn m g Nothing = Nil
 
-reexports : Checked -> List Imported
-reexports c = reexportsIn c c.exposes
+-- | the names a claim lists, each with whether its tags are too
+type Listed = OrdMap.OrdMap String Bool
 
-listsName : List Import.Exposed -> String -> Bool
-listsName es x = List.any (\(e : Import.Exposed) -> e.name == x) es
+listedOf : List Import.Exposed -> Listed
+listedOf es =
+  List.foldl
+    (\l (e : Import.Exposed) ->
+       OrdMap.insert l e.name (e.tags || OrdMap.lookupOr l e.name False))
+    OrdMap.empty
+    es
 
-listsTags : List Import.Exposed -> String -> Bool
-listsTags es x = List.any (\(e : Import.Exposed) -> e.name == x && e.tags) es
+listedIn : Maybe (List Import.Exposed) -> Maybe Listed
+listedIn (Just es) = Just (listedOf es)
+listedIn Nothing = Nothing
+
+exposedBy : Maybe Listed -> List Own -> List Own
+exposedBy (Just l) own = List.keepIf (\(o : Own) -> OrdMap.member l o.name) own
+exposedBy Nothing own = List.keepIf (\(o : Own) -> not (isMadeOwn o)) own
+
+hiddenBy : Maybe Listed -> List Own -> List Own
+hiddenBy (Just l) own =
+  List.keepIf (\(o : Own) -> not (OrdMap.member l o.name)) own
+hiddenBy Nothing own = Nil
+
+sealedBy : Maybe Listed -> List Own -> List Own
+sealedBy (Just l) own =
+  List.keepIf (\(o : Own) -> not (OrdMap.lookupOr l o.name False)) own
+sealedBy Nothing own = Nil
+
+exposesBy : Maybe Listed -> String -> Bool
+exposesBy (Just l) x = OrdMap.member l x
+exposesBy Nothing x = True
 
 exposedIn : Maybe (List Import.Exposed) -> List Own -> List Own
-exposedIn (Just es) own = List.keepIf (\(o : Own) -> listsName es o.name) own
-exposedIn Nothing own = List.keepIf (\(o : Own) -> not (isMadeOwn o)) own
-
-hiddenIn : Maybe (List Import.Exposed) -> List Own -> List Own
-hiddenIn (Just es) own =
-  List.keepIf (\(o : Own) -> not (listsName es o.name)) own
-hiddenIn Nothing own = Nil
+exposedIn exposes own = exposedBy (listedIn exposes) own
 
 sealedIn : Maybe (List Import.Exposed) -> List Own -> List Own
-sealedIn (Just es) own =
-  List.keepIf (\(o : Own) -> not (listsTags es o.name)) own
-sealedIn Nothing own = Nil
+sealedIn exposes own = sealedBy (listedIn exposes) own
 
-exposesIn : Maybe (List Import.Exposed) -> String -> Bool
-exposesIn (Just es) x = listsName es x
-exposesIn Nothing x = True
+brokenName : String -> String -> Maybe Imported
+brokenName m k =
+  if String.startsWith k (m ^ ".")
+  then Just
+      (mkImported (String.slice k (String.length m + 1) (String.length k)) k m)
+  else Nothing
+
+brokenIn : String -> Globals.Globals -> Maybe Listed -> List Imported
+brokenIn m g listed =
+  List.keepIf
+    (\(o : Imported) -> exposesBy listed o.name)
+    (List.mapMaybe (\k -> brokenName m k) (OrdMap.keys g.broken))
+
+exposedAmong : List Own -> List Globals.Instance -> List Globals.Instance
+exposedAmong exposed [] = Nil
+exposedAmong exposed declared =
+  let keys =
+    List.foldl
+      (\ks (o : Own) -> OrdMap.insert ks o.key MkUnit)
+      (OrdMap.empty : OrdMap.OrdMap String Unit)
+      exposed
+  in List.keepIf (\(i : Globals.Instance) -> OrdMap.member keys i.key) declared
+
+ownExposedInstances : String
+                    -> Globals.Globals
+                    -> List Own
+                    -> List Globals.Instance
+ownExposedInstances m g exposed =
+  exposedAmong
+    exposed
+    (List.keepIf
+       (\(i : Globals.Instance) -> i.module == m)
+       (Globals.instancesOf g))
+
+exportsFrom : String
+            -> Globals.Globals
+            -> List Own
+            -> Maybe (List Import.Exposed)
+            -> Exports
+exportsFrom m g own exposes =
+  let listed = listedIn exposes
+  in let exposed = exposedBy listed own
+  in let reexported = reexportsIn m g exposes
+  in { exposed = exposed
+     , hidden = hiddenBy listed own
+     , sealed = sealedBy listed own
+     , given =
+         List.append
+           (List.map (\(o : Own) -> mkImported o.name o.key m) exposed)
+           (List.append reexported (brokenIn m g listed))
+     , instances =
+         List.append
+           (ownExposedInstances m g exposed)
+           (List.map
+              (\(o : Imported) -> { key = o.key, module = o.module })
+              reexported)
+     }
+
+exportsOf : Checked -> Exports
+exportsOf c = force c.exports
 
 exposedOwn : Checked -> List Own
-exposedOwn c = exposedIn c.exposes c.own
+exposedOwn c = (exportsOf c).exposed
 
 listedOwn : Checked -> List Own
 listedOwn c = List.keepIf (\(o : Own) -> not (isMadeOwn o)) c.own
-
-hiddenOwn : Checked -> List Own
-hiddenOwn c = hiddenIn c.exposes c.own
 
 exposesOf : Import.Imports -> Maybe (List Import.Exposed)
 exposesOf imps = case imps.claim of
@@ -235,8 +325,8 @@ withHiddenOne g c =
     (List.foldl
        (\g2 (o : Own) -> Globals.addHidden o.key c.module g2)
        g
-       (hiddenOwn c))
-    (sealedIn c.exposes c.own)
+       (exportsOf c).hidden)
+    (exportsOf c).sealed
 
 reachWith : Reach -> Checked -> Reach
 reachWith r c =
@@ -247,32 +337,9 @@ reachOf needed =
   let base = baseOf needed
   in List.foldl reachWith base (List.drop needed base.modules)
 
-brokenName : Checked -> String -> Maybe Imported
-brokenName c k =
-  if String.startsWith k (c.module ^ ".")
-  then Just
-      (mkImported
-         (String.slice k (String.length c.module + 1) (String.length k))
-         k
-         c.module)
-  else Nothing
-
-brokenIn : Checked -> List Imported
-brokenIn c =
-  List.keepIf
-    (\(o : Imported) -> exposesIn c.exposes o.name)
-    (List.mapMaybe (\k -> brokenName c k) (OrdMap.keys c.top.globals.broken))
-
 importedOf : List Checked -> List Imported
 importedOf direct =
-  List.concatMap
-    (\(c : Checked) ->
-       List.append
-         (List.map
-            (\(o : Own) -> mkImported o.name o.key c.module)
-            (exposedOwn c))
-         (List.append (reexports c) (brokenIn c)))
-    direct
+  List.concatMap (\(c : Checked) -> (exportsOf c).given) direct
 
 withImport : Maybe (List Imported) -> Imported -> List Imported
 withImport Nothing o = [o]
@@ -368,7 +435,7 @@ aliasHidden c g q =
   List.foldl
     (\g2 (o : Own) -> Globals.addHidden (q.alias ^ "." ^ o.name) c.module g2)
     g
-    (hiddenOwn c)
+    (exportsOf c).hidden
 
 aliasQOne : List Checked -> Globals.Globals -> AliasQ -> Globals.Globals
 aliasQOne done g q = case findChecked done q.module of
@@ -376,11 +443,7 @@ aliasQOne done g q = case findChecked done q.module of
     List.foldl
       (\g2 (o : Imported) -> Globals.addAlias (q.alias ^ "." ^ o.name) o.key g2)
       (aliasHidden c (aliasModule g q) q)
-      (List.append
-         (List.map
-            (\(o : Own) -> mkImported o.name o.key c.module)
-            (exposedOwn c))
-         (List.append (reexports c) (brokenIn c)))
+      (exportsOf c).given
   -- (a module that did not load, its load's error said: what is used of
   -- it, `M.x`, is not an error of its own)
   Nothing -> Globals.addBroken (q.alias ^ ".") g
@@ -393,34 +456,9 @@ aliasQualified done g [] = g
 aliasQualified done g (q :: rest) =
   aliasQualified done (aliasQOne done g q) rest
 
-ownInstances : Checked -> List String
-ownInstances c =
-  List.map
-    (\(i : Globals.Instance) -> i.key)
-    (List.keepIf
-       (\(i : Globals.Instance) -> i.module == c.module)
-       (Globals.instancesOf c.top.globals))
-
-ownExposedInstances : Checked -> List Globals.Instance
-ownExposedInstances c =
-  let exposed = exposedOwn c
-  in List.map
-    (\k -> { key = k, module = c.module })
-    (List.keepIf
-       (\k -> List.any (\(o : Own) -> o.key == k) exposed)
-       (ownInstances c))
-
-exposedInstancesOf : Checked -> List Globals.Instance
-exposedInstancesOf c =
-  List.append
-    (ownExposedInstances c)
-    (List.map
-       (\(o : Imported) -> { key = o.key, module = o.module })
-       (reexports c))
-
 exposedInstances : Checked -> List String
 exposedInstances c =
-  List.map (\(i : Globals.Instance) -> i.key) (exposedInstancesOf c)
+  List.map (\(i : Globals.Instance) -> i.key) (exportsOf c).instances
 
 withImportedInstances : List Checked
                       -> List String
@@ -433,7 +471,7 @@ withImportedInstances done modules g =
        List.foldl
          (\g3 (i : Globals.Instance) -> Globals.addInstance i.key i.module g3)
          g2
-         (exposedInstancesOf c)
+         (exportsOf c).instances
      Nothing -> g2)
     g
     modules
@@ -489,22 +527,24 @@ mkChecked : String
           -> Maybe (List Import.Exposed)
           -> Checked
 mkChecked m path shown source decls top diags own deps opens aliases fixities cached exposes =
-  { module = m
-  , path = path
-  , shown = shown
-  , source = source
-  , decls = decls
-  , top = top
-  , diags = diags
-  , own = own
-  , deps = deps
-  , opens = opens
-  , aliases = aliases
-  , fixities = fixities
-  , cached = cached
-  , exposes = exposes
-  , reach = noReach
-  }
+  let globals = top.globals
+  in { module = m
+     , path = path
+     , shown = shown
+     , source = source
+     , decls = decls
+     , top = top
+     , diags = diags
+     , own = own
+     , deps = deps
+     , opens = opens
+     , aliases = aliases
+     , fixities = fixities
+     , cached = cached
+     , exposes = exposes
+     , reach = noReach
+     , exports = ~(exportsFrom m globals own exposes)
+     }
 
 importNames : List Import.Import -> List String
 importNames imps = List.unique (List.map (\(i : Import.Import) -> i.name) imps)
@@ -940,7 +980,7 @@ exposedDiag : Globals.Globals
             -> Import.Exposed
             -> List Diag
 exposedDiag g own before x =
-  if listsName before x.name
+  if List.any (\(e : Import.Exposed) -> e.name == x.name) before
   then [claimDiag 155 x.span ("`" ^ listedName x.name ^ "` is listed twice")]
   else case ownKeyOf own x.name of
     Nothing -> importedDiags g x
