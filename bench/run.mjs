@@ -61,14 +61,16 @@ for (const f of readdirSync(join(root, "bench")).filter((f) => f.endsWith(".hf")
   best(`${name} (c)`, () => timed([bin]));
 }
 
-// (with no cache: the compiler's cache files there are (.heff/vN/, beside
-// the compiler built, which stays) put aside, and back after)
+// (with no cache: the compiler's caches there are (.heff/cache/ -- and,
+// of a compiler built before it kept them there, as `--heff` may name,
+// .heff/vN/ and .heff/bN/ -- beside the compiler built, which stays) put
+// aside, and back after)
 const coldly = (f) => {
   const dot = join(root, ".heff");
-  const versions = () => (existsSync(dot) ? readdirSync(dot).filter((d) => /^v\d+$/.test(d)) : []);
-  const clear = () => { for (const d of versions()) rmSync(join(dot, d), { recursive: true, force: true }); };
+  const caches = () => (existsSync(dot) ? readdirSync(dot).filter((d) => /^(cache|[vb]\d+)$/.test(d)) : []);
+  const clear = () => { for (const d of caches()) rmSync(join(dot, d), { recursive: true, force: true }); };
   const saved = mkdtempSync(join(tmpdir(), "heff-cache-"));
-  const had = versions();
+  const had = caches();
   for (const d of had) renameSync(join(dot, d), join(saved, d));
   try {
     f(clear);
