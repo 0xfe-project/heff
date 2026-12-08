@@ -5,9 +5,9 @@
 -- waits in the reactor of a thread of the program's pool of boc's, and
 -- the connections are served in parallel on as many threads as the
 -- machine has cores.  It is the C backend's alone, as std.net is.
--- Import it by a name, `import std.http.bocserver as BocServer`.  A
--- server of routes, each a function of the request to its response, is
--- std.http.router's `served` in one call; below, the parts it is made of.
+-- Import it by a name, `import std.http.bocserver as BocServer`.
+-- `served` serves an address in one call, until the program is asked to
+-- end; below, the parts it is made of.
 --
 -- ```haskell
 -- import boc as BOC
@@ -262,6 +262,7 @@
 
 module std.http.bocserver
   ( serve
+  , served
   , Responder
   , Answer(..)
   , Streaming
@@ -283,6 +284,7 @@ import std.http.websocket as WebSocket
 import std.http.wire as Wire
 import std.net as Net
 import std.ordmap as OrdMap
+import std.signal as Signal
 import std.time as Time
 import resource
 import string as String
@@ -1903,3 +1905,75 @@ serve err l handle = do
       , handler = handle
       }
       l
+
+-- (the listener served until a signal to end comes, the listener closed
+-- then: the address it listens on)
+servedOn : {e : HFunctor}
+         -> {rg : Type}
+         -> (idle : Int)
+         -> (headerWithin : Int)
+         -> (pending : Int)
+         -> (heartbeat : Int)
+         -> (ping : Int)
+         -> (connections : Int)
+         -> (err : Type)
+         -> {{bc : BOC.boc <: e}}
+         -> {{nt : Net.net <: e}}
+         -> {{clock : Time.time <: e}}
+         -> {{sg : Signal.signals <: e}}
+         -> (handle :
+               Server.Request
+               -> Responder e err
+               -> Co (exception err <+> e) Unit)
+         -> With rg Net.TcpListener
+         -> Co e (Either Net.NetError Net.Address)
+servedOn idle headerWithin pending heartbeat ping connections err handle l = do
+  serve
+      (idle := idle)
+      (headerWithin := headerWithin)
+      (pending := pending)
+      (heartbeat := heartbeat)
+      (ping := ping)
+      (connections := connections)
+      err
+      l
+      handle
+  with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
+    _ <- Net.closeListener l
+    pure ()
+  Net.local l
+
+-- | An address served, in one call: listened on, each request given to
+-- | `handle`, as `serve` gives it, its limits `serve`'s, by their names.
+-- | Once the program is asked to end (Ctrl-C, SIGINT; or SIGTERM, as
+-- | `kill` and a service manager ask), the listener is closed, and the
+-- | program ends once the connections open then are done.  It comes, as
+-- | soon as the server is listening, to the address listened on (its
+-- | port the one the system chose, where 0 was asked), or to why there
+-- | is none.  `Net.withListener` and `serve` are the same in parts, for
+-- | a server that is stopped otherwise.
+served : {e : HFunctor}
+       -> {idle : Int := 30000}
+       -> {headerWithin : Int := 30000}
+       -> {pending : Int := 1048576}
+       -> {heartbeat : Int := 15000}
+       -> {ping : Int := 30000}
+       -> {connections : Int := 0}
+       -> (err : Type)
+       -> {{bc : BOC.boc <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{clock : Time.time <: e}}
+       -> {{sg : Signal.signals <: e}}
+       -> (address : Net.Address)
+       -> (handle :
+             Server.Request
+             -> Responder e err
+             -> Co (exception err <+> e) Unit)
+       -> Co e (Either Net.NetError Net.Address)
+served err address handle = do
+  listened <-
+    Net.withListener
+      address
+      128
+      (servedOn idle headerWithin pending heartbeat ping connections err handle)
+  pure (either Left (\at -> at) listened)
