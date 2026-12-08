@@ -318,7 +318,7 @@ condKey (HeaderCapture n) = n ^ ":"
 shownPath : Path -> String
 shownPath (MkPath [] [] amiss) = "/"
 shownPath (MkPath pieces [] amiss) =
-  String.join "" (List.map (\p -> "/" ^ pieceKey p) pieces)
+  pieces |> List.map (\p -> "/" ^ pieceKey p) |> String.join ""
 shownPath (MkPath pieces conds amiss) =
   shownPath (MkPath pieces [] amiss)
   ^ " "
@@ -1144,9 +1144,7 @@ yieldedAll (x :: more) = do
 -- | request put in its connection's (by its peer's port): `n` waiters
 -- | take a route's requests at once, a connection's always the same.
 spread : {e : HFunctor} -> (n : Int) -> Routes e -> Routes e
-spread n rs =
-  yieldedAll
-    (List.map (\(rt : Route e) -> { rt | slots = n }) (gathered rs))
+spread n rs = gathered rs |> List.map (\rt -> { rt | slots = n }) |> yieldedAll
 
 -- Conflicts
 --------------------------------------------------------------------------------
@@ -1382,7 +1380,7 @@ ofMethod : {e : HFunctor}
          -> List (Route e)
          -> String
          -> List (Route e)
-ofMethod rts m = List.keepIf (\(rt : Route e) -> rt.method == m) rts
+ofMethod rts m = List.keepIf (\rt -> rt.method == m) rts
 
 -- (the methods, `HEAD` after `GET` where there is no `HEAD`)
 withHead : List String -> List String
@@ -1396,7 +1394,7 @@ routesOf : {e : HFunctor}
          -> String
          -> List (Route e)
 routesOf rts "HEAD" =
-  if List.any (\(rt : Route e) -> rt.method == "HEAD") rts
+  if List.any (\rt -> rt.method == "HEAD") rts
   then ofMethod rts "HEAD"
   else ofMethod rts "GET"
 routesOf rts m = ofMethod rts m
@@ -1408,7 +1406,7 @@ leafBy : {e : HFunctor}
 leafBy rts ms =
   { methods =
       List.map
-        (\m -> (m, List.map (\(rt : Route e) -> rt.number) (routesOf rts m)))
+        (\m -> (m, List.map (\rt -> rt.number) (routesOf rts m)))
         ms
   , allowed = ms
   , refused = Server.notAllowed ms
@@ -1726,34 +1724,49 @@ matchedValue : Either String Regex.Regex -> Maybe String -> Bool
 matchedValue re (Just w) = matchedBy re w
 matchedValue re Nothing = False
 
-holds : Server.Request -> Cond -> Bool
-holds r (QueryIs k v) = isValue v (Server.query k r)
-holds r (QueryMatching k src re) = matchedValue re (Server.query k r)
-holds r (HeaderIs n v) = isValue v (Server.header n r)
-holds r (HeaderMatching n src re) = matchedValue re (Server.header n r)
-holds r c = True
+asksQuery : Cond -> Bool
+asksQuery (QueryIs k v) = True
+asksQuery (QueryMatching k src re) = True
+asksQuery (QueryCapture k) = True
+asksQuery c = False
 
-condCaptures : Server.Request -> List Cond -> List Captured
-condCaptures r [] = []
-condCaptures r (QueryCapture k :: more) =
-  valueOf (Server.query k r) :: condCaptures r more
-condCaptures r (HeaderCapture n :: more) =
-  valueOf (Server.header n r) :: condCaptures r more
-condCaptures r (c :: more) = condCaptures r more
+-- (a request's query, read once for a path whose conditions ask of it;
+-- none read for one that asks nothing of it)
+queriesFor : Server.Request -> Path -> List (String, String)
+queriesFor r (MkPath pieces conds amiss) =
+  if List.any asksQuery conds then Server.queries r else []
 
-allHold : Server.Request -> List Cond -> Bool
-allHold r [] = True
-allHold r (c :: more) = holds r c && allHold r more
+holds : Server.Request -> List (String, String) -> Cond -> Bool
+holds r qs (QueryIs k v) = isValue v (List.lookup k qs)
+holds r qs (QueryMatching k src re) = matchedValue re (List.lookup k qs)
+holds r qs (HeaderIs n v) = isValue v (Server.header n r)
+holds r qs (HeaderMatching n src re) = matchedValue re (Server.header n r)
+holds r qs c = True
 
--- (whether a path's conditions hold of a request)
-holdsFor : Server.Request -> Path -> Bool
-holdsFor r (MkPath pieces conds amiss) = allHold r conds
+condCaptures : Server.Request
+             -> List (String, String)
+             -> List Cond
+             -> List Captured
+condCaptures r qs [] = []
+condCaptures r qs (QueryCapture k :: more) =
+  valueOf (List.lookup k qs) :: condCaptures r qs more
+condCaptures r qs (HeaderCapture n :: more) =
+  valueOf (Server.header n r) :: condCaptures r qs more
+condCaptures r qs (c :: more) = condCaptures r qs more
 
--- (what a path captures of a request)
-capturesIn : Server.Request -> List String -> Path -> List Captured
-capturesIn r segs (MkPath pieces [] amiss) = pathCaptures pieces segs
-capturesIn r segs (MkPath pieces conds amiss) =
-  pathCaptures pieces segs ++ condCaptures r conds
+-- (whether a path's conditions hold of a request, its query `qs`)
+holdsFor : Server.Request -> List (String, String) -> Path -> Bool
+holdsFor r qs (MkPath pieces conds amiss) = List.all (holds r qs) conds
+
+-- (what a path captures of a request, its query `qs`)
+capturesIn : Server.Request
+           -> List (String, String)
+           -> List String
+           -> Path
+           -> List Captured
+capturesIn r qs segs (MkPath pieces [] amiss) = pathCaptures pieces segs
+capturesIn r qs segs (MkPath pieces conds amiss) =
+  pathCaptures pieces segs ++ condCaptures r qs conds
 
 -- (the request put in the route's slot, where its conditions hold and
 -- its captures read)
@@ -1765,7 +1778,9 @@ deliveredBy : {e : HFunctor}
             -> List String
             -> Maybe (Run e)
 deliveredBy rt deliver r respond segs =
-  if holdsFor r rt.path then deliver r respond (capturesIn r segs rt.path)
+  let qs = queriesFor r rt.path
+  in if holdsFor r qs rt.path
+  then deliver r respond (capturesIn r qs segs rt.path)
   else Nothing
 
 mutual
@@ -1871,7 +1886,7 @@ instance instanceShowUnserved : Show Unserved
 instanceShowUnserved = { show = said }
   where
   said : Unserved -> String
-  said (Conflicting cs) = String.join "; " (List.map show cs)
+  said (Conflicting cs) = cs |> List.map show |> String.join "; "
   said (NotListening err) = "cannot listen: " ^ show err
 
 -- (the router's requests served on `l`, until a signal to end comes:
@@ -1945,11 +1960,12 @@ firstTaking : {e : HFunctor}
 firstTaking routes r segs [] = Nowhere
 firstTaking routes r segs (i :: more) =
   let rt = Array.arrayIndex routes i
-  in if holdsFor r rt.path && rt.reads (capturesIn r segs rt.path)
+  in let qs = queriesFor r rt.path
+  in if holdsFor r qs rt.path && rt.reads (capturesIn r qs segs rt.path)
   then Took
       rt.method
       (shownPath rt.path)
-      (List.map capturedText (capturesIn r segs rt.path))
+      (List.map capturedText (capturesIn r qs segs rt.path))
   else firstTaking routes r segs more
 
 reachedBy : {e : HFunctor}
@@ -2087,7 +2103,7 @@ routesIn (MkTrie root leaves routes) = routes
 trieOrPanic : Either (List Conflict) (Trie shopWorld)
             -> Trie shopWorld
 trieOrPanic (Right t) = t
-trieOrPanic (Left cs) = panic (String.join "; " (List.map show cs))
+trieOrPanic (Left cs) = cs |> List.map show |> String.join "; " |> panic
 
 -- (the shop's and the admin's routes, compiled)
 shopTrie : Trie shopWorld
