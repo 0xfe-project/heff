@@ -610,6 +610,7 @@ read the reference
 test the examples
 $ curl -i -X DELETE localhost:8080/todos
 HTTP/1.1 405 Method Not Allowed
+Date: Wed, 09 Dec 2026 08:00:00 GMT
 Content-Type: text/plain; charset=utf-8
 Allow: GET, HEAD, POST
 Content-Length: 19

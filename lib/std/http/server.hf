@@ -7,9 +7,10 @@
 -- on with the method, `case (r.method, Server.segments r)` and a branch
 -- `("GET", ["rooms", name])`; its query by a key (`query`, `queryAll`),
 -- or whole (`queries`); a form posted by a field (`formValue`), or whole
--- (`form`); a header by its name (`header`).  It answers with text
--- (`plain`), with `json`, with `html`, by a `redirect`, and a method a
--- path has not with `notAllowed`, its `Allow` the methods it has.
+-- (`form`); a header by its name (`header`); a cookie by its name
+-- (`cookie`).  It answers with text (`plain`), with `json`, with `html`,
+-- by a `redirect`, and a method a path has not with `notAllowed`, its
+-- `Allow` the methods it has; `setCookie` adds a cookie to a response.
 --
 -- ```haskell
 -- import json as JSON
@@ -41,11 +42,19 @@ module std.http.server
   , query
   , form
   , formValue
+  , cookies
+  , cookie
+  , Cookie
+  , cookieOf
+  , setCookie
+  , httpDate
   )
 
 import bytes as Bytes
 import json as JSON
 import std.http as HTTP
+import std.instant as Instant
+import std.localdate as LocalDate
 import std.net as Net
 import std.url as URL
 import string as String
@@ -255,3 +264,173 @@ form r = fromMaybe Nil (URL.parseQuery (Bytes.asString r.body))
 -- | Just ("on")
 formValue : String -> Request -> Maybe String
 formValue key r = form r |> List.lookup key
+
+-- Dates
+--------------------------------------------------------------------------------
+
+-- (a number below 100, two digits)
+twoDigits : Int -> String
+twoDigits n = if n < 10 then "0" ^ debug n else debug n
+
+-- (a year, four digits)
+fourDigits : Int -> String
+fourDigits y =
+  if y < 10 then "000" ^ debug y
+  else if y < 100 then "00" ^ debug y
+  else if y < 1000 then "0" ^ debug y
+  else debug y
+
+-- (the day of the week, so many days after 1 January 1970, a Thursday)
+weekday : Int -> String
+weekday days = case (days % 7 + 7) % 7 of
+  0 -> "Thu"
+  1 -> "Fri"
+  2 -> "Sat"
+  3 -> "Sun"
+  4 -> "Mon"
+  5 -> "Tue"
+  _ -> "Wed"
+
+monthName : Int -> String
+monthName m =
+  fromMaybe
+    "Jan"
+    (List.head
+       (List.drop
+          (m - 1)
+          [ "Jan"
+          , "Feb"
+          , "Mar"
+          , "Apr"
+          , "May"
+          , "Jun"
+          , "Jul"
+          , "Aug"
+          , "Sep"
+          , "Oct"
+          , "Nov"
+          , "Dec"
+          ]))
+
+-- | An instant as HTTP writes a date (RFC 9110's fixed form, in GMT): a
+-- | `Date`'s, a `Last-Modified`'s, a cookie's `Expires`.
+-- | >>> httpDate (Instant.fromUnixSeconds 784111777)
+-- | "Sun, 06 Nov 1994 08:49:37 GMT"
+-- | >>> httpDate Instant.epoch
+-- | "Thu, 01 Jan 1970 00:00:00 GMT"
+httpDate : Instant.Instant -> String
+httpDate t =
+  let seconds = Instant.unixSeconds t
+  in let days = (seconds - ((seconds % 86400 + 86400) % 86400)) / 86400
+  in let inDay = seconds - days * 86400
+  in let date = LocalDate.fromEpochDays days
+  in weekday days
+  ^ ", "
+  ^ twoDigits (LocalDate.day date)
+  ^ " "
+  ^ monthName (LocalDate.month date)
+  ^ " "
+  ^ fourDigits (LocalDate.year date)
+  ^ " "
+  ^ twoDigits (inDay / 3600)
+  ^ ":"
+  ^ twoDigits (inDay % 3600 / 60)
+  ^ ":"
+  ^ twoDigits (inDay % 60)
+  ^ " GMT"
+
+-- Cookies
+--------------------------------------------------------------------------------
+
+-- (a cookie pair of a `Cookie` header, `name=value`, a value's quotes
+-- taken off; none where there is no `=`)
+pairOf : String -> List (String, String)
+pairOf t = case String.indexOf "=" 0 t of
+  Just i ->
+    [ ( String.trim (String.slice 0 i t)
+      , unquoted (String.trim (String.slice (i + 1) (String.length t) t))
+      )
+    ]
+  Nothing -> []
+  where
+  unquoted : String -> String
+  unquoted v =
+    if String.length v >= 2
+       && String.slice 0 1 v == "\""
+       && String.slice (String.length v - 1) (String.length v) v == "\""
+    then String.slice 1 (String.length v - 1) v
+    else v
+
+-- | The request's cookies, a name and a value each, in the order sent:
+-- | its `Cookie` headers', as they are, nothing decoded.
+-- | >>> cookies { asking "/" | headers = [("Cookie", "sid=abc; theme=\"dark\""), ("cookie", "n=1")] }
+-- | [MkPair "sid" "abc", MkPair "theme" "dark", MkPair "n" "1"]
+-- | >>> cookies (asking "/")
+-- | []
+cookies : Request -> List (String, String)
+cookies r =
+  r.headers
+  |> List.keepIf (\h -> HTTP.sameName (fst h) "Cookie")
+  |> List.concatMap (\h -> String.split ";" (snd h))
+  |> List.concatMap pairOf
+
+-- | The first cookie of that name, if the request has one.
+-- | >>> cookie "sid" { asking "/" | headers = [("Cookie", "a=1; sid=abc")] }
+-- | Just "abc"
+cookie : String -> Request -> Maybe String
+cookie name r = cookies r |> List.lookup name
+
+-- | A cookie to set: its name and value, the path and the domain it is
+-- | sent back to, how many seconds it is kept (`Nothing`, until the
+-- | browser is closed; 0 or less, let go of at once), whether it is sent
+-- | over HTTPS alone (`secure`), kept from the page's scripts
+-- | (`httpOnly`), and to which requests from other sites it is sent
+-- | (`sameSite`: `"Strict"`, `"Lax"` or `"None"`; `""`, as the browser
+-- | will).
+type Cookie =
+  { name : String
+  , value : String
+  , path : String
+  , domain : String
+  , maxAge : Maybe Int
+  , secure : Bool
+  , httpOnly : Bool
+  , sameSite : String
+  }
+
+-- | A cookie of this name and value, for every path of the site, kept
+-- | from scripts, sent to requests from other sites as `Lax` says, until
+-- | the browser is closed: `{ Server.cookieOf "sid" id | maxAge = Just
+-- | 3600, secure = True }` for another.
+cookieOf : String -> String -> Cookie
+cookieOf name value =
+  { name = name
+  , value = value
+  , path = "/"
+  , domain = ""
+  , maxAge = Nothing
+  , secure = False
+  , httpOnly = True
+  , sameSite = "Lax"
+  }
+
+-- (a cookie as a `Set-Cookie` header's value)
+cookieText : Cookie -> String
+cookieText c =
+  c.name
+  ^ "="
+  ^ c.value
+  ^ (if c.path == "" then "" else "; Path=" ^ c.path)
+  ^ (if c.domain == "" then "" else "; Domain=" ^ c.domain)
+  ^ maybe "" (\n -> "; Max-Age=" ^ debug n) c.maxAge
+  ^ (if c.secure then "; Secure" else "")
+  ^ (if c.httpOnly then "; HttpOnly" else "")
+  ^ (if c.sameSite == "" then "" else "; SameSite=" ^ c.sameSite)
+
+-- | The response, and a cookie it sets: a `Set-Cookie` header after its
+-- | others.
+-- | >>> (plain 200 "ok" |> setCookie { cookieOf "sid" "abc" | maxAge = Just 60, secure = True }).headers
+-- | [MkPair "Content-Type" "text/plain; charset=utf-8", MkPair "Set-Cookie" "sid=abc; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax"]
+setCookie : Cookie -> Response -> Response
+setCookie c res =
+  { res | headers = res.headers ++ [("Set-Cookie", cookieText c)] }

@@ -93,6 +93,8 @@ const reached = (port, tries = 100) => new Promise((ok) => {
 // (until the input ends)
 const inputEnded = () => new Promise((ok) => { process.stdin.on("data", () => {}); process.stdin.on("end", ok); process.stdin.resume(); });
 
+const undated = (text) => text.replace(/Date: [^\r\n]*\r\n/g, "");
+
 if (mode === "ports") console.log((await freePorts(Number(arg))).join("\n"));
 
 if (mode === "routes") {
@@ -189,7 +191,7 @@ if (mode === "client") {
     s.on("connect", send);
     s.on("data", (d) => { got += d; send(); });
     s.on("error", (e) => { got += `(${e.code})`; });
-    s.on("close", () => { clearTimeout(timer); ok(got); });
+    s.on("close", () => { clearTimeout(timer); ok(undated(got)); });
   });
   // (the server up: connected to, the connection closed at once)
   const up = async () => {
@@ -217,7 +219,7 @@ if (mode === "client") {
   });
   const posted = Buffer.from(Array.from({ length: 300000 }, (_, i) => (i * 13) % 256));
   let r = await ask("GET", "/hello");
-  said("get", `${r.status} ${r.headers["content-length"]} ${r.body} ${r.reused}`);
+  said("get", `${r.status} ${r.headers["content-length"]} ${r.body} ${r.reused} ${/^\w{3}, \d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(r.headers.date) ? "dated" : r.headers.date}`);
   r = await ask("POST", "/echo", posted, { "X-Heff": "node" });
   said("post", `${r.status} ${r.headers["x-method"]} ${r.headers["x-version"]} ${r.headers["x-peer"]} ${r.headers["x-heff"]} ${r.body.equals(posted)} ${r.reused}`);
   r = await ask("HEAD", "/hello");
@@ -515,7 +517,7 @@ if (mode === "streams") {
       for (let t = 0; t < ms && !p(got) && !closed; t += 10) await wait(10);
       return p(got);
     };
-    const text = () => got.toString("latin1");
+    const text = () => undated(got.toString("latin1"));
     return { s, until, text, bytes: () => got, ended, isClosed: () => closed, end: () => s.end() };
   };
   // (a whole response's body, on a connection of its own)
