@@ -252,9 +252,10 @@
 -- pending, and the program ends, if nothing else is.  The handler runs
 -- in a behaviour, of the server's world, and may throw an `err` (`Empty`
 -- where it throws nothing): a throw no `recover` of the handler's hears
--- closes that connection at once, unanswered, what was thrown let go of
--- -- a handler that is to say why catches it itself -- and the others
--- are served on.  A handler that abandons fails its behaviour, as boc
+-- is answered `500`, or as `serve`'s `thrown` says, given the request
+-- and what was thrown, and the connection is served on.  A throw in a
+-- behaviour the handler spawns is that behaviour's, an abandon, not
+-- heard by the server.  A handler that abandons fails its behaviour, as boc
 -- says of a body that abandons: its request is not answered, and its
 -- connection, read no further, is closed where the program lets go of
 -- it, at the run's end.  One that panics ends the program, every
@@ -263,6 +264,7 @@
 module std.http.bocserver
   ( serve
   , served
+  , failed
   , Responder
   , Answer(..)
   , Streaming
@@ -442,6 +444,7 @@ type Serving (e : HFunctor) (err : Type) =
         Server.Request
         -> Responder e err
         -> Co (exception err <+> e) Unit
+  , thrown : Server.Request -> err -> Co e Server.Response
   }
 
 -- (a connection: the server's, its socket, its number among the
@@ -1398,8 +1401,9 @@ mutual
            (\a -> exchanged ex cn.outbox (answering cn ex r rest a)))
     case outcome of
       Right u -> pure i
-      Left thrown -> do
-        closer cn
+      Left what -> do
+        res <- cn.server.thrown r what
+        exchanged ex cn.outbox (answering cn ex r rest (Whole res))
         pure i
   handed cn i r rest Nothing = do
     closer cn
@@ -1855,6 +1859,15 @@ accepting sg l = do
             accepting sg l
         else stoppedAll (OrdMap.toList sv.open)
 
+-- | What a request whose handler threw is answered, where `serve` is
+-- | given nothing else: `500`, nothing of what was thrown said.
+failed : {e : HFunctor}
+       -> {err : Type}
+       -> Server.Request
+       -> err
+       -> Co e Server.Response
+failed r what = pure (Server.plain 500 "internal server error\n")
+
 -- | The listener's connections served, each request given to `handle`
 -- | with a responder, every wait an act awaited -- so as many
 -- | connections are served at once as come, none holding a thread while
@@ -1874,9 +1887,14 @@ accepting sg l = do
 -- | number below the program's limit of descriptors -- an accept that
 -- | fails for want of one is tried again, but the system may reset the
 -- | connection it would have had, and the program has none left for a
--- | file or a request of its own.  The handler, of the server's world, may throw
--- | an `err`: that connection is closed at once, unanswered, and what
--- | was thrown let go of.
+-- | file or a request of its own.  The handler, of the server's world,
+-- | may throw an `err`: its request is answered by `thrown`'s response,
+-- | given the request and what was thrown, where it may be said, the
+-- | world asked -- `500` where none is given (`failed`).  A throw in a
+-- | behaviour the handler spawns is not the handler's: it is that
+-- | behaviour's abandon, said on stderr, its request never answered, so
+-- | a body that may throw hears it there (`attempt`) and answers.  A
+-- | panic ends the program, as one anywhere does.
 serve : {e : HFunctor}
       -> {rg : Type}
       -> {idle : Int := 30000}
@@ -1886,6 +1904,8 @@ serve : {e : HFunctor}
       -> {ping : Int := 30000}
       -> {connections : Int := 0}
       -> (err : Type)
+      -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
+      Nothing}
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
       -> {{clock : Time.time <: e}}
@@ -1907,6 +1927,7 @@ serve err l handle = do
       , connections = connections
       , served = served
       , handler = handle
+      , thrown = fromMaybe failed thrown
       }
       l
 
@@ -1921,6 +1942,7 @@ servedOn : {e : HFunctor}
          -> (ping : Int)
          -> (connections : Int)
          -> (err : Type)
+         -> (thrown : Maybe (Server.Request -> err -> Co e Server.Response))
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
          -> {{clock : Time.time <: e}}
@@ -1931,7 +1953,7 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin pending heartbeat ping connections err handle l = do
+servedOn idle headerWithin pending heartbeat ping connections err thrown handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
@@ -1940,6 +1962,7 @@ servedOn idle headerWithin pending heartbeat ping connections err handle l = do
       (ping := ping)
       (connections := connections)
       err
+      (thrown := thrown)
       l
       handle
   with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
@@ -1964,6 +1987,8 @@ served : {e : HFunctor}
        -> {ping : Int := 30000}
        -> {connections : Int := 0}
        -> (err : Type)
+       -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
+       Nothing}
        -> {{bc : BOC.boc <: e}}
        -> {{nt : Net.net <: e}}
        -> {{clock : Time.time <: e}}
@@ -1979,5 +2004,14 @@ served err address handle = do
     Net.withListener
       address
       128
-      (servedOn idle headerWithin pending heartbeat ping connections err handle)
+      (servedOn
+         idle
+         headerWithin
+         pending
+         heartbeat
+         ping
+         connections
+         err
+         thrown
+         handle)
   pure (either Left (\at -> at) listened)

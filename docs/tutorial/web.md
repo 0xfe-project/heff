@@ -549,7 +549,11 @@ comes back at once, with the address it listens on, or why it does not:
 the server runs in its behaviours, each connection a cown of its own,
 each request handed to `handled` in a behaviour on it. The table is a
 value, read there, no cown held. No handler throws, so the server's
-error type is `Empty`. Once SIGTERM comes, as `kill` and service
+error type is `Empty`; one that did would have its request answered
+`500`. A handler that panics ends the program, every connection with it,
+as a panic anywhere does: a service answers what is wrong with a
+request, a `400` or a `404`, and keeps `panic` for what cannot happen.
+Once SIGTERM comes, as `kill` and service
 managers send, or Ctrl-C, the server stops: the event streams are ended,
 and each connection is closed once the request in hand is answered. The
 program ends once nothing of the server is left.

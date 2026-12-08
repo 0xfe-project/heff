@@ -457,8 +457,8 @@ if (mode === "boc") {
   const sb = await slow.ask("/slow");
   const ms = Date.now() - t0;
   console.log(`slow, its handler awaiting a sleep: ${sb === "slow" && ms >= 280 && ms < 2000 ? "answered, in time" : `${sb} in ${ms} ms`}`);
-  // (a handler that throws: its connection closed at once, unanswered,
-  // and the next client answered)
+  // (a handler that throws: answered `500` at once, and the next client
+  // answered)
   const thrower = await opened();
   const t2 = Date.now();
   const tb = await thrower.ask("/throw");
@@ -466,7 +466,7 @@ if (mode === "boc") {
   const next = await opened();
   const nb = next ? await next.ask("/after") : null;
   if (next) { next.end(); await next.ended; }
-  console.log(`a handler that throws: ${tb === null && thrownMs < idle ? "closed at once, unanswered" : `${tb} in ${thrownMs} ms`}; the next: ${nb === "/after" ? "answered" : nb}`);
+  console.log(`a handler that throws: ${tb === "internal server error\n" && thrownMs < idle ? "answered 500 at once" : `${JSON.stringify(tb)} in ${thrownMs} ms`}; the next: ${nb === "/after" ? "answered" : nb}`);
   // (a client that sends nothing: closed by the server in `idle`)
   const silent = await opened();
   const t1 = Date.now();
