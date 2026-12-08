@@ -94,21 +94,27 @@ data FieldOf t v = MkField t (Maybe v)
 fieldTy : {t v : Type} -> FieldOf t v -> t
 fieldTy (MkField ty _) = ty
 
--- | `VNeu head spine ty expansion description`
+-- | `h args`, a definition applied that a value unfolded from: what
+-- | messages print it as
+data Folded sp = MkFolded Head (Params.Thunk sp)
+
+-- | `VNeu head spine ty expansion description folded`: `folded` for
+-- | messages alone, no rule looks at it
 data El t
   = VNeu Head (Spine (El t)) (Params.Thunk t) (Params.Thunk
                                                  (Expansion
                                                     (El t))) (Params.Thunk
                                                                 (Maybe
-                                                                   (El t)))
+                                                                   (El
+                                                                      t))) (Maybe
+                                                                              (Folded
+                                                                                 (Spine
+                                                                                    (El
+                                                                                       t))))
   | VCode t
   | VLam (Params.Thunk t) (Clo (El t) (El t))
   | VCons (Dict.Dict (Ev (El t)))
   | VOpaque
-
--- | `h args`, a definition applied that a type unfolded from: what
--- | messages print it as
-data Folded t = MkFolded Head (Params.Thunk (Spine (El t)))
 
 -- | `VDecode head spine universe described el`, `described` the type the
 -- | description decodes to.  `VRecord level capture fieldTypes defaults`:
@@ -122,7 +128,9 @@ data Ty
   | VFunction Params.Level Ty (Clo (El Ty) Ty) Params.Plicity (Maybe
                                                                  Syntax.Tm) (Maybe
                                                                                (Folded
-                                                                                  Ty))
+                                                                                  (Spine
+                                                                                     (El
+                                                                                        Ty))))
   | VRecord Params.Level (Locals (El Ty)) (Dict.Dict
                                              (Locals (El Ty)
                                               -> FieldOf Ty (El Ty))) (Dict.Dict
@@ -207,7 +215,8 @@ lamDom t = case behavior t of
 
 coerceToFieldsMaybe : V -> Maybe (Dict.Dict (Ev V))
 coerceToFieldsMaybe (VCons fields) = Just fields
-coerceToFieldsMaybe (VNeu h sp ty expansion desc) = case expansion MkUnit of
+coerceToFieldsMaybe (VNeu h sp ty expansion desc folded) = case expansion
+    MkUnit of
   IntoCons fields -> Just (Dict.mapValues (\f -> Nom f) fields)
   NotApplicable -> Nothing
 coerceToFieldsMaybe v = Nothing
@@ -278,16 +287,35 @@ mkNeu refl h spine ty desc =
        IntoCons (expandRecordWith refl level capture fieldTypes h spine desc)
      _ -> NotApplicable)
     (\u -> desc)
+    Nothing
 
 -- | for messages alone: no rule looks at it
 foldedAs : Head -> Params.Thunk (Spine V) -> V -> V
 foldedAs h spineTh (VCode (VFunction level dom cod implicit dflt _)) =
   VCode (VFunction level dom cod implicit dflt (Just (MkFolded h spineTh)))
+foldedAs h spineTh (VNeu h2 sp ty expansion desc folded) =
+  VNeu h2 sp ty expansion desc (Just (MkFolded h spineTh))
 foldedAs h spineTh v = v
 
-foldedOf : Ty -> Maybe (Folded Ty)
+foldedOfEl : V -> Maybe (Folded (Spine V))
+foldedOfEl (VNeu h sp ty expansion desc folded) = folded
+foldedOfEl _ = Nothing
+
+foldedOf : Ty -> Maybe (Folded (Spine V))
 foldedOf (VFunction level dom cod implicit dflt folded) = folded
+foldedOf (VDecode h sp u described el) = foldedOfEl (Params.forced el)
 foldedOf _ = Nothing
+
+withFolded : Maybe (Folded (Spine V)) -> V -> V
+withFolded (Just (MkFolded h spineTh)) v = foldedAs h spineTh v
+withFolded Nothing v = v
+
+appliedFurther : Maybe (Folded (Spine V)) -> Params.Thunk V -> Ev V -> Ev V
+appliedFurther (Just (MkFolded h spineTh)) arg r =
+  emap
+    (foldedAs h (\u -> SpApp (Params.forced spineTh) (Params.forced arg)))
+    r
+appliedFurther Nothing arg r = r
 
 -- | a neutral, or the element a `Become` description says it is.  The
 -- | spine is only built for a neutral, so a `Become` never forces the
@@ -316,7 +344,7 @@ projAt : V -> String -> Ty -> Ev V
 projAt v x a = case coerceToFieldsMaybe v of
   Just fields -> Dict.elemAt fields x
   Nothing -> case v of
-    VNeu h sp ty expansion desc ->
+    VNeu h sp ty expansion desc folded ->
       Nom (reflect h (\u -> SpProj sp x) (\u -> a) Nothing)
     _ -> proj v x
 
@@ -324,13 +352,15 @@ projAt v x a = case coerceToFieldsMaybe v of
 -- | meta solved since, a member of an instance found since) made again at
 -- | the record type, so that its fields are in hand
 atRecordTy : V -> Ty -> V
-atRecordTy (VNeu h sp ty expansion desc) a =
-  mkNeu
-    (\h2 sp2 ty2 d2 -> reflect h2 sp2 ty2 d2)
-    h
-    sp
-    (\u -> a)
-    (desc MkUnit)
+atRecordTy (VNeu h sp ty expansion desc folded) a =
+  withFolded
+    folded
+    (mkNeu
+       (\h2 sp2 ty2 d2 -> reflect h2 sp2 ty2 d2)
+       h
+       sp
+       (\u -> a)
+       (desc MkUnit))
 atRecordTy v a = v
 
 local : Int -> Ty -> V
@@ -341,7 +371,7 @@ errorHole a = reflect HError (\u -> SpId) (\u -> a) Nothing
 
 -- | an error hole, applied or projected, or the type it decodes
 isError : V -> Bool
-isError (VNeu h sp ty expansion desc) = headIsError h
+isError (VNeu h sp ty expansion desc folded) = headIsError h
 isError (VCode (VDecode h sp u described el)) = headIsError h
 isError _ = False
 
@@ -374,23 +404,25 @@ decodeNeu : Head
           -> Params.Thunk Ty
           -> Params.Thunk (Expansion V)
           -> Params.Thunk (Maybe V)
+          -> Maybe (Folded (Spine V))
           -> Params.Universe
           -> Maybe (Ev Ty)
           -> Ty
-decodeNeu h sp ty expansion desc u (Just (Describe dty)) =
-  VDecode h sp u (\x -> Just dty) (\x -> VNeu h sp ty expansion desc)
-decodeNeu h sp ty expansion desc u (Just (Become dty)) = dty
-decodeNeu h sp ty expansion desc u (Just (Nom dty)) = dty
-decodeNeu h sp ty expansion desc u Nothing =
-  VDecode h sp u (\x -> Nothing) (\x -> VNeu h sp ty expansion desc)
+decodeNeu h sp ty expansion desc folded u (Just (Describe dty)) =
+  VDecode h sp u (\x -> Just dty) (\x -> VNeu h sp ty expansion desc folded)
+decodeNeu h sp ty expansion desc folded u (Just (Become dty)) = dty
+decodeNeu h sp ty expansion desc folded u (Just (Nom dty)) = dty
+decodeNeu h sp ty expansion desc folded u Nothing =
+  VDecode h sp u (\x -> Nothing) (\x -> VNeu h sp ty expansion desc folded)
 
 decodeNeuOf : Head
             -> Spine V
             -> Params.Thunk Ty
             -> Params.Thunk (Expansion V)
             -> Params.Thunk (Maybe V)
+            -> Maybe (Folded (Spine V))
             -> Ty
-decodeNeuOf h sp ty expansion desc =
+decodeNeuOf h sp ty expansion desc folded =
   if isErrorTy (Params.forced ty) then errorTy LargeU
   else decodeNeu
       h
@@ -398,12 +430,14 @@ decodeNeuOf h sp ty expansion desc =
       ty
       expansion
       desc
+      folded
       (universeOfTy (Params.forced ty))
       (maybeMap decodeD (desc MkUnit))
 
 decodeN : V -> Ty
 decodeN (VCode a) = a
-decodeN (VNeu h sp ty expansion desc) = decodeNeuOf h sp ty expansion desc
+decodeN (VNeu h sp ty expansion desc folded) =
+  decodeNeuOf h sp ty expansion desc folded
 decodeN VOpaque = errorTy LargeU
 decodeN _ = abandon
 
@@ -430,13 +464,16 @@ neuAppTy h t arg = appTy t arg
 
 app : V -> Params.Thunk V -> Ev V
 app (VLam fty clo) arg = appClo clo arg
-app (VNeu h sp ty expansion desc) arg =
-  Nom
-    (reflect
-       h
-       (\u -> SpApp sp (Params.forced arg))
-       (\u -> neuAppTy h (Params.forced ty) arg)
-       (maybeMap (\d -> app d arg) (desc MkUnit)))
+app (VNeu h sp ty expansion desc folded) arg =
+  appliedFurther
+    folded
+    arg
+    (Nom
+       (reflect
+          h
+          (\u -> SpApp sp (Params.forced arg))
+          (\u -> neuAppTy h (Params.forced ty) arg)
+          (maybeMap (\d -> app d arg) (desc MkUnit))))
 app VOpaque arg = Nom VOpaque
 app f arg = abandon
 
@@ -459,7 +496,7 @@ addSpecialization level capture fieldTypes defaults x v =
     defaults
 
 specialize : V -> String -> V -> V
-specialize (VNeu h sp ty expansion desc) x f = case desc MkUnit of
+specialize (VNeu h sp ty expansion desc folded) x f = case desc MkUnit of
   Just (VCode (VRecord level capture fieldTypes defaults)) ->
     VNeu
       h
@@ -468,6 +505,7 @@ specialize (VNeu h sp ty expansion desc) x f = case desc MkUnit of
       expansion
       (\u ->
          Just (VCode (addSpecialization level capture fieldTypes defaults x f)))
+      Nothing
   _ -> abandon
 specialize VOpaque x f = VOpaque
 specialize v x f = abandon
@@ -488,9 +526,15 @@ unsetField x v = v
 
 -- | `T args @ { x = v, ... }` as `T args`
 unspecialize : V -> V
-unspecialize (VNeu h (SpSpec sp x f) ty expansion desc) =
+unspecialize (VNeu h (SpSpec sp x f) ty expansion desc folded) =
   unspecialize
-    (VNeu h sp ty expansion (\u -> maybeMap (\d -> unsetField x d) (desc u)))
+    (VNeu
+       h
+       sp
+       ty
+       expansion
+       (\u -> maybeMap (\d -> unsetField x d) (desc u))
+       Nothing)
 unspecialize v = v
 
 -- | the first first
@@ -540,7 +584,9 @@ solutionOf mc m = case OrdMap.lookup m mc of
   Nothing -> Nothing
 
 forceEl : MetaCtx -> V -> V
-forceEl mc v@(VNeu (HMeta m) sp ty expansion desc) = case solutionOf mc m of
+forceEl mc v@(VNeu (HMeta m) sp ty expansion desc folded) = case solutionOf
+    mc
+    m of
   Just sol -> forceEl mc (replay sol sp)
   Nothing -> v
 forceEl mc v = v

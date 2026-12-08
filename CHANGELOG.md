@@ -6,6 +6,7 @@
 
 - A module's export list can name an instance it imports, `module m (HashMap.instanceHashString)`; its importers then have it in scope as if `m` declared it.
 - A pipeline, `x |> f |> g`, is `g (f x)`: `xs |> List.map f |> String.join ", "`. With the container last across the library, a stage is a function applied to all its arguments but that one.
+- A message writes a type by the alias the source wrote, `Env w` and not `EnvOf (Expr w)`, and where two types differ it says what the alias is: `` `Env w` is `EnvOf (Expr w)` ``.
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
 
