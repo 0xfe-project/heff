@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.http.bocserver: `Pulled head source` answers with a body pulled from a `Stream.Source` of bytes, its next piece once the one before is written: a body of any length in a piece's memory, however slow its client and whatever `pending` is.
 - std.http.bocserver: every response has a `Date` header, where its handler gave none.
 - std.http.server: `cookies` and `cookie name` read a request's cookies; `cookieOf name value |> setCookie` adds a `Set-Cookie` to a response, its path `/`, `HttpOnly` and `SameSite=Lax` unless the record says otherwise. `httpDate` writes an instant as HTTP writes dates.
 - std.http.bocserver: an accept that fails for want of a descriptor (`EMFILE`), or for its client gone, is tried again a tenth of a second later; the server stops where its listener is closed, no longer at any failed accept. `serve (connections := n)` closes a connection accepted past `n` open at once. A thread whose reactor cannot be made for want of a descriptor waits for one, up to 10 s, where it ended the program.

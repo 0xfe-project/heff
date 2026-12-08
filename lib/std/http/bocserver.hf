@@ -92,7 +92,7 @@
 -- handler's, so the handler's `attempt`, around its behaviours, is not
 -- around the next request's.
 --
--- An answer is one of three.  A response, whole (`Whole`).  A stream
+-- An answer is one of four.  A response, whole (`Whole`).  A stream
 -- (`Streamed`): a status and headers, written at once -- in chunks to
 -- HTTP/1.1, `Transfer-Encoding: chunked`; to HTTP/1.0, no length, the
 -- connection closed at the end; to a `HEAD`, or of a status with no body,
@@ -193,6 +193,51 @@
 -- else the read waiting when the stream is finished is the next
 -- request's.
 --
+-- A body longer than memory should hold -- a file, an export, another
+-- server's response passed on -- is pulled (`Pulled`): a head, as a
+-- stream's, and a source of bytes (stream's `Source`), `Stream.source`
+-- of a computation that yields them.  The server pulls a piece, writes
+-- it, and pulls the next once that one is written, so no more than a
+-- piece waits on a slow client, whatever `pending` is.  A pull is an act
+-- awaited, outside every behaviour: it may read a file or a socket, or
+-- sleep.  The source's end finishes the stream; where the connection is
+-- gone before it, or the server stops, the rest is not pulled, and the
+-- client is not given a last chunk: it knows the body cut.
+--
+-- ```haskell
+-- import boc as BOC
+-- import bytes as Bytes
+-- import co
+-- import exception
+-- import std.http.bocserver as BocServer
+-- import stream as Stream
+--
+-- -- | a file's bytes, 64 KiB a piece
+-- pieces : {f : HFunctor}
+--        -> {{ys : Stream.yielding Bytes <: f}}
+--        -> Bytes
+--        -> Int
+--        -> Co f Unit
+-- pieces b at =
+--   if at >= Bytes.length b then pure ()
+--   else do
+--     Stream.yield (Bytes.slice at (at + 65536) b)
+--     pieces b (at + 65536)
+--
+-- download : {e : HFunctor}
+--          -> {{bc : BOC.boc <: e}}
+--          -> Bytes
+--          -> BocServer.Responder e Empty
+--          -> Co (exception Empty <+> e) Unit
+-- download b respond =
+--   respond
+--       (Pulled
+--          { status = 200
+--          , headers = [("Content-Type", "application/octet-stream")]
+--          }
+--          (Stream.source (pieces b 0)))
+-- ```
+--
 -- A stream of server-sent events (its `Content-Type`
 -- `text/event-stream`, std.http.sse's `headers`) is sent a comment, `:`,
 -- after every `heartbeat` milliseconds of the client's silence where
@@ -289,6 +334,7 @@ import std.ordmap as OrdMap
 import std.signal as Signal
 import std.time as Time
 import resource
+import stream as Stream
 import string as String
 
 -- Senders
@@ -364,14 +410,17 @@ type Socket (e : HFunctor) (err : Type) =
 
 -- | What a handler answers its request with: a response, whole
 -- | (`Whole`); a head (std.http.server's, a status and headers), then a body
--- | sent a piece at a time (`Streamed`); or the connection taken for
--- | WebSocket, where the request is a handshake (`Upgraded`).  A
+-- | sent a piece at a time (`Streamed`), or pulled from a source, the
+-- | next piece once the one before is written (`Pulled`); or the
+-- | connection taken for WebSocket, where the request is a handshake
+-- | (`Upgraded`).  A
 -- | stream's headers give no length, `Transfer-Encoding` or `Connection`
 -- | of their own -- the server writes those -- but `Connection: close`,
 -- | which closes the connection after the stream.
 data Answer (e : HFunctor) (err : Type)
   = Whole Server.Response
   | Streamed Server.Head (Streaming e err)
+  | Pulled Server.Head (Stream.Source e Bytes Unit)
   | Upgraded (Socket e err)
 
 -- | How a handler answers its request: in whichever world has boc's
@@ -540,6 +589,86 @@ streamStep most way done Nothing (x, o) =
       done
       ({ x | gone = pure () }, o)
   else (x, o)
+
+-- (a handler's `gone`, what it throws let go of)
+goneWith : {e : HFunctor}
+         -> {err a : Type}
+         -> (Sender a -> Co (exception err <+> e) Unit)
+         -> Sender a
+         -> Co e Unit
+goneWith gone out = bind (attempt err (gone out)) (\o -> pure ())
+
+-- (where a stream's body comes from: sent by its handler, or pulled
+-- from a source)
+data Body (e : HFunctor) (err : Type)
+  = Pushed (Streaming e err)
+  | Drawn (Stream.Source e Bytes Unit)
+
+-- (a piece pulled, put in the outbox where its stream goes on, `more`
+-- done once it is written)
+drawnPiece : {e : HFunctor}
+           -> Way
+           -> Bytes
+           -> Co e Unit
+           -> (Exchange e, Outbox e)
+           -> (Exchange e, Outbox e)
+drawnPiece way b more (x, o) =
+  if not x.going || o.closed then (x, o)
+  else if Bytes.length b == 0 then (x, thenDo more o)
+  else ( { x | quiet = False }
+       , thenDo more (piece (if way.chunked then Wire.chunk b else b) o)
+       )
+
+-- (a source pulled: its next piece, by an act awaited, written, then
+-- the one after; at its end the stream finished)
+drawing : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> BOC.Cown (Exchange e)
+        -> BOC.Cown (Outbox e)
+        -> Way
+        -> Sender Bytes
+        -> Stream.Source e Bytes Unit
+        -> Co e Unit
+drawing ex outbox way out src = do
+  with step := BOC.await src do
+    case step of
+      Done u -> finish out
+      Next b more ->
+        exchanged
+          ex
+          outbox
+          (drawnPiece way b (drawing ex outbox way out more))
+
+-- (a stream's body begun, its head written: its handler's `opened`
+-- run, or its source's first piece pulled)
+bodyOpened : {e : HFunctor}
+           -> {err : Type}
+           -> {{bc : BOC.boc <: e}}
+           -> BOC.Cown (Exchange e)
+           -> BOC.Cown (Outbox e)
+           -> Way
+           -> Body e err
+           -> Sender Bytes
+           -> Co e (Either err Unit)
+bodyOpened ex outbox way (Pushed s) out = attempt err (s.opened out)
+bodyOpened ex outbox way (Drawn src) out =
+  bind (drawing ex outbox way out src) (\u -> pure (Right ()))
+
+-- (what is done where a stream's connection is gone before its end: its
+-- handler's `gone`; a source's rest is not pulled)
+bodyGone : {e : HFunctor}
+         -> {err : Type}
+         -> Body e err
+         -> Sender Bytes
+         -> Co e Unit
+bodyGone (Pushed s) out = goneWith s.gone out
+bodyGone (Drawn src) out = pure ()
+
+-- (what ends a stream where the server stops: a stream sent, its last
+-- chunk; one pulled, nothing, its body not all sent)
+haltOf : {e : HFunctor} -> {err : Type} -> Way -> Body e err -> Bytes
+haltOf way (Pushed s) = if way.chunked then b["0\r\n\r\n"] else Bytes.empty
+haltOf way (Drawn src) = Bytes.empty
 
 -- (a message as it is written: a frame)
 frameBytes : WebSocket.Message -> Bytes
@@ -1189,15 +1318,10 @@ dated date (Whole res) =
 dated date (Streamed h s) =
   if hasDate h.headers then Streamed h s
   else Streamed { h | headers = ("Date", date) :: h.headers } s
+dated date (Pulled h src) =
+  if hasDate h.headers then Pulled h src
+  else Pulled { h | headers = ("Date", date) :: h.headers } src
 dated date a = a
-
--- (a handler's `gone`, what it throws let go of)
-goneWith : {e : HFunctor}
-         -> {err a : Type}
-         -> (Sender a -> Co (exception err <+> e) Unit)
-         -> Sender a
-         -> Co e Unit
-goneWith gone out = bind (attempt err (gone out)) (\o -> pure ())
 
 mutual
   -- (more of the request read, `size` bytes at most, in `idle`
@@ -1491,7 +1615,22 @@ mutual
       r
       rest
       h
-      s
+      (Pushed s)
+      chunked
+      (x.stopping
+       || not chunked
+       || not (Wire.keptAlive r)
+       || Wire.connectionSays "close" h.headers)
+      (x, o)
+  answerOf cn ex r rest (Pulled h src) (x, o) =
+    let chunked = r.version == "HTTP/1.1"
+    in streamOf
+      cn
+      ex
+      r
+      rest
+      h
+      (Drawn src)
       chunked
       (x.stopping
        || not chunked
@@ -1514,7 +1653,7 @@ mutual
            -> Server.Request
            -> Bytes
            -> Server.Head
-           -> Streaming e err
+           -> Body e err
            -> Bool
            -> Bool
            -> (Exchange e, Outbox e)
@@ -1549,7 +1688,7 @@ mutual
               -> Connection e rg err
               -> BOC.Cown (Exchange e)
               -> Bytes
-              -> Streaming e err
+              -> Body e err
               -> Way
               -> Bool
               -> Bytes
@@ -1570,8 +1709,8 @@ mutual
                 b))
     in ( { x
          | going = True
-         , halt = Just (if way.chunked then b["0\r\n\r\n"] else Bytes.empty)
-         , gone = goneWith s.gone out
+         , halt = Just (haltOf way s)
+         , gone = bodyGone s out
          }
        , thenDo (opening cn ex way s out rest) (piece head o)
        )
@@ -1676,12 +1815,12 @@ mutual
           -> Connection e rg err
           -> BOC.Cown (Exchange e)
           -> Way
-          -> Streaming e err
+          -> Body e err
           -> Sender Bytes
           -> Bytes
           -> Co e Unit
   opening cn ex way s out rest = do
-    outcome <- attempt err (s.opened out)
+    outcome <- bodyOpened ex cn.outbox way s out
     case outcome of
       Left thrown -> closer cn
       Right u -> do

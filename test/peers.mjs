@@ -557,6 +557,18 @@ if (mode === "streams") {
     await Promise.race([h.ended, wait(5000)]);
     said("a stream, HEAD", JSON.stringify(h.text()));
   }
+  {
+    const c = await opened();
+    c.s.pause();
+    c.s.write("GET /pulled HTTP/1.1\r\nHost: x\r\n\r\n");
+    await wait(500);
+    c.s.resume();
+    await c.until((b) => b.toString("latin1").endsWith("0\r\n\r\n"), 20000);
+    const body = c.text();
+    c.s.write("GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await Promise.race([c.ended, wait(5000)]);
+    said("a body pulled, past what may be pending", `${body.slice(0, 12)}, ${(body.match(/x/g) || []).length} bytes, then ${c.text().slice(body.length).split("\r\n\r\n")[1]}`);
+  }
   // (two streams of events, each sent what is published; one closed by
   // its client, gone once; the other sent heartbeats while nothing is
   // published)
