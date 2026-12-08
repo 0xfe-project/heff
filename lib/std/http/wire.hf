@@ -66,8 +66,8 @@ import uint8 as UInt8
 headMost : Int
 headMost = 65536
 
--- | A body's most, its chunks' data counted where it is sent in chunks:
--- | 64 MiB.
+-- | A body's most, where `requestIn` is given no other, its chunks'
+-- | data counted where it is sent in chunks: 64 MiB.
 bodyMost : Int
 bodyMost = 67108864
 
@@ -193,14 +193,14 @@ parseHead peer text = headOfLines peer (String.split "\r\n" text)
 -- closed)
 data BodyIs = Length Int | Chunked | Refuse Int
 
-sized : Maybe Int -> BodyIs
-sized Nothing = Refuse 400
-sized (Just n) =
-  if n < 0 then Refuse 400 else if n > bodyMost then Refuse 413 else Length n
+sized : Int -> Maybe Int -> BodyIs
+sized most Nothing = Refuse 400
+sized most (Just n) =
+  if n < 0 then Refuse 400 else if n > most then Refuse 413 else Length n
 
-lengthOf : Maybe String -> BodyIs
-lengthOf Nothing = Length 0
-lengthOf (Just s) = sized (parseInt s)
+lengthOf : Int -> Maybe String -> BodyIs
+lengthOf most Nothing = Length 0
+lengthOf most (Just s) = sized most (parseInt s)
 
 isSome : {a : Type} -> Maybe a -> Bool
 isSome m = maybe False (\_ -> True) m
@@ -239,13 +239,13 @@ chunkedOnly r Chunked =
   else Chunked
 chunkedOnly r is = is
 
-bodyOf : Server.Request -> BodyIs
-bodyOf r =
+bodyOf : Int -> Server.Request -> BodyIs
+bodyOf most r =
   if not (r.version == "HTTP/1.1" || r.version == "HTTP/1.0")
   then Refuse (if String.startsWith "HTTP/" r.version then 505 else 400)
   else if isSome (Server.header "transfer-encoding" r)
   then chunkedOnly r (codingsOf (codings r.headers))
-  else lengthOf (Server.header "content-length" r)
+  else lengthOf most (Server.header "content-length" r)
 
 -- | Whether the client waits for `100 Continue` before it sends its
 -- | body: an HTTP/1.1 request that says `Expect: 100-continue`.
@@ -282,9 +282,10 @@ type Chunks =
   , taken : List Bytes
   , size : Int
   , trailer : Int
+  , most : Int
   }
 
--- | A body sent in chunks, nothing of it read yet.
+-- | A body sent in chunks, nothing of it read yet, `bodyMost` its most.
 chunks : Chunks
 chunks =
   { at = SizeLine
@@ -293,6 +294,7 @@ chunks =
   , taken = Nil
   , size = 0
   , trailer = 0
+  , most = bodyMost
   }
 
 -- | What a body sent in chunks comes to, a piece of it read: all read,
@@ -344,16 +346,17 @@ extensions l k = k >= Bytes.length l || extensionAfter l k
 
 -- (a chunk's size, its hexadecimal digits in `l` from `k` on, `digits`
 -- of them read, `n` so far: none where there is no digit, or what
--- follows them is not its extensions.  Past `bodyMost`, `bodyMost + 1`)
-chunkSize : Bytes -> Int -> Int -> Int -> Maybe Int
-chunkSize l k digits n =
+-- follows them is not its extensions.  Past `most`, `most + 1`)
+chunkSize : Int -> Bytes -> Int -> Int -> Int -> Maybe Int
+chunkSize most l k digits n =
   let d = hexAt l k
   in if d >= 0
   then chunkSize
+      most
       l
       (k + 1)
       (digits + 1)
-      (if n * 16 + d > bodyMost then bodyMost + 1 else n * 16 + d)
+      (if n * 16 + d > most then most + 1 else n * 16 + d)
   else if digits > 0 && extensions l k then Just n
   else Nothing
 
@@ -363,14 +366,14 @@ sizeRead : Chunks -> Maybe Int -> Int -> ChunkStep
 sizeRead st Nothing k = Stepped (ChunksRefused 400)
 sizeRead st (Just 0) k = StepOn { st | at = InTrailer } k
 sizeRead st (Just n) k =
-  if st.size + n > bodyMost then Stepped (ChunksRefused 413)
+  if st.size + n > st.most then Stepped (ChunksRefused 413)
   else StepOn { st | at = InChunk n, size = st.size + n } k
 
 -- (a line read, `l`, its CRLF not in it, and the piece read on from `k`:
 -- a chunk's size; the end after a chunk's data, which is empty; or a
 -- line of the trailer, let go of, or its end)
 lineRead : ChunkAt -> Chunks -> Bytes -> Int -> ChunkStep
-lineRead SizeLine st l k = sizeRead st (chunkSize l 0 0 0) k
+lineRead SizeLine st l k = sizeRead st (chunkSize st.most l 0 0 0) k
 lineRead ChunkEnd st l k =
   if Bytes.length l == 0 then StepOn { st | at = SizeLine } k
   else Stepped (ChunksRefused 400)
@@ -510,13 +513,17 @@ data Wanted
 
 -- (what a request whose head is read comes to: `buf` read of it, its
 -- body from `at` on)
-bodyIn : Server.Request -> Bytes -> Int -> BodyIs -> Either Wanted Got
-bodyIn r buf at (Refuse status) = Right (Refused status)
-bodyIn r buf at (Length n) =
+bodyIn : Int -> Server.Request -> Bytes -> Int -> BodyIs -> Either Wanted Got
+bodyIn most r buf at (Refuse status) = Right (Refused status)
+bodyIn most r buf at (Length n) =
   if Bytes.length buf < at + n then Left (MoreBody r (at + n))
   else Right (bodied r n (Just (Bytes.slice at (Bytes.length buf) buf)))
-bodyIn r buf at Chunked =
-  dechunkedIn r (feedChunks chunks (Bytes.slice at (Bytes.length buf) buf))
+bodyIn most r buf at Chunked =
+  dechunkedIn
+    r
+    (feedChunks
+       { chunks | most = most }
+       (Bytes.slice at (Bytes.length buf) buf))
   where
   dechunkedIn : Server.Request -> Dechunked -> Either Wanted Got
   dechunkedIn r (BodyRead body rest) = Right (Asked { r | body = body } rest)
@@ -539,7 +546,13 @@ wantedSaid (Right Ended) = "ended"
 -- | not all read yet, `Left`, what it wants (`Wanted`).  The head's end,
 -- | its blank line, is looked for from `from` on, by name (0, the start,
 -- | unless another is given): a reader that has looked through what
--- | came before, or knows where it is, says so.
+-- | came before, or knows where it is, says so.  A body longer than
+-- | `most` bytes, by name (`bodyMost`, unless another is given), is
+-- | refused `413`.
+-- | >>> wantedSaid (requestIn (most := 2) { host = "::1", port = 1 } b["POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"])
+-- | "refused, 413"
+-- | >>> wantedSaid (requestIn (most := 2) { host = "::1", port = 1 } b["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"])
+-- | "refused, 413"
 -- | >>> wantedSaid (requestIn { host = "::1", port = 1 } b["GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab"])
 -- | "body, 40"
 -- | >>> wantedSaid (requestIn { host = "::1", port = 1 } b["GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET"])
@@ -552,7 +565,11 @@ wantedSaid (Right Ended) = "ended"
 -- | "abc, then GET"
 -- | >>> List.map (\(h : String) -> wantedSaid (requestIn { host = "::1", port = 1 } (Bytes.fromString ("POST / HTTP/1.1\r\n" ^ h ^ "\r\n\r\n")))) ["Transfer-Encoding: gzip", "Transfer-Encoding: gzip, chunked", "Transfer-Encoding: chunked\r\nContent-Length: 0", "Transfer-Encoding: chunked, chunked", "Transfer-Encoding: Chunked\r\nTransfer-Encoding: gzip"]
 -- | ["refused, 501", "refused, 501", "refused, 400", "refused, 400", "refused, 501"]
-requestIn : {from : Int := 0} -> Net.Address -> Bytes -> Either Wanted Got
+requestIn : {from : Int := 0}
+          -> {most : Int := bodyMost}
+          -> Net.Address
+          -> Bytes
+          -> Either Wanted Got
 requestIn peer buf =
   let i = blankIn buf Bytes.empty from
   in if i < 0
@@ -560,7 +577,7 @@ requestIn peer buf =
         else Left (MoreHead (Bytes.length buf + 1)))
   else case parseHead peer (show (Bytes.slice 0 i buf)) of
     Nothing -> Right (Refused 400)
-    Just r -> bodyIn r buf (i + 4) (bodyOf r)
+    Just r -> bodyIn most r buf (i + 4) (bodyOf most r)
 
 -- Writing a response
 --------------------------------------------------------------------------------
