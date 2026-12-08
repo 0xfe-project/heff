@@ -73,8 +73,8 @@ larger a b = id $ (a `max` b) + 1
 
 ## The prelude's
 
-The prelude's operators, `+`, `==`, `&&`, `::`, `++`, `^`, `$` and the
-rest, and their fixities are on
+The prelude's operators, `+`, `==`, `&&`, `::`, `++`, `^`, `$`, `|>` and
+the rest, and their fixities are on
 [its page](b3d3406d-ad88-53c6-9782-2a0ffdccbffa).
 
 ## Operators are theories
