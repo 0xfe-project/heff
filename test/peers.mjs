@@ -14,7 +14,7 @@
 //                                   node:http, bytes written to sockets,
 //                                   curl, then /stop; says what each got,
 //                                   a line of JSON, `{ what, got }`
-//   node test/peers.mjs burst PORT M N
+//   node test/peers.mjs burst PORT M N [starved]
 //                                   a server's clients: M one after
 //                                   another, then N, their connections
 //                                   opened at once, a request each, then
@@ -291,7 +291,16 @@ if (mode === "burst") {
   for (let i = 0; i < before; i++) await got(`/before/${i}`);
   const all = await Promise.all(Array.from({ length: n }, (_, i) => got(`/${i}`)));
   const answered = all.filter((b, i) => b.startsWith("HTTP/1.1 200 ") && b.endsWith(`\r\n\r\n/${i}`)).length;
-  console.log(`answered ${answered} of ${n}`);
+  // (`starved`: the server out of descriptors in the burst, where the
+  // system resets a connection whose accept fails for want of one, so
+  // not every one is answered; what is held is that most are, and that
+  // each of twenty after the burst is)
+  if (process.argv[6] === "starved") {
+    let after = 0;
+    for (let i = 0; i < 20; i++) if ((await got(`/after/${i}`)).endsWith(`\r\n\r\n/after/${i}`)) after++;
+    console.log(`most answered: ${answered * 2 > n}`);
+    console.log(`answered after ${after} of 20`);
+  } else console.log(`answered ${answered} of ${n}`);
   await got("/stop");
 }
 

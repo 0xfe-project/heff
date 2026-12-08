@@ -8449,11 +8449,25 @@ HEFF_FN void heff_reactor_run(int64_t g, V k, V x) {
   if (r != HEFF_PENDING) heff_finished_put(g, r);
 }
 
+#ifndef _WIN32
+// (this thread's pipe made: where the program has no descriptor left
+// for it, tried again every 10 ms as others are closed, for 10 s)
+HEFF_FN int heff_wake_pipe(void) {
+  for (int tries = 0; tries < 1000; tries++) {
+    if (pipe(heff_wake_fds) == 0) return 0;
+    if (errno != EMFILE && errno != ENFILE) return -1;
+    struct timespec t = { 0, 10 * 1000 * 1000 };
+    nanosleep(&t, 0);
+  }
+  return -1;
+}
+#endif
+
 // (group `g` among those woken by this thread's pipe)
 HEFF_FN void heff_waker_add(int64_t g) {
 #ifndef _WIN32
   if (!heff_wake_made) {
-    if (pipe(heff_wake_fds) != 0) heff_fail("the reactor's pipe could not be made");
+    if (heff_wake_pipe() != 0) heff_fail("the reactor's pipe could not be made");
     for (int i = 0; i < 2; i++) {
       fcntl(heff_wake_fds[i], F_SETFL, fcntl(heff_wake_fds[i], F_GETFL) | O_NONBLOCK);
       fcntl(heff_wake_fds[i], F_SETFD, FD_CLOEXEC);
