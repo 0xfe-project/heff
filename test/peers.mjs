@@ -556,6 +556,10 @@ if (mode === "streams") {
     h.s.write("HEAD /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     await Promise.race([h.ended, wait(5000)]);
     said("a stream, HEAD", JSON.stringify(h.text()));
+    const g = await opened();
+    g.s.write("HEAD /changed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await Promise.race([g.ended, wait(5000)]);
+    said("an answer's head changed", JSON.stringify(g.text()));
   }
   {
     const c = await opened();

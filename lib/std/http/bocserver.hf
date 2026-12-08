@@ -238,6 +238,41 @@
 --          (Stream.source (pieces b 0)))
 -- ```
 --
+-- What is done around every request is a function around the handler,
+-- its request and its responder in hand: a request refused before the
+-- handler has it; and, the responder given on another that changes what
+-- it is given, every answer changed (`headChanged`, its status and
+-- headers; `statusOf`, its status).
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import exception
+-- import std.http.bocserver as BocServer
+-- import std.http.server as Server
+--
+-- -- | a head, any origin allowed to read it
+-- allowing : Server.Head -> Server.Head
+-- allowing h =
+--   { h | headers = ("Access-Control-Allow-Origin", "*") :: h.headers }
+--
+-- -- | `handle` behind a token: a request without it refused, `401`;
+-- -- | every answer to one with it, any origin allowed to read
+-- guarded : {e : HFunctor}
+--         -> {{bc : BOC.boc <: e}}
+--         -> String
+--         -> (Server.Request
+--             -> BocServer.Responder e Empty
+--             -> Co (exception Empty <+> e) Unit)
+--         -> Server.Request
+--         -> BocServer.Responder e Empty
+--         -> Co (exception Empty <+> e) Unit
+-- guarded token handle r respond =
+--   if Server.header "Authorization" r == Just ("Bearer " ^ token)
+--   then handle r (\a -> respond (BocServer.headChanged allowing a))
+--   else respond (Whole (Server.plain 401 "no token\n"))
+-- ```
+--
 -- A stream of server-sent events (its `Content-Type`
 -- `text/event-stream`, std.http.sse's `headers`) is sent a comment, `:`,
 -- after every `heartbeat` milliseconds of the client's silence where
@@ -312,6 +347,8 @@ module std.http.bocserver
   , failed
   , Responder
   , Answer(..)
+  , statusOf
+  , headChanged
   , Streaming
   , Socket
   , Sender
@@ -422,6 +459,27 @@ data Answer (e : HFunctor) (err : Type)
   | Streamed Server.Head (Streaming e err)
   | Pulled Server.Head (Stream.Source e Bytes Unit)
   | Upgraded (Socket e err)
+
+-- | An answer's status: its response's or its head's; a socket's, `101`.
+statusOf : {e : HFunctor} -> {err : Type} -> Answer e err -> Int
+statusOf (Whole res) = res.status
+statusOf (Streamed h s) = h.status
+statusOf (Pulled h src) = h.status
+statusOf (Upgraded s) = 101
+
+-- | An answer, its status and headers changed by `change`; a socket's
+-- | are the handshake's, and left.
+headChanged : {e : HFunctor}
+            -> {err : Type}
+            -> (Server.Head -> Server.Head)
+            -> Answer e err
+            -> Answer e err
+headChanged change (Whole res) =
+  let h = change { status = res.status, headers = res.headers }
+  in Whole { res | status = h.status, headers = h.headers }
+headChanged change (Streamed h s) = Streamed (change h) s
+headChanged change (Pulled h src) = Pulled (change h) src
+headChanged change (Upgraded s) = Upgraded s
 
 -- | How a handler answers its request: in whichever world has boc's
 -- | behaviours, its own or a later behaviour's.
@@ -1312,16 +1370,12 @@ dated : {e : HFunctor}
       -> String
       -> Answer e err
       -> Answer e err
-dated date (Whole res) =
-  if hasDate res.headers then Whole res
-  else Whole { res | headers = ("Date", date) :: res.headers }
-dated date (Streamed h s) =
-  if hasDate h.headers then Streamed h s
-  else Streamed { h | headers = ("Date", date) :: h.headers } s
-dated date (Pulled h src) =
-  if hasDate h.headers then Pulled h src
-  else Pulled { h | headers = ("Date", date) :: h.headers } src
-dated date a = a
+dated date a =
+  headChanged
+    (\h ->
+       if hasDate h.headers then h
+       else { h | headers = ("Date", date) :: h.headers })
+    a
 
 mutual
   -- (more of the request read, `size` bytes at most, in `idle`
