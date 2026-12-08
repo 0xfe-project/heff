@@ -47,12 +47,12 @@ import std.hashmap as HashMap
 -- | how many times each word appears
 counts : List String -> HashMap.HashMap String Int
 counts ws =
-  List.foldl (\m w -> HashMap.update m w 1 (\new old -> new + old)) HashMap.empty ws
+  List.foldl (\m w -> HashMap.update w 1 (\new old -> new + old) m) HashMap.empty ws
 
 -- | >>> timesSeen ["a", "b", "a"] "a"
 -- | 2
 timesSeen : List String -> String -> Int
-timesSeen ws w = HashMap.lookupOr (counts ws) w 0
+timesSeen ws w = HashMap.lookupOr w 0 (counts ws)
 ```
 
 ## Instances come with their module

@@ -16,7 +16,7 @@
 - Breaking: the prelude's `showInt` and `showFloat` are removed; use `show`.
 - Breaking: `Array.set`, `modify`, `swap` and `removeAt` return `Maybe (Array a)`, `Nothing` out of range. `array.unsafe` has the unchecked versions, which abandon with a message.
 - Breaking: `bytesSized`, `bitsSized`, `utf8Bytes`, `utf16Bytes`, `utf32Bytes`, `Period.addToDate` and `Period.addToTime` return `Maybe`. Unchecked versions are in `bytes.unsafe`, `bits.unsafe`, `rune.unsafe` and `std.period.unsafe`.
-- Breaking: one argument order across the library: subject first, function before it, needle before the list (`String.split s sep`, `List.take xs n`, `Regex.replaceAll r s template`).
+- Breaking: one argument order across the library: the subject last, after a function, a needle, a separator, a key or an index (`String.join sep strs`, `OrdMap.insert k v m`, `String.split sep s`, `List.take n xs`, `Regex.replaceAll r template s`).
 - `abandonWith why` abandons with a message, printed as `heff: why` when uncaught. Every abandoning precondition and primitive now says why (`bytesAt: index 9 out of range for length 2`).
 - boc, std.http.bocserver and std.http.broadcast are stable.
 - std.tzdb: `today`, `localNow`.

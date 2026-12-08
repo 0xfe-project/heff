@@ -89,7 +89,7 @@ textAsked _ = False
 -- (the todos, as text, a title a line; or as JSON)
 listing : Bool -> List Todo -> HTTP.Response
 listing True ts =
-  HTTP.plain 200 (String.join (List.map (\(t : Todo) -> t.title ^ "\n") ts) "")
+  HTTP.plain 200 (String.join "" (List.map (\(t : Todo) -> t.title ^ "\n") ts))
 listing False ts = HTTP.json 200 (JArray (List.map todoJson ts))
 
 -- | `GET /todos`: the todos, those of a `status` where one is asked for
@@ -125,7 +125,7 @@ joined todos out = do
   with ts := todos do
     ts :=
       { ts
-      | streams = OrdMap.insert ts.streams (BocServer.senderNumber out) out
+      | streams = OrdMap.insert (BocServer.senderNumber out) out ts.streams
       }
 
 -- (a stream gone, taken out)
@@ -137,7 +137,7 @@ left : {f : HFunctor}
 left todos out = do
   with ts := todos do
     ts :=
-      { ts | streams = OrdMap.delete ts.streams (BocServer.senderNumber out) }
+      { ts | streams = OrdMap.delete (BocServer.senderNumber out) ts.streams }
 
 -- | `GET /events`: a stream of events, kept with the todos until it is
 -- | gone
@@ -364,7 +364,7 @@ answered : {e : HFunctor}
          -> Co e Unit
 answered ts polls = do
   for a in polls do
-    a.respond (Whole (listing False (List.drop ts.list a.captured)))
+    a.respond (Whole (listing False (List.drop a.captured ts.list)))
 
 -- | `GET /todos?after=N`: the todos after the `N`th, once there are some
 later : {e : HFunctor}
@@ -521,7 +521,7 @@ main = do
           (served router)
       listenedOr r
     Left conflicts ->
-      printErr ("web: " ^ String.join (List.map show conflicts) "; ")
+      printErr ("web: " ^ String.join "; " (List.map show conflicts))
 ```
 
 `Router.serving` finds the board's routes, and compiles them, once, into
