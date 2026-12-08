@@ -237,10 +237,15 @@
 -- in each piece only as it is read, with the three bytes before it, and
 -- the head is parsed once, when all of it is read.
 --
--- The server stops where a connection cannot be accepted: the listener
--- closed (`Net.closeListener`, as above on a signal), or the program
--- out of descriptors (`EMFILE`).  Then each connection with no exchange
--- -- waiting for a request -- is closed at once; a stream is ended (its
+-- The server stops where its listener is closed (`Net.closeListener`, as
+-- above on a signal).  An accept that fails otherwise -- the program out
+-- of descriptors (`EMFILE`), its client gone before it was accepted -- is
+-- tried again a tenth of a second later, the connections open served
+-- meanwhile.  No more than `connections` are open at once, where one is
+-- given, by name (0, unless another is given, for no limit): one
+-- accepted past that is closed at once.  Once the server stops, each
+-- connection with no exchange -- waiting for a request -- is closed at
+-- once; a stream is ended (its
 -- last chunk), a socket closed (`1001`), each once what was sent on it
 -- is written, `gone` called; the others are closed once the request in
 -- hand is answered.  Once the last is closed, nothing of the server is
@@ -414,20 +419,22 @@ type Inbox (e : HFunctor) =
   }
 
 -- (the server's cown: how each connection open is stopped, by its
--- number; and the next number)
+-- number; how many are open; and the next number)
 type Served (e : HFunctor) =
-  { open : OrdMap.OrdMap Int (Co e Unit), next : Int }
+  { open : OrdMap.OrdMap Int (Co e Unit), count : Int, next : Int }
 
 -- (what every behaviour of the server knows: the time limits, a
 -- silence's and a head's, the most bytes a connection may have pending,
--- a heartbeat's and a ping's time, the server's cown, and the handler,
--- of the server's world, which may throw an `err`)
+-- a heartbeat's and a ping's time, the most connections open at once,
+-- the server's cown, and the handler, of the server's world, which may
+-- throw an `err`)
 type Serving (e : HFunctor) (err : Type) =
   { idle : Int
   , headerWithin : Int
   , most : Int
   , heartbeat : Int
   , ping : Int
+  , connections : Int
   , served : BOC.Cown (Served e)
   , handler :
         Server.Request
@@ -856,7 +863,7 @@ closing : {e : HFunctor}
 closing cn = do
   with sv := cn.server.served
        _ := BOC.await (Net.close cn.socket) do
-    sv := { sv | open = OrdMap.delete cn.number sv.open }
+    sv := { sv | open = OrdMap.delete cn.number sv.open, count = sv.count - 1 }
 
 -- (the handler's `gone` of the exchange in hand, where it goes on)
 goneOf : {e : HFunctor}
@@ -1769,6 +1776,21 @@ stoppedAll ((n, stop) :: rest) = bind stop (\u -> stoppedAll rest)
 -- (the listener's next connection accepted, given its cowns, its writer
 -- waiting and its first request read; then the one after it; where none
 -- is accepted, the server stopped)
+-- | How long the server waits, in milliseconds, before it accepts again
+-- | after an accept failed for want of something the system may have
+-- | again: a tenth of a second.
+acceptAgain : Int
+acceptAgain = 100
+
+-- (whether an accept that failed so is waited out and tried again: the
+-- program or the system out of descriptors or of memory, or the client
+-- gone before it was accepted.  Any other is the listener's end)
+waitedOut : Net.NetError -> Bool
+waitedOut err =
+  List.any
+    (\name -> name == err.name)
+    ["EMFILE", "ENFILE", "ENOBUFS", "ENOMEM", "ECONNABORTED", "EINTR", "EPROTO"]
+
 accepting : {e : HFunctor}
           -> {rg err : Type}
           -> {{bc : BOC.boc <: e}}
@@ -1781,49 +1803,62 @@ accepting sg l = do
   with sv := sg.served
        c := BOC.await (acceptedFrom l) do
     case c of
-      Right (Just (sock, peer)) -> do
-        inbox <-
-          BOC.newCown
-            ({ closed = False
-             , stopping = False
-             , exchange = Nothing
-             , kept = Bytes.empty
-             } :
-               Inbox e)
-        outbox <-
-          BOC.newCown
-            ({ queue = Nil
-             , pending = 0
-             , busy = False
-             , over = False
-             , closed = False
-             } :
-               Outbox e)
-        let cn : Connection e rg err =
-          { server = sg
-          , socket = sock
-          , number = sv.next
-          , peer = peer
-          , inbox = inbox
-          , outbox = outbox
-          }
-        sv :=
-          { sv
-          | open = OrdMap.insert sv.next (stopping cn) sv.open
-          , next = sv.next + 1
-          }
-        writing cn
-        reading cn Wire.readSize (begun sg.headerWithin)
-        accepting sg l
+      Right (Just (sock, peer)) ->
+        if sg.connections > 0 && sv.count >= sg.connections
+        then do
+          with _ := BOC.await (Net.close sock) do
+            pure ()
+          accepting sg l
+        else do
+          inbox <-
+            BOC.newCown
+              ({ closed = False
+               , stopping = False
+               , exchange = Nothing
+               , kept = Bytes.empty
+               } :
+                 Inbox e)
+          outbox <-
+            BOC.newCown
+              ({ queue = Nil
+               , pending = 0
+               , busy = False
+               , over = False
+               , closed = False
+               } :
+                 Outbox e)
+          let cn : Connection e rg err =
+            { server = sg
+            , socket = sock
+            , number = sv.next
+            , peer = peer
+            , inbox = inbox
+            , outbox = outbox
+            }
+          sv :=
+            { sv
+            | open = OrdMap.insert sv.next (stopping cn) sv.open
+            , count = sv.count + 1
+            , next = sv.next + 1
+            }
+          writing cn
+          reading cn Wire.readSize (begun sg.headerWithin)
+          accepting sg l
       Right Nothing -> accepting sg l
-      Left err -> stoppedAll (OrdMap.toList sv.open)
+      Left err ->
+        if waitedOut err
+        then do
+          with _ :=
+                 BOC.await (Time.sleep (Duration.milliseconds acceptAgain)) do
+            accepting sg l
+        else stoppedAll (OrdMap.toList sv.open)
 
 -- | The listener's connections served, each request given to `handle`
 -- | with a responder, every wait an act awaited -- so as many
 -- | connections are served at once as come, none holding a thread while
 -- | it waits.  Comes back at once, the server running in behaviours of
--- | its own, until a connection cannot be accepted (the listener closed,
--- | `EMFILE`): then the connections waiting for a request are closed,
+-- | its own, until its listener is closed: then the connections waiting
+-- | for a request are closed,
 -- | streams ended and sockets closed, and the others once the request
 -- | in hand is answered.  A client that sends nothing for `idle`
 -- | milliseconds, or takes nothing written in that time, is closed; so
@@ -1832,7 +1867,8 @@ accepting sg l = do
 -- | response before it.  A connection with more than `pending` bytes
 -- | sent and not yet written is closed.  A stream of events is sent a
 -- | comment after `heartbeat` milliseconds of silence; a socket, a
--- | ping after `ping`.  The handler, of the server's world, may throw
+-- | ping after `ping`.  No more than `connections` are open at once,
+-- | where it is not 0.  The handler, of the server's world, may throw
 -- | an `err`: that connection is closed at once, unanswered, and what
 -- | was thrown let go of.
 serve : {e : HFunctor}
@@ -1842,6 +1878,7 @@ serve : {e : HFunctor}
       -> {pending : Int := 1048576}
       -> {heartbeat : Int := 15000}
       -> {ping : Int := 30000}
+      -> {connections : Int := 0}
       -> (err : Type)
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
@@ -1853,13 +1890,15 @@ serve : {e : HFunctor}
             -> Co (exception err <+> e) Unit)
       -> Co e Unit
 serve err l handle = do
-  served <- BOC.newCown ({ open = OrdMap.empty, next = 0 } : Served e)
+  served <-
+    BOC.newCown ({ open = OrdMap.empty, count = 0, next = 0 } : Served e)
   accepting
       { idle = idle
       , headerWithin = headerWithin
       , most = pending
       , heartbeat = heartbeat
       , ping = ping
+      , connections = connections
       , served = served
       , handler = handle
       }

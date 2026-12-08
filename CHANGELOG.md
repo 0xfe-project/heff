@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.http.bocserver: an accept that fails for want of a descriptor (`EMFILE`), or for its client gone, is tried again a tenth of a second later; the server stops where its listener is closed, no longer at any failed accept. `serve (connections := n)` closes a connection accepted past `n` open at once.
 - Breaking: std.http is the client alone (`send`, `get`, `stream`). What a handler reads and answers with is std.http.server (`import std.http.server as Server`): `Request` (was `ServerRequest`), `header` (was `requestHeader`), `Response`, `Head`, `segments`, `query`, `queryAll`, `queries`, `form`, `formValue`, `plain`, `json`, `html`, `redirect`, `notAllowed`. What a server reads and writes a connection by is std.http.wire: `requestIn`, `parseHead`, `feedChunks`, `responseBytes`, `streamedHead`, `takeoverHead`, `chunk`, `reason`, `keptAlive` and the limits.
 - std.hashtable exports std.hashmap's `Hash` instances: a table of strings or integers needs no `import std.hashmap`.
 - Breaking: string operations live in `string` (`import string as String`): `length`, `slice`, `byteAt`, `runes`, `indexOf`, `split`, `join` (was `joinWith`), `trim` and the rest. The prelude keeps `^`, comparison, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`.
