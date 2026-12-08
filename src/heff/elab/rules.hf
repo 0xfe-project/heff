@@ -3343,55 +3343,93 @@ fieldTyOfOpaque len a v x = case Value.projTyMaybe a (Value.atRecordTy v a) x of
       fieldTyApart len level capture fieldTypes x
     _ -> Nothing
 
+shapeNotInHand : Params.Span -> String -> Elab (Memoed.El, Value.Ty)
+shapeNotInHand sp x =
+  failWith
+    sp
+    32
+    ("the record's shape is not in hand here for `."
+     ^ x
+     ^ "`: annotate the binder, `\\(x : T) -> ...`, or give the implicit argument, `(a := T)`")
+
+projectedOr : (ElabEnv -> Memoed.El -> Value.Ty -> Elab (Memoed.El, Value.Ty))
+            -> ElabEnv
+            -> Params.Span
+            -> String
+            -> (Memoed.El, Value.Ty)
+            -> Elab (Memoed.El, Value.Ty)
+projectedOr stuck e sp x (eprojectee, a0) = do
+  a <- Meta.forceT a0
+  case Value.behavior a of
+    LikeRecord level capture fieldTypes ->
+      if not (Dict.contains fieldTypes x)
+      then do
+        mc <- gets (\c -> c.metas)
+        failWith sp 7 (printing e mc "no such field \(x) in type \(a)")
+      else case Value.projTyMaybe a (Memoed.valueOf eprojectee) x of
+        Just fieldTy -> do
+          recordName e a x sp fieldTy
+          pure (Memoed.proj eprojectee x, fieldTy)
+        Nothing -> case fieldTyOfOpaque
+            e.scope.len
+            a
+            (Memoed.valueOf eprojectee)
+            x of
+          Just fieldTy -> do
+            recordName e a x sp fieldTy
+            pure (Memoed.projAt eprojectee x fieldTy, fieldTy)
+          Nothing ->
+            failWith
+              sp
+              32
+              ("the type of `."
+               ^ x
+               ^ "` depends on the fields before it, and what this record's are is not known here")
+    NoRules -> do
+      blocked <- Meta.blockedTy a
+      if blocked then errorOf
+      else if Unify.isFlexTy a then stuck e eprojectee a
+      else shapeNotInHand sp x
+    _ -> do
+      blocked <- Meta.blockedTy a
+      if blocked then errorOf
+      else failWith
+          sp
+          6
+          "tried to project from a value that was not of a record type"
+
+projectedNow : ElabEnv
+             -> Params.Span
+             -> String
+             -> (Memoed.El, Value.Ty)
+             -> Elab (Memoed.El, Value.Ty)
+projectedNow e sp x given =
+  projectedOr (\e2 eprojectee a -> shapeNotInHand sp x) e sp x given
+
+projectedLater : Params.Span
+               -> String
+               -> ElabEnv
+               -> Memoed.El
+               -> Value.Ty
+               -> Elab (Memoed.El, Value.Ty)
+projectedLater sp x e eprojectee a = do
+  t <- freshMeta e.scope.len e.scope.locals (VU (universeOf a)) "projection" sp
+  hole <-
+    delayChkOn
+      e
+      sp
+      "projection"
+      (apply sp (MkSyn (\e2 -> projectedNow e2 sp x (eprojectee, a))))
+      a
+      (Value.decodeN t.val)
+  pure (hole, Value.decodeN t.val)
+
 recordElim : Params.Span -> Syn -> String -> Syn
 recordElim sp projectee x =
   MkSyn (\e -> do
     pp <- runSyn projectee e
     given <- insertImplicits e sp (fst pp) (snd pp)
-    case given of
-      (eprojectee, a0) -> do
-        a <- Meta.forceT a0
-        case Value.behavior a of
-          LikeRecord level capture fieldTypes ->
-            if not (Dict.contains fieldTypes x)
-            then do
-              mc <- gets (\c -> c.metas)
-              failWith sp 7 (printing e mc "no such field \(x) in type \(a)")
-            else case Value.projTyMaybe a (Memoed.valueOf eprojectee) x of
-              Just fieldTy -> do
-                recordName e a x sp fieldTy
-                pure (Memoed.proj eprojectee x, fieldTy)
-              Nothing -> case fieldTyOfOpaque
-                  e.scope.len
-                  a
-                  (Memoed.valueOf eprojectee)
-                  x of
-                Just fieldTy -> do
-                  recordName e a x sp fieldTy
-                  pure (Memoed.projAt eprojectee x fieldTy, fieldTy)
-                Nothing ->
-                  failWith
-                    sp
-                    32
-                    ("the type of `."
-                     ^ x
-                     ^ "` depends on the fields before it, and what this record's are is not known here")
-          NoRules -> do
-            blocked <- Meta.blockedTy a
-            if blocked then errorOf
-            else failWith
-                sp
-                32
-                ("the record's shape is not in hand here for `."
-                 ^ x
-                 ^ "`: annotate the binder, `\\(x : T) -> ...`, or give the implicit argument, `(a := T)`")
-          _ -> do
-            blocked <- Meta.blockedTy a
-            if blocked then errorOf
-            else failWith
-                sp
-                6
-                "tried to project from a value that was not of a record type")
+    projectedOr (projectedLater sp x) e sp x given)
 
 recordSpec : Params.Span -> Syn -> String -> Chk -> Syn
 recordSpec sp s x c =
