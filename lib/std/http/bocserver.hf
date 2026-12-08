@@ -13,8 +13,8 @@
 -- import boc as BOC
 -- import co
 -- import exception
--- import std.http as HTTP
 -- import std.http.bocserver as BocServer
+-- import std.http.server as Server
 -- import std.net as Net
 -- import std.signal as Signal
 -- import std.time as Time
@@ -23,10 +23,10 @@
 -- -- | each request answered at once
 -- hello : {e : HFunctor}
 --       -> {{bc : BOC.boc <: e}}
---       -> HTTP.ServerRequest
+--       -> Server.Request
 --       -> BocServer.Responder e Empty
 --       -> Co (exception Empty <+> e) Unit
--- hello r respond = respond (Whole (HTTP.plain 200 ("hello, " ^ r.target ^ "\n")))
+-- hello r respond = respond (Whole (Server.plain 200 ("hello, " ^ r.target ^ "\n")))
 --
 -- -- | the listener served until SIGTERM or Ctrl-C: then closed, the
 -- -- | requests in hand answered, and every connection closed
@@ -115,8 +115,8 @@
 -- import bytes as Bytes
 -- import co
 -- import exception
--- import std.http as HTTP
 -- import std.http.bocserver as BocServer
+-- import std.http.server as Server
 -- import std.http.sse as SSE
 -- import std.http.websocket as WebSocket
 -- import std.ordmap as OrdMap
@@ -153,7 +153,7 @@
 -- chat : {e : HFunctor}
 --      -> {{bc : BOC.boc <: e}}
 --      -> Hub
---      -> HTTP.ServerRequest
+--      -> Server.Request
 --      -> BocServer.Responder e Empty
 --      -> Co (exception Empty <+> e) Unit
 -- chat hub r respond =
@@ -166,7 +166,7 @@
 --   then do
 --     with h := hub do
 --       told (SSE.event [Data (Bytes.asString r.body)]) (OrdMap.toList h)
---     respond (Whole (HTTP.plain 200 "said\n"))
+--     respond (Whole (Server.plain 200 "said\n"))
 --   else if r.target == "/echo"
 --   then respond
 --       (Upgraded
@@ -174,7 +174,7 @@
 --          , received = \out m -> BocServer.send out m
 --          , gone = \out -> pure ()
 --          })
---   else respond (Whole (HTTP.plain 404 "no such page\n"))
+--   else respond (Whole (Server.plain 404 "no such page\n"))
 -- ```
 --
 -- Once the client is gone -- a write failed, its end read, its
@@ -216,10 +216,10 @@
 -- `received` and `gone` run in the server's world, as the handler does:
 -- one that throws an `err` closes its connection.
 --
--- Requests are read as std.http reads them, by its `requestIn`, a piece
+-- Requests are read as std.http.wire reads them, by its `requestIn`, a piece
 -- at a time, each piece an act: a body by `Content-Length`, or sent in
 -- chunks, each piece read undone as it comes, a `100 Continue` written
--- where the client waits for one, a request refused as std.http refuses
+-- where the client waits for one, a request refused as std.http.wire refuses
 -- it (`400`, `413`, `431`, `501`, `505`), what the client still sends
 -- then read, up to a mebibyte, and let go of before its connection is
 -- closed.  Requests sent one after another on a connection without
@@ -272,8 +272,10 @@ import co
 import exception
 import std.duration as Duration
 import std.http as HTTP
+import std.http.server as Server
 import std.http.sse as SSE
 import std.http.websocket as WebSocket
+import std.http.wire as Wire
 import std.net as Net
 import std.ordmap as OrdMap
 import std.time as Time
@@ -352,15 +354,15 @@ type Socket (e : HFunctor) (err : Type) =
   }
 
 -- | What a handler answers its request with: a response, whole
--- | (`Whole`); a head (std.http's, a status and headers), then a body
+-- | (`Whole`); a head (std.http.server's, a status and headers), then a body
 -- | sent a piece at a time (`Streamed`); or the connection taken for
 -- | WebSocket, where the request is a handshake (`Upgraded`).  A
 -- | stream's headers give no length, `Transfer-Encoding` or `Connection`
 -- | of their own -- the server writes those -- but `Connection: close`,
 -- | which closes the connection after the stream.
 data Answer (e : HFunctor) (err : Type)
-  = Whole HTTP.Response
-  | Streamed HTTP.Head (Streaming e err)
+  = Whole Server.Response
+  | Streamed Server.Head (Streaming e err)
   | Upgraded (Socket e err)
 
 -- | How a handler answers its request: in whichever world has boc's
@@ -428,7 +430,7 @@ type Serving (e : HFunctor) (err : Type) =
   , ping : Int
   , served : BOC.Cown (Served e)
   , handler :
-        HTTP.ServerRequest
+        Server.Request
         -> Responder e err
         -> Co (exception err <+> e) Unit
   }
@@ -517,7 +519,7 @@ streamStep : {e : HFunctor}
            -> (Exchange e, Outbox e)
 streamStep most way done (Just b) p =
   if Bytes.length b == 0 then p
-  else sent most (if way.chunked then HTTP.chunk b else b) p
+  else sent most (if way.chunked then Wire.chunk b else b) p
 streamStep most way done Nothing (x, o) =
   if x.going
   then ended
@@ -617,7 +619,7 @@ isEventStream (n, v) =
 beatOf : Int -> Bool -> List (String, String) -> Bytes
 beatOf heartbeat chunked headers =
   if heartbeat > 0 && List.any isEventStream headers
-  then (if chunked then HTTP.chunk (SSE.event [Comment ""])
+  then (if chunked then Wire.chunk (SSE.event [Comment ""])
         else SSE.event [Comment ""])
   else Bytes.empty
 
@@ -630,8 +632,8 @@ beatOf heartbeat chunked headers =
 -- its head, its body sent in chunks, read so far)
 data Part
   = InHead Bytes
-  | InBody HTTP.ServerRequest Int
-  | InChunks HTTP.ServerRequest HTTP.Chunks
+  | InBody Server.Request Int
+  | InChunks Server.Request Wire.Chunks
 
 -- (when the head being read is to be read by, on the monotonic clock,
 -- in milliseconds: at no time -- a body is read, or there is no limit
@@ -672,7 +674,7 @@ unread _ got = False
 -- `readSize`, whichever is more)
 sizeFor : Progress -> Int
 sizeFor pg =
-  if pg.want - pg.got > HTTP.readSize then pg.want - pg.got else HTTP.readSize
+  if pg.want - pg.got > Wire.readSize then pg.want - pg.got else Wire.readSize
 
 -- (whether a read or a write failed for its time limit)
 isTimeout : Net.NetError -> Bool
@@ -685,16 +687,16 @@ leftOf parts = Bytes.concat (List.reverse parts)
 
 -- (whether the client waits for `100 Continue` before it sends the body
 -- of the request whose head is read)
-expectsOf : HTTP.Wanted -> Bool
+expectsOf : Wire.Wanted -> Bool
 expectsOf (MoreHead want) = False
-expectsOf (MoreBody r want) = HTTP.expects r
-expectsOf (MoreChunks r ch) = HTTP.expects r
+expectsOf (MoreBody r want) = Wire.expects r
+expectsOf (MoreChunks r ch) = Wire.expects r
 
 -- (what is read of a request, the head read, `buf` all that is read of
 -- it, the head's blank line at `i`, as what the request still wants
 -- says: so many bytes in all, its body from `i + 4` on; or its body's
 -- chunks, which hold what is read of them)
-wanting : Progress -> Bytes -> Int -> HTTP.Wanted -> Progress
+wanting : Progress -> Bytes -> Int -> Wire.Wanted -> Progress
 wanting pg buf i (MoreHead want) =
   { pg
   | parts = [buf]
@@ -805,9 +807,9 @@ drained : {e : HFunctor}
         -> Int
         -> Co e Unit
 drained idle c got =
-  if got >= HTTP.drainMost then pure ()
+  if got >= Wire.drainMost then pure ()
   else do
-    r <- Net.read (timeout := idle) c HTTP.readSize
+    r <- Net.read (timeout := idle) c Wire.readSize
     case r of
       Right b ->
         if Bytes.length b == 0 then pure ()
@@ -830,10 +832,10 @@ refused idle c status = do
     Net.write
       (timeout := idle)
       c
-      (HTTP.responseBytes
+      (Wire.responseBytes
          "close"
          True
-         (HTTP.plain status (HTTP.reason status ^ "\n")))
+         (Server.plain status (Wire.reason status ^ "\n")))
   case r of
     Right u -> do
       _ <- Net.shutdown c
@@ -1083,7 +1085,7 @@ mutual
     with i := cn.inbox
          got :=
              BOC.await
-               (Net.read (timeout := cn.server.ping) cn.socket HTTP.readSize) do
+               (Net.read (timeout := cn.server.ping) cn.socket Wire.readSize) do
       if i.closed then pure () else socketCame cn ex s fr pinged got
 
   -- (what a read of a socket came to: its frames' messages heard, and
@@ -1226,7 +1228,7 @@ mutual
   took cn i pg (InHead tail) b = looked cn i pg tail b
   took cn i pg (InBody r at) b =
     advanced cn i { pg | parts = b :: pg.parts, got = pg.got + Bytes.length b }
-  took cn i pg (InChunks r ch) b = dechunked cn i pg r (HTTP.feedChunks ch b)
+  took cn i pg (InChunks r ch) b = dechunked cn i pg r (Wire.feedChunks ch b)
 
   -- (what a piece of a body sent in chunks came to: the request, all
   -- read, handed to the handler; more read; or the request refused)
@@ -1238,13 +1240,13 @@ mutual
             -> Connection e rg err
             -> Inbox e
             -> Progress
-            -> HTTP.ServerRequest
-            -> HTTP.Dechunked
+            -> Server.Request
+            -> Wire.Dechunked
             -> Co e (Inbox e)
   dechunked cn i pg r (BodyRead body rest) =
     answered cn i (Asked { r | body = body } rest)
   dechunked cn i pg r (ChunksToCome ch) = do
-    reading cn HTTP.readSize { pg | part = InChunks r ch }
+    reading cn Wire.readSize { pg | part = InChunks r ch }
     pure i
   dechunked cn i pg r (ChunksRefused status) = answered cn i (Refused status)
 
@@ -1263,18 +1265,18 @@ mutual
          -> Bytes
          -> Co e (Inbox e)
   looked cn i pg tail b = do
-    let at = HTTP.blankIn tail b 0
+    let at = Wire.blankIn tail b 0
     let read = { pg | parts = b :: pg.parts, got = pg.got + Bytes.length b }
     if at >= 0 then headed cn i read (pg.got - Bytes.length tail + at)
-    else if read.got > HTTP.headMost
+    else if read.got > Wire.headMost
     then do
       refusing cn 431
       pure i
     else do
       reading
           cn
-          HTTP.headPiece
-          { read | want = read.got + 1, part = InHead (HTTP.lastThree tail b) }
+          Wire.headPiece
+          { read | want = read.got + 1, part = InHead (Wire.lastThree tail b) }
       pure i
 
   -- (the head read, its blank line at `at` of what is read: parsed, and
@@ -1292,7 +1294,7 @@ mutual
          -> Co e (Inbox e)
   headed cn i pg at = do
     let buf = leftOf pg.parts
-    case HTTP.requestIn (from := at) cn.peer buf of
+    case Wire.requestIn (from := at) cn.peer buf of
       Left wanted -> do
         let more = wanting pg buf at wanted
         if expectsOf wanted && not pg.continued
@@ -1355,7 +1357,7 @@ mutual
            -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> Inbox e
-           -> HTTP.Got
+           -> Wire.Got
            -> Co e (Inbox e)
   answered cn i (Asked r rest) = handed cn i r rest i.exchange
   answered cn i (Refused status) = do
@@ -1374,7 +1376,7 @@ mutual
          -> {{clock : Time.time <: e}}
          -> Connection e rg err
          -> Inbox e
-         -> HTTP.ServerRequest
+         -> Server.Request
          -> Bytes
          -> Maybe (BOC.Cown (Exchange e))
          -> Co e (Inbox e)
@@ -1402,7 +1404,7 @@ mutual
             -> {{clock : Time.time <: e}}
             -> Connection e rg err
             -> BOC.Cown (Exchange e)
-            -> HTTP.ServerRequest
+            -> Server.Request
             -> Bytes
             -> Answer e err
             -> (Exchange e, Outbox e)
@@ -1422,7 +1424,7 @@ mutual
            -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
-           -> HTTP.ServerRequest
+           -> Server.Request
            -> Bytes
            -> Answer e err
            -> (Exchange e, Outbox e)
@@ -1430,14 +1432,14 @@ mutual
   answerOf cn ex r rest (Whole res) (x, o) =
     let close =
       x.stopping
-      || not (HTTP.keptAlive r)
-      || HTTP.connectionSays "close" res.headers
+      || not (Wire.keptAlive r)
+      || Wire.connectionSays "close" res.headers
     in ( x
        , thenDo
          (afterAnswer cn close True rest)
          (piece
-            (HTTP.responseBytes
-               (HTTP.connectionWord r close)
+            (Wire.responseBytes
+               (Wire.connectionWord r close)
                (not (r.method == "HEAD"))
                res)
             o)
@@ -1454,8 +1456,8 @@ mutual
       chunked
       (x.stopping
        || not chunked
-       || not (HTTP.keptAlive r)
-       || HTTP.connectionSays "close" h.headers)
+       || not (Wire.keptAlive r)
+       || Wire.connectionSays "close" h.headers)
       (x, o)
   answerOf cn ex r rest (Upgraded s) p =
     upgraded cn ex r rest s (WebSocket.handshake r) p
@@ -1470,9 +1472,9 @@ mutual
            -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
-           -> HTTP.ServerRequest
+           -> Server.Request
            -> Bytes
-           -> HTTP.Head
+           -> Server.Head
            -> Streaming e err
            -> Bool
            -> Bool
@@ -1480,11 +1482,11 @@ mutual
            -> (Exchange e, Outbox e)
   streamOf cn ex r rest h s chunked close (x, o) =
     let head =
-      HTTP.streamedHead
-        (HTTP.connectionWord r close)
-        (chunked && not (HTTP.bodiless h.status))
+      Wire.streamedHead
+        (Wire.connectionWord r close)
+        (chunked && not (Wire.bodiless h.status))
         h
-    in if HTTP.bodiless h.status || r.method == "HEAD"
+    in if Wire.bodiless h.status || r.method == "HEAD"
     then (x, thenDo (afterAnswer cn close True rest) (piece head o))
     else streamBegun
         cn
@@ -1544,7 +1546,7 @@ mutual
            -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
-           -> HTTP.ServerRequest
+           -> Server.Request
            -> Bytes
            -> Socket e err
            -> WebSocket.Handshake
@@ -1560,7 +1562,7 @@ mutual
     , thenDo
       (socketOpening cn ex s rest)
       (piece
-         (HTTP.takeoverHead
+         (Wire.takeoverHead
             { status = 101, headers = WebSocket.upgradeHeaders key })
          o)
     )
@@ -1620,7 +1622,7 @@ mutual
           rest
     else if again
     then do
-      reading cn HTTP.readSize (begun cn.server.headerWithin)
+      reading cn Wire.readSize (begun cn.server.headerWithin)
       pure i
     else pure i
 
@@ -1672,7 +1674,7 @@ mutual
             -> Co e Unit
   listening cn ex ms beat = do
     with i := cn.inbox
-         got := BOC.await (Net.read (timeout := ms) cn.socket HTTP.headPiece) do
+         got := BOC.await (Net.read (timeout := ms) cn.socket Wire.headPiece) do
       i := (<- listened cn ex ms beat i i.exchange got)
 
   -- (what a read of a stream's connection came to: the stream still in
@@ -1721,7 +1723,7 @@ mutual
     if i.closed then pure i
     else if isTimeout why
     then do
-      reading cn HTTP.readSize (begun cn.server.headerWithin)
+      reading cn Wire.readSize (begun cn.server.headerWithin)
       pure i
     else do
       closer cn
@@ -1811,7 +1813,7 @@ accepting sg l = do
           , next = sv.next + 1
           }
         writing cn
-        reading cn HTTP.readSize (begun sg.headerWithin)
+        reading cn Wire.readSize (begun sg.headerWithin)
         accepting sg l
       Right Nothing -> accepting sg l
       Left err -> stoppedAll (OrdMap.toList sv.open)
@@ -1846,7 +1848,7 @@ serve : {e : HFunctor}
       -> {{clock : Time.time <: e}}
       -> With rg Net.TcpListener
       -> (handle :
-            HTTP.ServerRequest
+            Server.Request
             -> Responder e err
             -> Co (exception err <+> e) Unit)
       -> Co e Unit

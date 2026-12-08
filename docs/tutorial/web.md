@@ -32,6 +32,7 @@ import json as JSON
 import std.http as HTTP
 import std.http.bocserver as BocServer
 import std.http.router as Router
+import std.http.server as Server
 import std.http.sse as SSE
 import std.io
 import std.net as Net
@@ -87,30 +88,34 @@ textAsked (Just "text/plain") = True
 textAsked _ = False
 
 -- (the todos, as text, a title a line; or as JSON)
-listing : Bool -> List Todo -> HTTP.Response
+listing : Bool -> List Todo -> Server.Response
 listing True ts =
-  HTTP.plain 200 (String.join "" (List.map (\(t : Todo) -> t.title ^ "\n") ts))
-listing False ts = HTTP.json 200 (JArray (List.map todoJson ts))
+  ts |> List.map (\t -> t.title ^ "\n") |> String.join "" |> Server.plain 200
+listing False ts = Server.json 200 (JArray (List.map todoJson ts))
 
 -- | `GET /todos`: the todos, those of a `status` where one is asked for
-listed : Todos -> HTTP.ServerRequest -> HTTP.Response
+listed : Todos -> Server.Request -> Server.Response
 listed ts r =
   listing
-    (textAsked (HTTP.requestHeader "Accept" r))
-    (asked (HTTP.query "status" r) ts.list)
+    (textAsked (Server.header "Accept" r))
+    (asked (Server.query "status" r) ts.list)
 ```
 
 std.http.router hands each request to its route's handler. `listed` is
 one: a function, of what the todos hold, `ts`, and the request, to a
-response: text (`HTTP.plain`), or JSON (`HTTP.json`). It does nothing
+response: text (`Server.plain`), or JSON (`Server.json`). It does nothing
 but compute the response, so it can throw nothing; a handler that has
 something wrong to say answers it, a `400` or a `404`.
 
-`HTTP.query "status" r` is the value the request's query gives `status`,
+`Server.query "status" r` is the value the request's query gives `status`,
 if it gives one: `/todos?status=open` asks for the open todos.
-`HTTP.requestHeader "Accept" r` is the request's `Accept` header, its
+`Server.header "Accept" r` is the request's `Accept` header, its
 name's case not minded: a client that asks for `text/plain` is given the
 titles, a line each.
+
+`listing` writes the text as a pipeline: `x |> f |> g` is `g (f x)`, so
+the todos are made their lines, the lines joined, and the text a
+response, read in the order it is done.
 
 ## A stream of events
 
@@ -144,7 +149,7 @@ left todos out = do
 events : {e : HFunctor}
        -> {{bc : BOC.boc <: e}}
        -> Board
-       -> HTTP.ServerRequest
+       -> Server.Request
        -> BocServer.Answer e Empty
 events board r =
   Streamed
@@ -176,9 +181,9 @@ added titles ts =
   }
 
 -- (how many were added, and how many there are)
-addedSaid : Int -> Todos -> HTTP.Response
+addedSaid : Int -> Todos -> Server.Response
 addedSaid n ts =
-  HTTP.json
+  Server.json
     201
     (JSON.obj
        [ JSON.kv "added" (JSON.num n)
@@ -186,13 +191,13 @@ addedSaid n ts =
        ])
 
 -- (a todo of this title added; none, where the title is empty)
-titled : Todos -> String -> (Todos, HTTP.Response)
-titled ts "" = (ts, HTTP.plain 400 "a title wanted\n")
+titled : Todos -> String -> (Todos, Server.Response)
+titled ts "" = (ts, Server.plain 400 "a title wanted\n")
 titled ts t = (added [t] ts, addedSaid 1 (added [t] ts))
 
 -- | `POST /todos`: the body a new todo
-posted : Todos -> HTTP.ServerRequest -> (Todos, HTTP.Response)
-posted ts r = titled ts (String.trim (Bytes.asString r.body))
+posted : Todos -> Server.Request -> (Todos, Server.Response)
+posted ts r = r.body |> Bytes.asString |> String.trim |> titled ts
 ```
 
 `posted` is given what the todos hold too, and gives back what they are
@@ -216,18 +221,18 @@ finishedAt n (t :: ts) = t :: finishedAt (n - 1) ts
 -- (the `n`th todo finished, a `done` event; or none there)
 -- | >>> (snd (finished 7 { list = [], news = [], streams = OrdMap.empty } Nothing)).status
 -- | 404
-finished : Int -> Todos -> Maybe Todo -> (Todos, HTTP.Response)
+finished : Int -> Todos -> Maybe Todo -> (Todos, Server.Response)
 finished n ts (Just t) =
   ( { ts
     | list = finishedAt n ts.list
     , news = ts.news ++ [SSE.event [Event "done", Data t.title]]
     }
-  , HTTP.plain 200 ("done: " ^ t.title ^ "\n")
+  , Server.plain 200 ("done: " ^ t.title ^ "\n")
   )
-finished n ts Nothing = (ts, HTTP.plain 404 "no such todo\n")
+finished n ts Nothing = (ts, Server.plain 404 "no such todo\n")
 
 -- | `POST /todos/N/done`: the `N`th todo finished
-done : Todos -> HTTP.ServerRequest -> Int -> (Todos, HTTP.Response)
+done : Todos -> Server.Request -> Int -> (Todos, Server.Response)
 done ts r n = finished n ts (todoAt n ts.list)
 ```
 
@@ -291,7 +296,7 @@ titlesOf : Either HTTP.HttpError HTTP.Response -> Either String (List String)
 titlesOf (Left err) = Left (show err)
 titlesOf (Right res) =
   if res.status == 200
-  then Right (List.keepIf (\l -> not (l == "")) (String.lines (HTTP.text res)))
+  then Right (HTTP.text res |> String.lines |> List.keepIf (\l -> not (l == "")))
   else Left ("answered " ^ debug res.status)
 
 -- (the titles added to the todos; or why there are none)
@@ -307,10 +312,10 @@ importedFrom board (Right titles) = do
     snd after
   pure
       (Whole
-         (HTTP.json
+         (Server.json
             201
             (JSON.obj [JSON.kv "added" (JSON.num (List.length titles))])))
-importedFrom board (Left why) = pure (Whole (HTTP.plain 502 (why ^ "\n")))
+importedFrom board (Left why) = pure (Whole (Server.plain 502 (why ^ "\n")))
 
 -- | `POST /import?from=URL`: the todos of the list at `URL`, added once
 -- | they have come
@@ -318,13 +323,13 @@ imported : {e : HFunctor}
          -> {{bc : BOC.boc <: e}}
          -> {{web : HTTP.http <: e}}
          -> Board
-         -> HTTP.ServerRequest
+         -> Server.Request
          -> Maybe String
          -> Co e (BocServer.Answer e Empty)
 imported board r (Just url) = do
   got <- fetched url
   importedFrom board (titlesOf got)
-imported board r Nothing = pure (Whole (HTTP.plain 400 "from=URL wanted\n"))
+imported board r Nothing = pure (Whole (Server.plain 400 "from=URL wanted\n"))
 ```
 
 `imported` comes to a computation of the server's world, which comes to
@@ -416,8 +421,8 @@ instanceRouteRegisterBoard = { routes = registered }
     Router.get "events" (events board)
 
 -- (a request no route takes)
-noPage : HTTP.ServerRequest -> HTTP.Response
-noPage r = HTTP.plain 404 "no such page\n"
+noPage : Server.Request -> Server.Response
+noPage r = Server.plain 404 "no such page\n"
 ```
 
 std.http.router routes a request by its method and its path. A service
@@ -478,7 +483,7 @@ served router l = do
   at <- Net.local l
   print
       ("listening on http://127.0.0.1:"
-       ^ either (\err -> "?") (\(a : Net.Address) -> debug a.port) at)
+       ^ either (\err -> "?") (\a -> debug a.port) at)
   flush
   BocServer.serve Empty l (Router.dispatch router noPage)
   with s := BOC.await (Signal.wait [Terminate, Interrupt]) do
