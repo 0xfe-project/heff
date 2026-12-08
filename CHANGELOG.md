@@ -13,6 +13,8 @@
 ### Standard library
 
 - std.http.bocserver: an accept that fails for want of a descriptor (`EMFILE`), or for its client gone, is tried again a tenth of a second later; the server stops where its listener is closed, no longer at any failed accept. `serve (connections := n)` closes a connection accepted past `n` open at once.
+- Breaking: std.http.router routes a request to a value, and no longer to a handler. A table gives each method and path a value of a type of the author's, `Router.get "/" Home`, `Router.get1 ("books" / Router.int) Book`, `Router.get2 ("search" + Router.query "q" + Router.query "page") Search` (`get1`, `get2`, `get3` by how many captures; `routeWith` for any number, a function whose type is known); `under "api" table` and `mapped Admin table` put a table in another. `compiled table` is the `Routes`, a value, with no effect, or each `Conflict`; `found request routes` the request's value, or what it is refused with (`405` and `Allow`, `204` and `Allow` to an `OPTIONS`, `404`); `match` says which, and the taken route's path as it was written. A handler is a function of that value, by its cases, written as any other: given the responder, it takes the cowns it chooses, by what the path captured, any number in one `with`, and waits `once` they are as it wants. Removed: `on`, `kept`, `waiting`, `spread`, `Asked`, `Slot`, `Takes`, `Handles`, `RouteRegister`, `serving`, `dispatch`, `served`.
+- std.http.bocserver: `served err address handle` listens on an address and serves it until SIGINT or SIGTERM, its limits `serve`'s, by name (`served (idle := 5000) ...`); it comes to the address listened on, its port the system's where 0 was asked.
 - Breaking: std.http is the client alone (`send`, `get`, `stream`). What a handler reads and answers with is std.http.server (`import std.http.server as Server`): `Request` (was `ServerRequest`), `header` (was `requestHeader`), `Response`, `Head`, `segments`, `query`, `queryAll`, `queries`, `form`, `formValue`, `plain`, `json`, `html`, `redirect`, `notAllowed`. What a server reads and writes a connection by is std.http.wire: `requestIn`, `parseHead`, `feedChunks`, `responseBytes`, `streamedHead`, `takeoverHead`, `chunk`, `reason`, `keptAlive` and the limits.
 - std.hashtable exports std.hashmap's `Hash` instances: a table of strings or integers needs no `import std.hashmap`.
 - Breaking: string operations live in `string` (`import string as String`): `length`, `slice`, `byteAt`, `runes`, `indexOf`, `split`, `join` (was `joinWith`), `trim` and the rest. The prelude keeps `^`, comparison, `show`, `debug`, `parseInt`, `parseFloat` and `for c in s`.
@@ -34,7 +36,6 @@
 - exception: `runException err c` runs a computation that only throws to an `Either`.
 - std.cli: `readCommand k words` parses a single-command program's arguments, with `--help` and usage errors.
 - boc: `with rs := BOC.awaitAll acts do ...` awaits several acts at once.
-- std.http.router: `served address routes notFound` compiles the routes, listens, and closes on SIGINT or SIGTERM.
 - std.http: `html`, `redirect`, `form`, `formValue`.
 - check: `assertThrows ERR c` passes when `c` throws an `ERR` and returns it.
 - std.ordmap, co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists.

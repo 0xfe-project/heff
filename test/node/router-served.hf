@@ -1,5 +1,6 @@
--- std.http.router's `served`, by C alone: routes served on the port the
--- arguments say, said once it listens; the test asks it, then sends it
+-- std.http.bocserver's `served`, its requests routed by
+-- std.http.router, by C alone: served on the port the arguments say,
+-- the address it listens on said; the test asks it, then sends it
 -- SIGINT, and the program ends, its listener closed.  Two routes on one
 -- path, `conflicting`, are said and nothing is listened on.
 
@@ -7,6 +8,8 @@ module test.node.router-served
 
 import boc as BOC
 import co
+import exception
+import std.http.bocserver as BocServer
 import std.http.router as Router
 import std.http.server as Server
 import std.io
@@ -14,22 +17,65 @@ import std.net as Net
 import std.process
 import std.signal as Signal
 import std.time as Time
+import string as String
 
-hello : Server.Request -> String -> Server.Response
-hello r name = Server.plain 200 ("hello, " ^ name ^ "\n")
+data Page
+  = Hello String
+  | Sum Int Int
 
-noPage : Server.Request -> Server.Response
-noPage r = Server.plain 404 "no such page\n"
+pages : Router.Table Page
+pages = do
+  Router.get1 ("hello" / Router.string) Hello
+  Router.get2 ("sum" / Router.int / Router.int) Sum
+
+twice : Router.Table Page
+twice = do
+  Router.get "a" (Hello "a")
+  Router.get "a" (Hello "b")
+
+answered : Page -> Server.Response
+answered (Hello name) = Server.plain 200 ("hello, " ^ name ^ "\n")
+answered (Sum a b) = Server.plain 200 (debug (a + b) ^ "\n")
+
+handled : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> Router.Routes Page
+        -> Server.Request
+        -> BocServer.Responder e Empty
+        -> Co (exception Empty <+> e) Unit
+handled routes r respond =
+  respond (Whole (either (\refusal -> refusal) answered (Router.found r routes)))
 
 -- (what `served` came to, said)
 said : {e : HFunctor}
      -> {{io : stdio <: e}}
-     -> Either Router.Unserved Unit
+     -> Either Net.NetError Net.Address
      -> Co e Unit
 said (Left err) = print ("not served: " ^ show err)
-said (Right u) = do
-  print "listening"
+said (Right at) = do
+  print ("listening on " ^ debug at.port)
   flush
+
+program : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{nt : Net.net <: e}}
+        -> {{clock : Time.time <: e}}
+        -> {{sg : Signal.signals <: e}}
+        -> {{io : stdio <: e}}
+        -> Int
+        -> Router.Table Page
+        -> Co e Unit
+program port table = case Router.compiled table of
+  Left conflicts ->
+    print ("not routed: " ^ String.join "; " (List.map show conflicts))
+  Right routes -> do
+    r <-
+      BocServer.served
+        (idle := 5000)
+        Empty
+        { host = "127.0.0.1", port = port }
+        (handled (e := e) routes)
+    said r
 
 main : Co
        (BOC.boc <+> Net.net <+> Time.time <+> Signal.signals <+> stdio <+> process)
@@ -37,19 +83,5 @@ main : Co
 main = do
   argv <- args
   case argv of
-    ["conflicting"] -> do
-      r <-
-        Router.served
-          { host = "127.0.0.1", port = 0 }
-          (do
-             Router.get "a" (\(r : Server.Request) -> Server.plain 200 "a\n")
-             Router.get "a" (\(r : Server.Request) -> Server.plain 200 "b\n"))
-          noPage
-      said r
-    _ -> do
-      r <-
-        Router.served
-          { host = "127.0.0.1", port = fromMaybe 0 (List.head argv >>= parseInt) }
-          (Router.get ("hello" / Router.string) hello)
-          noPage
-      said r
+    ["conflicting"] -> program 0 twice
+    _ -> program (fromMaybe 0 (List.head argv >>= parseInt)) pages

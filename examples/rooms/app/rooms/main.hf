@@ -14,11 +14,12 @@
 --   curl -X POST localhost:8080/users/bob/move/lobby/games
 --   curl localhost:8080/users/ann
 --   curl localhost:8080/rooms/games
---   curl -i -X DELETE localhost:8080/rooms/games        (405, Allow: GET)
+--   curl -i -X DELETE localhost:8080/rooms/games        (405, Allow: GET, HEAD)
 --
--- A request is routed by its method and its path's segments, matched as
--- a list (`["rooms", r, "say", u]`); a path asked by a method it has not
--- is answered 405, with the methods it has.  A room and a user are
+-- A request is routed by std.http.router: a table gives each method
+-- and path what the request asks, a value of `Asked`, and `asked`
+-- answers each of its cases; a path asked by a method it has not is
+-- answered 405, with the methods it has.  A room and a user are
 -- answered in JSON.
 --
 -- To say a line in a room, the handler takes the room and its speaker
@@ -60,12 +61,14 @@ import exception
 import json as JSON
 import std.http.bocserver as BocServer
 import std.http.broadcast as Broadcast
+import std.http.router as Router
 import std.http.server as Server
 import std.http.sse as SSE
 import std.io
 import std.net as Net
 import std.ordmap as OrdMap
 import std.process
+import std.signal as Signal
 import std.time as Time
 import resource
 import string as String
@@ -256,62 +259,71 @@ userShown who (Just user) respond = do
               ]))
 userShown who Nothing respond = answered respond 404 "no such user"
 
--- (a request answered, by its method and its path's segments)
-routed : {e : HFunctor}
-       -> {{bc : BOC.boc <: e}}
-       -> Town
-       -> String
-       -> List String
-       -> Server.Request
-       -> BocServer.Responder e Empty
-       -> Co (exception Empty <+> e) Unit
-routed town "GET" ["rooms", r] q respond =
+-- | What a request asks: a room shown, its events, its lines after
+-- | some, a line said in it by a user, a user shown, or a user moved
+-- | from a room to another.
+data Asked
+  = RoomShown String
+  | Events String
+  | Lines String (Maybe String)
+  | Say String String
+  | UserShown String
+  | Move String String String
+
+-- | Each method and path, and what a request of them asks.
+asks : Router.Table Asked
+asks = do
+  Router.get1 ("rooms" / Router.string) RoomShown
+  Router.get1 ("rooms" / Router.string / "events") Events
+  Router.get2 ("rooms" / Router.string / "lines" + Router.query "after") Lines
+  Router.post2 ("rooms" / Router.string / "say" / Router.string) Say
+  Router.get1 ("users" / Router.string) UserShown
+  Router.post3
+      ("users" / Router.string / "move" / Router.string / Router.string)
+      Move
+
+-- (what a request asks, answered)
+asked : {e : HFunctor}
+      -> {{bc : BOC.boc <: e}}
+      -> Town
+      -> Asked
+      -> Server.Request
+      -> BocServer.Responder e Empty
+      -> Co (exception Empty <+> e) Unit
+asked town (RoomShown r) q respond =
   roomShown (OrdMap.lookup r town.rooms) respond
-routed town "GET" ["rooms", r, "events"] q respond =
-  listened (OrdMap.lookup r town.rooms) respond
-routed town "GET" ["rooms", r, "lines"] q respond =
-  waited
-    (OrdMap.lookup r town.rooms)
-    (maybe Nothing parseInt (Server.query "after" q))
-    respond
-routed town "POST" ["rooms", r, "say", u] q respond =
+asked town (Events r) q respond = listened (OrdMap.lookup r town.rooms) respond
+asked town (Lines r after) q respond =
+  waited (OrdMap.lookup r town.rooms) (maybe Nothing parseInt after) respond
+asked town (Say r u) q respond =
   said
     (OrdMap.lookup r town.rooms)
     u
     (OrdMap.lookup u town.users)
     (q.body |> Bytes.asString |> String.trim)
     respond
-routed town "GET" ["users", u] q respond =
+asked town (UserShown u) q respond =
   userShown u (OrdMap.lookup u town.users) respond
-routed town "POST" ["users", u, "move", a, b] q respond =
+asked town (Move u a b) q respond =
   moved
     u
     (OrdMap.lookup u town.users)
     (OrdMap.lookup a town.rooms)
     (OrdMap.lookup b town.rooms)
     respond
-routed town m ["rooms", r] q respond =
-  replied respond (Server.notAllowed ["GET"])
-routed town m ["rooms", r, "events"] q respond =
-  replied respond (Server.notAllowed ["GET"])
-routed town m ["rooms", r, "lines"] q respond =
-  replied respond (Server.notAllowed ["GET"])
-routed town m ["rooms", r, "say", u] q respond =
-  replied respond (Server.notAllowed ["POST"])
-routed town m ["users", u] q respond =
-  replied respond (Server.notAllowed ["GET"])
-routed town m ["users", u, "move", a, b] q respond =
-  replied respond (Server.notAllowed ["POST"])
-routed town m path q respond = answered respond 404 "no such page"
 
--- | The handler: each request in a behaviour on its connection's cown.
+-- | The handler: each request in a behaviour on its connection's cown,
+-- | answered as its route says, or refused as the routes refuse it.
 handled : {e : HFunctor}
         -> {{bc : BOC.boc <: e}}
         -> Town
+        -> Router.Routes Asked
         -> Server.Request
         -> BocServer.Responder e Empty
         -> Co (exception Empty <+> e) Unit
-handled town r respond = routed town r.method (Server.segments r) r respond
+handled town routes r respond = case Router.found r routes of
+  Left refusal -> replied respond refusal
+  Right a -> asked town a r respond
 
 -- (a room, by its name, and who is in it)
 placeMade : {e : HFunctor}
@@ -334,31 +346,36 @@ userMade name room = do
   c <- BOC.newCown { room = room, spoken = 0 }
   pure (MkPair name c)
 
--- (the listener's connections served, until the program is ended)
-listening : {e : HFunctor}
-          -> {s : Type}
-          -> {{bc : BOC.boc <: e}}
-          -> {{io : stdio <: e}}
-          -> {{nt : Net.net <: e}}
-          -> {{clock : Time.time <: e}}
-          -> Town
-          -> With s Net.TcpListener
-          -> Co e Unit
-listening town l = do
-  at <- Net.local l
-  print
-      ("listening on http://127.0.0.1:"
-       ^ either (\err -> "?") (\a -> debug a.port) at)
-  flush
-  BocServer.serve Empty l (handled (e := e) town)
-
--- (a port not listened on, said)
+-- (where it listens, said; or why it does not)
 listenedOr : {e : HFunctor}
            -> {{io : stdio <: e}}
-           -> Either Net.NetError Unit
+           -> Either Net.NetError Net.Address
            -> Co e Unit
 listenedOr (Left err) = printErr ("rooms: cannot listen: " ^ show err)
-listenedOr (Right u) = pure MkUnit
+listenedOr (Right at) = do
+  print ("listening on http://127.0.0.1:" ^ debug at.port)
+  flush
+
+-- (the town served on a port, until the program is asked to end)
+served : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> {{io : stdio <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{clock : Time.time <: e}}
+       -> {{sg : Signal.signals <: e}}
+       -> Town
+       -> Int
+       -> Co e Unit
+served town port = case Router.compiled asks of
+  Left conflicts ->
+    printErr ("rooms: " ^ String.join "; " (List.map show conflicts))
+  Right routes -> do
+    listened <-
+      BocServer.served
+        Empty
+        { host = "127.0.0.1", port = port }
+        (handled (e := e) town routes)
+    listenedOr listened
 
 -- (the port the arguments say, 8080 where they say none)
 portOf : List String -> Int
@@ -371,6 +388,7 @@ main : Co
         <+> stdio
         <+> Net.net
         <+> Time.time
+        <+> Signal.signals
         <+> process)
        Unit
 main = do
@@ -384,9 +402,4 @@ main = do
     { rooms = OrdMap.fromList [lobby, games]
     , users = OrdMap.fromList [ann, bob, cy]
     }
-  served <-
-    Net.withListener
-      { host = "127.0.0.1", port = portOf argv }
-      128
-      (listening town)
-  listenedOr served
+  served town (portOf argv)
