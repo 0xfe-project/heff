@@ -202,7 +202,10 @@
 -- awaited, outside every behaviour: it may read a file or a socket, or
 -- sleep.  The source's end finishes the stream; where the connection is
 -- gone before it, or the server stops, the rest is not pulled, and the
--- client is not given a last chunk: it knows the body cut.
+-- client is not given a last chunk: it knows the body cut.  A head
+-- that says its length (`Content-Length`) is written with it, the body
+-- not in chunks and no more of the source sent than it says; a source
+-- that ends before is cut too, its connection closed.
 --
 -- ```haskell
 -- import boc as BOC
@@ -769,10 +772,11 @@ goneWith : {e : HFunctor}
 goneWith gone out = bind (attempt err (gone out)) (\o -> pure ())
 
 -- (where a stream's body comes from: sent by its handler, or pulled
--- from a source)
+-- from a source, so many bytes of it, where its head says how many; -1
+-- where it does not)
 data Body (e : HFunctor) (err : Type)
   = Pushed (Streaming e err)
-  | Drawn (Stream.Source e Bytes Unit)
+  | Drawn Int (Stream.Source e Bytes Unit)
 
 -- (a piece pulled, put in the outbox where its stream goes on, `more`
 -- done once it is written)
@@ -790,24 +794,46 @@ drawnPiece way b more (x, o) =
        )
 
 -- (a source pulled: its next piece, by an act awaited, written, then
--- the one after; at its end the stream finished)
+-- the one after; at its end the stream finished.  Where its head said
+-- its length, `left` bytes of it to come: no more is sent, the source's
+-- rest not pulled; and one that ends before is `cut`, its connection
+-- closed, the client not given what it was told)
 drawing : {e : HFunctor}
         -> {{bc : BOC.boc <: e}}
         -> BOC.Cown (Exchange e)
         -> BOC.Cown (Outbox e)
         -> Way
         -> Sender Bytes
+        -> Co e Unit
+        -> Int
         -> Stream.Source e Bytes Unit
         -> Co e Unit
-drawing ex outbox way out src = do
-  with step := BOC.await src do
-    case step of
-      Done u -> finish out
-      Next b more ->
-        exchanged
-          ex
-          outbox
-          (drawnPiece way b (drawing ex outbox way out more))
+drawing ex outbox way out cut left src =
+  if left == 0 then finish out
+  else do
+    with step := BOC.await src do
+      case step of
+        Done u ->
+          if left > 0 then exchanged ex outbox (ended Bytes.empty cut)
+          else finish out
+        Next b more -> do
+          let given : Bytes =
+            if left > 0 && Bytes.length b > left then Bytes.slice 0 left b
+            else b
+          exchanged
+              ex
+              outbox
+              (drawnPiece
+                 way
+                 given
+                 (drawing
+                    ex
+                    outbox
+                    way
+                    out
+                    cut
+                    (if left < 0 then left else left - Bytes.length given)
+                    more))
 
 -- (a stream's body begun, its head written: its handler's `opened`
 -- run, or its source's first piece pulled)
@@ -819,10 +845,11 @@ bodyOpened : {e : HFunctor}
            -> Way
            -> Body e err
            -> Sender Bytes
+           -> Co e Unit
            -> Co e (Either err Unit)
-bodyOpened ex outbox way (Pushed s) out = attempt err (s.opened out)
-bodyOpened ex outbox way (Drawn src) out =
-  bind (drawing ex outbox way out src) (\u -> pure (Right ()))
+bodyOpened ex outbox way (Pushed s) out cut = attempt err (s.opened out)
+bodyOpened ex outbox way (Drawn left src) out cut =
+  bind (drawing ex outbox way out cut left src) (\u -> pure (Right ()))
 
 -- (what is done where a stream's connection is gone before its end: its
 -- handler's `gone`; a source's rest is not pulled)
@@ -832,13 +859,35 @@ bodyGone : {e : HFunctor}
          -> Sender Bytes
          -> Co e Unit
 bodyGone (Pushed s) out = goneWith s.gone out
-bodyGone (Drawn src) out = pure ()
+bodyGone (Drawn left src) out = pure ()
 
 -- (what ends a stream where the server stops: a stream sent, its last
 -- chunk; one pulled, nothing, its body not all sent)
 haltOf : {e : HFunctor} -> {err : Type} -> Way -> Body e err -> Bytes
 haltOf way (Pushed s) = if way.chunked then b["0\r\n\r\n"] else Bytes.empty
-haltOf way (Drawn src) = Bytes.empty
+haltOf way (Drawn left src) = Bytes.empty
+
+-- (the length a head says its body is; -1 where it says none)
+lengthSaid : List (String, String) -> Int
+lengthSaid [] = 0 - 1
+lengthSaid ((n, v) :: rest) =
+  if HTTP.sameName n "Content-Length"
+  then fromMaybe (0 - 1) (parseInt (String.trim v))
+  else lengthSaid rest
+
+-- (a stream's head as it is written: of a body pulled whose length it
+-- says, that length kept; else as any stream's)
+headOf : {e : HFunctor}
+       -> {err : Type}
+       -> String
+       -> Bool
+       -> Server.Head
+       -> Body e err
+       -> Bytes
+headOf connection chunked h (Pushed s) = Wire.streamedHead connection chunked h
+headOf connection chunked h (Drawn left src) =
+  if left < 0 then Wire.streamedHead connection chunked h
+  else Wire.sizedHead connection h
 
 -- (a message as it is written: a frame)
 frameBytes : WebSocket.Message -> Bytes
@@ -2014,17 +2063,18 @@ mutual
        || Wire.connectionSays "close" h.headers)
       (x, o)
   answerOf cn ex r rest (Pulled h src) (x, o) =
-    let chunked = r.version == "HTTP/1.1"
+    let left = lengthSaid h.headers
+    in let chunked = r.version == "HTTP/1.1" && left < 0
     in streamOf
       cn
       ex
       r
       rest
       h
-      (Drawn src)
+      (Drawn left src)
       chunked
       (x.stopping
-       || not chunked
+       || (not chunked && left < 0)
        || not (Wire.keptAlive r)
        || Wire.connectionSays "close" h.headers)
       (x, o)
@@ -2051,10 +2101,11 @@ mutual
            -> (Exchange e, Outbox e)
   streamOf cn ex r rest h s chunked close (x, o) =
     let head =
-      Wire.streamedHead
+      headOf
         (Wire.connectionWord r close)
         (chunked && not (Wire.bodiless h.status))
         h
+        s
     in if Wire.bodiless h.status || r.method == "HEAD"
     then (x, thenDo (afterOf cn ex close True rest) (piece head o))
     else streamBegun
@@ -2251,7 +2302,7 @@ mutual
           -> Rest
           -> Co e Unit
   opening cn ex way s out rest = do
-    outcome <- bodyOpened ex cn.outbox way s out
+    outcome <- bodyOpened ex cn.outbox way s out (closer cn)
     case outcome of
       Left thrown -> closer cn
       Right u -> do

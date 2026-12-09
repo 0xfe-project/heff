@@ -12,6 +12,8 @@
 
 ### Standard library
 
+- std.http.files: `Files.file path request` and `Files.under root segments request` answer with a file: its type by its extension, `ETag` and `Last-Modified`, `304` to a request that has it, a part to a `Range` (`206`, `416`), its body pulled from the disk 64 KiB at a time. A path that would leave `root`, or names a hidden file, is `404`.
+- std.http.bocserver: a `Pulled` head that says its `Content-Length` is written with it, its body not in chunks; std.http.wire's `sizedHead` writes such a head.
 - std.http.bocserver: `serve (answerWithin := ms)` answers `503` a request its handler has had that long and not answered, and closes its connection; `serve (stopWithin := ms)` closes the connections still open that long after the listener is closed. Neither is minded unless given.
 - std.http.bocserver: `serve (receiving := Just f)` takes a request at its head, before its body: `f request` is `Nothing`, the body read whole as before, or what is given the body as a `Stream.Source` of bytes, each piece read from the client as it is pulled, and the responder. An upload of any length in a piece's memory, a body refused by its head with none of it read, a body passed on as it comes (`Pulled`). The source ends `Left` a `BodyError` where it is cut.
 - std.http.bocserver: `Pulled head source` answers with a body pulled from a `Stream.Source` of bytes, its next piece once the one before is written: a body of any length in a piece's memory, however slow its client and whatever `pending` is.

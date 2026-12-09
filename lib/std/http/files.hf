@@ -1,0 +1,331 @@
+-- For serving files: a file, or what is under a directory, answered as
+-- std.http.bocserver answers -- its type by its extension (std.mime), an
+-- `ETag` and a `Last-Modified`, a part of it where a `Range` asks, and
+-- its body pulled from the disk a piece at a time, so a file of any
+-- length is served in a piece's memory.  Import it by a name, `import
+-- std.http.files as Files`.
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import exception
+-- import std.filesystem
+-- import std.http.bocserver as BocServer
+-- import std.http.files as Files
+-- import std.http.router as Router
+-- import std.http.server as Server
+-- import std.path
+--
+-- data Page
+--   = Home
+--   | Asset (List String)
+--
+-- pages : Router.Table Page
+-- pages = do
+--   Router.get "/" Home
+--   Router.get1 ("assets" / Router.rest) Asset
+--
+-- handled : {e : HFunctor}
+--         -> {{bc : BOC.boc <: e}}
+--         -> {{disk : filesystem <: e}}
+--         -> Router.Routes Page
+--         -> Server.Request
+--         -> BocServer.Responder e Empty
+--         -> Co (exception Empty <+> e) Unit
+-- handled routes r respond = case Router.found r routes of
+--   Left refusal -> respond (Whole refusal)
+--   Right Home -> bind (Files.file "public/index.html" r) respond
+--   Right (Asset segments) -> bind (Files.under "public" segments r) respond
+-- ```
+--
+-- `file path r` is the answer to `r` with the file at `path`: `200` and
+-- the file; `206` and a part of it, where `Range` asks for one
+-- (`bytes=0-99`, `bytes=100-`, `bytes=-100`; several parts at once are
+-- answered whole), `416` where the part is past its end; `304`, no
+-- body, where the request has the file already (`If-None-Match` its
+-- `ETag`, or `If-Modified-Since` its `Last-Modified` as it was sent);
+-- `404` where there is no file, or it is not a regular one; `405` to
+-- any method but `GET` and `HEAD`.  The `ETag` is of the file's size
+-- and when it was last modified: a file written again is another.  A
+-- `Range` is minded where `If-Range` is not sent or names the `ETag`
+-- or the `Last-Modified`.
+--
+-- `under root segments r` is the file at those segments under `root`,
+-- as a route's `rest` captures them: `index.html` where they name a
+-- directory.  A segment that is empty, begins with `.` (`..`, a hidden
+-- file) or has a `/`, a `\` or a `:` in it is `404`, so no request
+-- reaches out of `root` by its path.  A link is followed, wherever it
+-- leads: what is under `root` is the server's to keep.
+--
+-- The file is opened when its first piece is pulled, once the head is
+-- written, read 64 KiB at a time, and closed at its end.  One that
+-- cannot be read then, or has become shorter, ends short of the length
+-- the head said: the connection is closed, the client told so.
+
+module std.http.files (file, under)
+
+import bytes as Bytes
+import co
+import exception
+import std.file as File
+import std.filesystem
+import std.http as HTTP
+import std.http.bocserver as BocServer
+import std.http.server as Server
+import std.instant as Instant
+import std.mime as Mime
+import std.path as Path
+import stream as Stream
+import string as String
+
+-- | How much of a file is read at a time, in bytes: 64 KiB.
+pieceSize : Int
+pieceSize = 64 * 1024
+
+-- (what a request asks of a file: all of it; the bytes from one to
+-- another, both counted; or a part it has not)
+data Asked = All | Part Int Int | PastEnd
+
+-- (the last `n` bytes of a file of `size`)
+lastBytes : Int -> Maybe Int -> Asked
+lastBytes size Nothing = All
+lastBytes size (Just n) =
+  if n <= 0 || size == 0 then PastEnd
+  else Part (if n > size then 0 else size - n) (size - 1)
+
+-- (the bytes from `from` to `to`, or to the end where `to` is empty)
+between : Int -> Maybe Int -> String -> Asked
+between size Nothing to = All
+between size (Just from) to =
+  if from >= size then PastEnd
+  else if to == "" then Part from (size - 1)
+  else case parseInt to of
+    Nothing -> All
+    Just last ->
+      if last < from then All
+      else Part from (if last >= size then size - 1 else last)
+
+-- (a range's two ends, as written)
+endsOf : Int -> List String -> Asked
+endsOf size [from, to] =
+  if from == "" then lastBytes size (parseInt to)
+  else between size (parseInt from) to
+endsOf size ends = All
+
+-- (what is asked of a file, said: for the examples)
+askedSaid : Asked -> String
+askedSaid All = "all"
+askedSaid (Part from to) = show from ^ "-" ^ show to
+askedSaid PastEnd = "past the end"
+
+-- | What a `Range` header asks of a file of `size` bytes: one part, in
+-- | bytes; what does not read so, or asks for several, is all of it.
+-- | >>> List.map (\(v : String) -> askedSaid (rangeOf 1000 (Just v))) ["bytes=0-99", "bytes=900-", "bytes=-100", "bytes=990-2000", "bytes=-2000"]
+-- | ["0-99", "900-999", "900-999", "990-999", "0-999"]
+-- | >>> List.map (\(v : String) -> askedSaid (rangeOf 1000 (Just v))) ["bytes=1000-", "bytes=-0", "bytes=0-1,5-6", "lines=1-2", "bytes=9-1", "bytes=x-"]
+-- | ["past the end", "past the end", "all", "all", "all", "all"]
+-- | >>> askedSaid (rangeOf 1000 Nothing)
+-- | "all"
+rangeOf : Int -> Maybe String -> Asked
+rangeOf size Nothing = All
+rangeOf size (Just v) =
+  let t = String.trim v
+  in if not (String.startsWith "bytes=" t) then All
+  else endsOf
+      size
+      (List.map
+         String.trim
+         (String.split "-" (String.slice 6 (String.length t) t)))
+
+-- (a validator as it is compared: a weak one's `W/` not minded)
+strong : String -> String
+strong t =
+  let s = String.trim t
+  in if String.startsWith "W/" s then String.slice 2 (String.length s) s else s
+
+-- (whether `If-None-Match` names the tag, or any)
+named : String -> String -> Bool
+named etag v =
+  String.trim v == "*"
+  || List.any (\t -> strong t == etag) (String.split "," v)
+
+-- (whether the request has the file already: by its tag, where it sends
+-- one; else by when it was modified)
+unchanged : String -> String -> Server.Request -> Bool
+unchanged etag modified r = case Server.header "If-None-Match" r of
+  Just v -> named etag v
+  Nothing -> Server.header "If-Modified-Since" r == Just modified
+
+-- (the range the request asks for, where it asks for one of the file as
+-- it is)
+ranged : String -> String -> Server.Request -> Maybe String
+ranged etag modified r = case Server.header "If-Range" r of
+  Nothing -> Server.header "Range" r
+  Just v ->
+    if String.trim v == etag || String.trim v == modified
+    then Server.header "Range" r
+    else Nothing
+
+-- (a file closed, whatever closing it comes to)
+closed : {e : HFunctor} -> {{disk : filesystem <: e}} -> File -> Co e Unit
+closed f = bind (attempt FileError (File.close f)) (\done -> pure ())
+
+-- (the next `left` bytes of an open file, a piece at a time, the file
+-- closed at their end)
+pieces : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> File
+       -> Int
+       -> Stream.Source e Bytes Unit
+pieces f left =
+  if left <= 0
+  then do
+    closed f
+    pure (Done ())
+  else do
+    got <-
+      attempt
+        FileError
+        (File.readChunk f (if left < pieceSize then left else pieceSize))
+    case got of
+      Right b ->
+        if Bytes.length b == 0
+        then do
+          closed f
+          pure (Done ())
+        else pure (Next b (pieces f (left - Bytes.length b)))
+      Left why -> do
+        closed f
+        pure (Done ())
+
+-- (the file opened, read from `from` on)
+openedAt : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> Path.Path
+         -> Int
+         -> Co e File
+openedAt path from = do
+  f <- File.open path
+  if from > 0
+  then do
+    _ <- File.seek f FromStart from
+    pure f
+  else pure f
+
+-- (`n` bytes of the file at `path`, from `from` on, as a source: the
+-- file opened at the first pull)
+reading : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> Path.Path
+        -> Int
+        -> Int
+        -> Stream.Source e Bytes Unit
+reading path from n = do
+  opened <- attempt FileError (openedAt path from)
+  case opened of
+    Right f -> pieces f n
+    Left why -> pure (Done ())
+
+-- (no file)
+missing : {e : HFunctor} -> {err : Type} -> BocServer.Answer e err
+missing = Whole (Server.plain 404 "not found\n")
+
+-- (the file at `path`, as the system says it is, answered to `r`)
+fileOf : {e : HFunctor}
+       -> {err : Type}
+       -> {{disk : filesystem <: e}}
+       -> Path.Path
+       -> Server.Request
+       -> Status
+       -> BocServer.Answer e err
+fileOf path r st =
+  let etag = "\"" ^ show st.modified ^ "-" ^ show st.size ^ "\""
+  in let modified = Server.httpDate (Instant.fromUnixNanoseconds st.modified)
+  in let base : List (String, String) =
+    [ ( "Content-Type"
+      , fromMaybe
+        "application/octet-stream"
+        (Mime.typeByExtension (Path.extension path))
+      )
+    , ("ETag", etag)
+    , ("Last-Modified", modified)
+    , ("Accept-Ranges", "bytes")
+    ]
+  in if unchanged etag modified r
+  then Whole { status = 304, headers = base, body = Bytes.empty }
+  else case rangeOf st.size (ranged etag modified r) of
+    All ->
+      Pulled
+        { status = 200, headers = ("Content-Length", show st.size) :: base }
+        (reading path 0 st.size)
+    Part from to ->
+      Pulled
+        { status = 206
+        , headers =
+            ("Content-Length", show (to - from + 1))
+            :: ( "Content-Range"
+               , "bytes " ^ show from ^ "-" ^ show to ^ "/" ^ show st.size
+               )
+            :: base
+        }
+        (reading path from (to - from + 1))
+    PastEnd ->
+      Whole
+        { status = 416
+        , headers = ("Content-Range", "bytes */" ^ show st.size) :: base
+        , body = Bytes.empty
+        }
+
+-- | The answer to `r` with the file at `path`: the file, a part of it,
+-- | or that the request has it already; `404` where there is none, `405`
+-- | to a method that is not `GET` or `HEAD`.  Its body is pulled from the
+-- | disk as it is written.
+file : {f e : HFunctor}
+     -> {err : Type}
+     -> {{disk : filesystem <: f}}
+     -> {{held : filesystem <: e}}
+     -> (path : Path.Path)
+     -> Server.Request
+     -> Co f (BocServer.Answer e err)
+file path r =
+  if not (r.method == "GET" || r.method == "HEAD")
+  then pure (Whole (Server.notAllowed ["GET", "HEAD"]))
+  else do
+    said <- attempt FileError (pathStatus path)
+    case said of
+      Right st ->
+        if isRegular st.kind then pure (fileOf path r st) else pure missing
+      Left why -> pure missing
+
+-- (whether a segment of a request's path may name nothing under a
+-- directory served)
+refusedSegment : String -> Bool
+refusedSegment s =
+  s == ""
+  || String.startsWith "." s
+  || List.any (\c -> String.contains c s) ["/", "\\", ":", "\0"]
+
+-- | The answer to `r` with the file at `segments` under `root`, as
+-- | `file` answers; a directory's `index.html`, where they name one.  A
+-- | segment that would lead out of `root`, or names a hidden file, is
+-- | `404`.
+under : {f e : HFunctor}
+      -> {err : Type}
+      -> {{disk : filesystem <: f}}
+      -> {{held : filesystem <: e}}
+      -> (root : Path.Path)
+      -> (segments : List String)
+      -> Server.Request
+      -> Co f (BocServer.Answer e err)
+under root segments r =
+  if List.any refusedSegment segments then pure missing
+  else do
+    let path = List.foldl (\p s -> Path.join p (Path.parse s)) root segments
+    said <- attempt FileError (pathStatus path)
+    case said of
+      Right st ->
+        if isDirectoryKind st.kind
+        then file (Path.join path (Path.parse "index.html")) r
+        else file path r
+      Left why -> pure missing

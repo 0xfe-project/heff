@@ -495,6 +495,45 @@ if (mode === "boc") {
   if (saidErr) process.stdout.write(`the server's errors: ${saidErr}`);
 }
 
+if (mode === "files") {
+  const at = `http://127.0.0.1:${arg}`;
+  const big = Buffer.from(Array.from({ length: 300000 }, (_, k) => (k * 7) % 251));
+  const ask = async (path, headers = {}, method = "GET") => {
+    const r = await fetch(at + path, { method, headers });
+    return { r, body: Buffer.from(await r.arrayBuffer()) };
+  };
+  const h = (r, n) => r.headers.get(n) ?? "-";
+  let a = await ask("/files/hello.txt");
+  const etag = h(a.r, "etag"), modified = h(a.r, "last-modified");
+  console.log(`whole: ${a.r.status} ${h(a.r, "content-type")} ${h(a.r, "content-length")} ${h(a.r, "accept-ranges")} ${JSON.stringify(a.body.toString())} tagged: ${/^"\d+-13"$/.test(etag)} dated: ${/ GMT$/.test(modified)}`);
+  for (const range of ["bytes=7-11", "bytes=-6", "bytes=7-", "bytes=100-", "bytes=0-1,3-4"]) {
+    a = await ask("/files/hello.txt", { Range: range });
+    console.log(`${range}: ${a.r.status} ${h(a.r, "content-range")} ${h(a.r, "content-length")} ${JSON.stringify(a.body.toString())}`);
+  }
+  a = await ask("/files/hello.txt", { "If-None-Match": etag });
+  console.log(`if-none-match: ${a.r.status} ${a.body.length}`);
+  a = await ask("/files/hello.txt", { "If-None-Match": `"other", W/${etag}` });
+  console.log(`if-none-match, a list: ${a.r.status}`);
+  a = await ask("/files/hello.txt", { "If-Modified-Since": modified });
+  console.log(`if-modified-since: ${a.r.status}`);
+  a = await ask("/files/hello.txt", { Range: "bytes=0-4", "If-Range": etag });
+  const b = await ask("/files/hello.txt", { Range: "bytes=0-4", "If-Range": '"stale"' });
+  console.log(`if-range: ${a.r.status} ${b.r.status}`);
+  a = await ask("/files/hello.txt", {}, "HEAD");
+  console.log(`head: ${a.r.status} ${h(a.r, "content-length")} ${a.body.length}`);
+  a = await ask("/files/big.bin");
+  console.log(`big: ${a.r.status} ${h(a.r, "content-type")} ${h(a.r, "content-length")} ${a.body.equals(big)}`);
+  a = await ask("/files/big.bin", { Range: "bytes=100000-299999" });
+  console.log(`big, a part: ${a.r.status} ${h(a.r, "content-range")} ${a.body.equals(big.subarray(100000))}`);
+  a = await ask("/files/sub");
+  console.log(`a directory: ${a.r.status} ${h(a.r, "content-type")} ${JSON.stringify(a.body.toString())}`);
+  a = await ask("/one");
+  console.log(`one file: ${a.r.status} ${JSON.stringify(a.body.toString())}`);
+  const gone = [];
+  for (const path of ["/files/nope.txt", "/files/.secret", "/files/sub/..%2Fhello.txt", "/files/%2E%2E/outside.txt", "/files/sub%2Findex.html", "/files"]) gone.push((await ask(path)).r.status);
+  console.log(`not found: ${gone.join(" ")}`);
+}
+
 if (mode === "streams") {
   const port = Number(arg);
   const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
