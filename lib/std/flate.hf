@@ -1,13 +1,16 @@
--- DEFLATE (RFC 1951), decompressed: the compressed data of zlib, gzip,
--- zip and PNG, as Go's `compress/flate` reads it -- its blocks stored,
--- of the fixed Huffman codes or of codes of their own, until the one
--- marked last.  Written in heff, a code looked up by a table of the
--- bits it may begin with.  Import it by a name, `import std.flate as
--- Flate`.
+-- DEFLATE (RFC 1951), read and written: the compressed data of zlib,
+-- gzip, zip and PNG, as Go's `compress/flate` reads it -- its blocks
+-- stored, of the fixed Huffman codes or of codes of their own, until
+-- the one marked last -- and `compress`, which writes what any inflater
+-- reads, all the bytes at once, by one trade of time for size, about
+-- zlib's level 6.  Written in heff: a code read by a table of the bits
+-- it may begin with, matches found by a hash of three bytes.  Import it
+-- by a name, `import std.flate as Flate`.
 --
 -- ```haskell
 -- import bytes as Bytes
 -- import std.flate as Flate
+-- import string as String
 --
 -- -- | >>> greeting
 -- -- | Right "hello, hello, hello!"
@@ -15,9 +18,18 @@
 -- greeting = case Flate.decompress b[203, "H", 205, 201, 201, 215, "Q", 200, "@", 162, 20, 1] of
 --   Right out -> Right (show out)
 --   Left e -> Left e
+--
+-- -- | >>> Bytes.length (Flate.compress (Bytes.fromString (String.repeat 40 "hello, ")))
+-- -- | 12
+-- -- | >>> again
+-- -- | True
+-- again : Bool
+-- again = case Flate.decompress (Flate.compress b["hello, hello, hello!"]) of
+--   Right out -> show out == "hello, hello, hello!"
+--   Left e -> False
 -- ```
 
-module std.flate (CorruptInput, decompress, decompressAt)
+module std.flate (CorruptInput, decompress, decompressAt, compress)
 
 import array as Array
 import array.unsafe as Unsafe
@@ -536,3 +548,709 @@ decompress : Bytes -> Either CorruptInput Bytes
 decompress input = case decompressAt input 0 of
   Left e -> Left e
   Right (out, end) -> Right out
+
+-- Compressing
+--------------------------------------------------------------------------------
+
+-- | How far back a match may be, in bytes: DEFLATE's window, 32 KiB.
+windowSize : Int
+windowSize = 32 * 1024
+
+-- | The longest match DEFLATE has a code for, in bytes.
+matchMost : Int
+matchMost = 258
+
+-- | How many earlier places that begin with the same three bytes are
+-- | tried for a match at each: more finds longer matches, slower.
+chainMost : Int
+chainMost = 48
+
+-- | A match shorter than this is given up for a longer one that begins a
+-- | byte later, where there is one.
+lazyBelow : Int
+lazyBelow = 32
+
+-- | How far back a match of three bytes may be and still be worth its
+-- | distance's bits, in bytes: 4 KiB, as zlib has it.
+shortFar : Int
+shortFar = 4096
+
+-- | How many literals and matches a block holds, each block given the
+-- | Huffman codes that suit what it holds.
+blockTokens : Int
+blockTokens = 32 * 1024
+
+-- | The most bytes a stored block holds: its length is 16 bits.
+storedMost : Int
+storedMost = 65535
+
+-- (each length code's, from 257 on: its least length, and how many bits
+-- after it say how much more)
+lengthBases : Array Int
+lengthBases =
+  Array.generate
+    29
+    (\k ->
+       if k < 8 then 3 + k
+       else if k == 28 then 258
+       else shiftL (4 + k % 4) (k / 4 - 1) + 3)
+
+lengthExtras : Array Int
+lengthExtras =
+  Array.generate 29 (\k -> if k < 8 || k == 28 then 0 else k / 4 - 1)
+
+-- (each distance code's: its least distance, and how many bits after it
+-- say how much more)
+distanceBases : Array Int
+distanceBases =
+  Array.generate
+    30
+    (\k -> if k < 4 then 1 + k else shiftL (2 + k % 2) (k / 2 - 1) + 1)
+
+distanceExtras : Array Int
+distanceExtras = Array.generate 30 (\k -> if k < 4 then 0 else k / 2 - 1)
+
+-- (the length code of each length, from 0 to 258, counted from 257)
+lengthSymbols : Array Int
+lengthSymbols = Array.generate 259 (\n -> if n == 258 then 28 else codeFrom n 0)
+  where
+  codeFrom : Int -> Int -> Int
+  codeFrom n k =
+    if k >= 27 then 27
+    else if n < Array.arrayIndex lengthBases (k + 1) then k
+    else codeFrom n (k + 1)
+
+-- (how many bits `x` has after its first)
+bitsAfterFirst : Int -> Int -> Int
+bitsAfterFirst x k = if x <= 1 then k else bitsAfterFirst (shiftR x 1) (k + 1)
+
+-- (the distance code of a distance)
+distanceSymbol : Int -> Int
+distanceSymbol d =
+  if d <= 4 then d - 1
+  else let k : Int = bitsAfterFirst (d - 1) 0
+       in 2 * k + and (shiftR (d - 1) (k - 1)) 1
+
+-- (the order a block gives the lengths of the code length code in)
+lengthOrder : Array Int
+lengthOrder =
+  Array.fromList
+    [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+-- (what is written so far: the bytes, as a string grown in place, and
+-- the bits not yet a byte, `count` of them, the first the lowest)
+type Written = { out : String, buffer : Int, count : Int }
+
+-- (the whole bytes of the bits taken out)
+drained : String -> Int -> Int -> Written
+drained out buffer count =
+  if count >= 8
+  then drained
+      (out ^ String.fromByte (UInt8.fromInt (and buffer 255)))
+      (shiftR buffer 8)
+      (count - 8)
+  else { out = out, buffer = buffer, count = count }
+
+-- (`n` bits written, `bits`, the first the lowest; `n` no more than 32)
+put : Int -> Int -> Written -> Written
+put bits n w = drained w.out (or w.buffer (shiftL bits w.count)) (w.count + n)
+
+-- (the bits not yet a byte written as one, 0s after them)
+padded : Written -> Written
+padded w = if w.count == 0 then w else put 0 (8 - w.count) w
+
+-- (a weight, and the symbols under it, each with how deep it is)
+type Node = { weight : Int, leaves : List (Int, Int) }
+
+-- (a node put among nodes in the order of their weights, after those of
+-- its own)
+placed : Node -> List Node -> List Node
+placed n [] = [n]
+placed n (m :: rest) =
+  if n.weight < m.weight then n :: m :: rest else m :: placed n rest
+
+-- (the two lightest nodes made one, until one is left: its leaves)
+merged : List Node -> List (Int, Int)
+merged [] = Nil
+merged [n] = n.leaves
+merged (a :: b :: rest) =
+  merged
+    (placed
+       { weight = a.weight + b.weight
+       , leaves =
+           List.map
+             (\leaf -> (fst leaf, snd leaf + 1))
+             (List.append a.leaves b.leaves)
+       }
+       rest)
+
+-- (the symbols used, of `n`, each with how often, the last first; and
+-- with them two at least, as a code of one symbol is none)
+usedOf : Array Int -> Int -> List (Int, Int)
+usedOf counts n = atLeastTwo (usedFrom 0 Nil)
+  where
+  usedFrom : Int -> List (Int, Int) -> List (Int, Int)
+  usedFrom i acc =
+    if i >= n then acc
+    else if Array.arrayIndex counts i > 0
+    then usedFrom (i + 1) ((i, Array.arrayIndex counts i) :: acc)
+    else usedFrom (i + 1) acc
+  atLeastTwo : List (Int, Int) -> List (Int, Int)
+  atLeastTwo [] = [(0, 1), (1, 1)]
+  atLeastTwo [one] = [one, (if fst one == 0 then 1 else 0, 1)]
+  atLeastTwo more = more
+
+-- | The lengths of a Huffman code for `n` symbols used as often as
+-- | `counts` says, none longer than `limit` bits: where the code of the
+-- | counts as they are has one longer, each count is halved, which
+-- | flattens it, until none is.
+lengthsOf : Int -> Array Int -> Int -> Array Int
+lengthsOf limit counts n = fitted (usedOf counts n)
+  where
+  nodeOf : (Int, Int) -> Node
+  nodeOf u = { weight = snd u, leaves = [(fst u, 0)] }
+  halved : (Int, Int) -> (Int, Int)
+  halved u = (fst u, (snd u + 1) / 2)
+  put : Array Int -> List (Int, Int) -> Array Int
+  put lengths [] = lengths
+  put lengths (leaf :: rest) =
+    put (Unsafe.set (fst leaf) (snd leaf) lengths) rest
+  fitted : List (Int, Int) -> Array Int
+  fitted used =
+    let leaves =
+      merged (List.sortOn (\node -> node.weight) (List.map nodeOf used))
+    in if List.any (\leaf -> snd leaf > limit) leaves
+    then fitted (List.map halved used)
+    else put (Array.replicate n 0) leaves
+
+-- (the `k` low bits of `code` the other way round, after `acc`)
+turned : Int -> Int -> Int -> Int
+turned code k acc =
+  if k == 0 then acc
+  else turned (shiftR code 1) (k - 1) (or (shiftL acc 1) (and code 1))
+
+-- | The canonical code of lengths, as it is written: for each of `n`
+-- | symbols, its code's bits the first the lowest, times 16, and its
+-- | length; 0 for a symbol that has none.
+codesOf : Array Int -> Int -> Array Int
+codesOf lengths n =
+  given
+    0
+    (firsts 1 0 (counted 0 (Array.replicate 16 0)) (Array.replicate 16 0))
+    (Array.replicate n 0)
+  where
+  counted : Int -> Array Int -> Array Int
+  counted i counts =
+    if i >= n then counts
+    else if Array.arrayIndex lengths i == 0 then counted (i + 1) counts
+    else counted
+        (i + 1)
+        (Unsafe.modify (Array.arrayIndex lengths i) (\c -> c + 1) counts)
+  firsts : Int -> Int -> Array Int -> Array Int -> Array Int
+  firsts k code counts next =
+    if k > 15 then next
+    else let first : Int = shiftL (code + Array.arrayIndex counts (k - 1)) 1
+         in firsts (k + 1) first counts (Unsafe.set k first next)
+  given : Int -> Array Int -> Array Int -> Array Int
+  given i next codes =
+    if i >= n then codes
+    else let k : Int = Array.arrayIndex lengths i
+         in if k == 0 then given (i + 1) next codes
+         else let code : Int = Array.arrayIndex next k
+              in given
+                (i + 1)
+                (Unsafe.set k (code + 1) next)
+                (Unsafe.set i (16 * turned code k 0 + k) codes)
+
+-- (the fixed codes' lengths, and the codes)
+fixedLiteralLengths : Array Int
+fixedLiteralLengths =
+  Array.generate
+    288
+    (\s ->
+       if s < 144 then 8 else if s < 256 then 9 else if s < 280 then 7 else 8)
+
+fixedLiteralCodes : Array Int
+fixedLiteralCodes = codesOf fixedLiteralLengths 288
+
+fixedDistanceLengths : Array Int
+fixedDistanceLengths = Array.replicate 30 5
+
+fixedDistanceCodes : Array Int
+fixedDistanceCodes = codesOf fixedDistanceLengths 30
+
+-- (how many bits `counts` of `n` symbols take by the code of `lengths`)
+bitsBy : Array Int -> Array Int -> Int -> Int
+bitsBy counts lengths n = from 0 0
+  where
+  from : Int -> Int -> Int
+  from i sum =
+    if i >= n then sum
+    else from
+        (i + 1)
+        (sum + Array.arrayIndex counts i * Array.arrayIndex lengths i)
+
+-- (one more than the last of `n` symbols that has a length, `least` at
+-- least)
+usedUpTo : Array Int -> Int -> Int -> Int
+usedUpTo lengths n least =
+  if n <= least then least
+  else if Array.arrayIndex lengths (n - 1) > 0 then n
+  else usedUpTo lengths (n - 1) least
+
+-- (a symbol of the code length code as it is written with what follows
+-- it: the symbol, the bits after it times 256, and how many they are
+-- times 65536)
+lengthItem : Int -> Int -> Int -> Int
+lengthItem symbol extra bits = symbol + 256 * extra + 65536 * bits
+
+-- (lengths as the code length code says them: a run of 0s as its
+-- length, another's repeats after it by threes to sixes)
+runsOf : List Int -> List Int
+runsOf [] = Nil
+runsOf (v :: rest) =
+  let more = sameAhead v rest 0
+  in List.append (said v (more + 1)) (runsOf (List.drop more rest))
+  where
+  sameAhead : Int -> List Int -> Int -> Int
+  sameAhead v [] k = k
+  sameAhead v (x :: xs) k = if x == v then sameAhead v xs (k + 1) else k
+  again : Int -> Int -> List Int
+  again v r =
+    if r >= 3
+    then (let take : Int = if r > 6 then 6 else r
+          in lengthItem 16 (take - 3) 2 :: again v (r - take))
+    else List.replicate r (lengthItem v 0 0)
+  zeros : Int -> List Int
+  zeros r =
+    if r >= 11
+    then (let take : Int = if r > 138 then 138 else r
+          in lengthItem 18 (take - 11) 7 :: zeros (r - take))
+    else if r >= 3 then [lengthItem 17 (r - 3) 3]
+    else List.replicate r (lengthItem 0 0 0)
+  said : Int -> Int -> List Int
+  said v r = if v == 0 then zeros r else lengthItem v 0 0 :: again v (r - 1)
+
+-- (the lengths of `n` symbols from an array, in order)
+listed : Array Int -> Int -> List Int
+listed lengths n = from (n - 1) Nil
+  where
+  from : Int -> List Int -> List Int
+  from i acc =
+    if i < 0 then acc else from (i - 1) (Array.arrayIndex lengths i :: acc)
+
+-- (what a block of codes of its own begins with: how many
+-- literal/length and distance codes it gives, the code length code's
+-- lengths, how many of them it gives, and the lengths as that code says
+-- them)
+type Header =
+  { literals : Int
+  , distances : Int
+  , lengths : Array Int
+  , given : Int
+  , items : List Int
+  }
+
+headerOf : Array Int -> Array Int -> Header
+headerOf literalLengths distanceLengths =
+  let literals = usedUpTo literalLengths 286 257
+  in let distances = usedUpTo distanceLengths 30 1
+  in let items =
+    runsOf
+      (List.append
+         (listed literalLengths literals)
+         (listed distanceLengths distances))
+  in let lengths =
+    lengthsOf
+      7
+      (List.foldl
+         (\counts item -> Unsafe.modify (item % 256) (\c -> c + 1) counts)
+         (Array.replicate 19 0)
+         items)
+      19
+  in { literals = literals
+     , distances = distances
+     , lengths = lengths
+     , given = givenUpTo lengths 19
+     , items = items
+     }
+  where
+  givenUpTo : Array Int -> Int -> Int
+  givenUpTo lengths k =
+    if k <= 4 then 4
+    else if Array.arrayIndex
+              lengths
+              (Array.arrayIndex lengthOrder (k - 1))
+            > 0
+    then k
+    else givenUpTo lengths (k - 1)
+
+-- (how many bits a header takes, after the block's three)
+headerBits : Header -> Int
+headerBits h =
+  14
+  + 3 * h.given
+  + List.foldl
+    (\sum item -> sum + Array.arrayIndex h.lengths (item % 256) + item / 65536)
+    0
+    h.items
+
+-- (a header written)
+headerPut : Header -> Written -> Written
+headerPut h w =
+  let codes = codesOf h.lengths 19
+  in List.foldl
+    (\w item ->
+       let code : Int = Array.arrayIndex codes (item % 256)
+       in put
+         (item / 256 % 256)
+         (item / 65536)
+         (put (shiftR code 4) (and code 15) w))
+    (lengthsPut
+       0
+       (put
+          (h.given - 4)
+          4
+          (put (h.distances - 1) 5 (put (h.literals - 257) 5 w))))
+    h.items
+  where
+  lengthsPut : Int -> Written -> Written
+  lengthsPut k w =
+    if k >= h.given then w
+    else lengthsPut
+        (k + 1)
+        (put (Array.arrayIndex h.lengths (Array.arrayIndex lengthOrder k)) 3 w)
+
+-- (how far a block's making has come: the next byte of the input, the
+-- last place each three bytes' hash was at and the place before each
+-- place of the same hash, and the block's literals and matches -- a
+-- literal its byte, a match its length times 65536 and its distance --
+-- `count` of them)
+type Scanned =
+  { at : Int
+  , head : Array Int
+  , prev : Array Int
+  , tokens : Array Int
+  , count : Int
+  }
+
+-- | The bytes as DEFLATE data, which `decompress` and any other inflater
+-- | reads: matches found within 32 KiB by a hash of three bytes, a
+-- | match given up for a longer one a byte later, in blocks each
+-- | written the shortest of three ways -- by codes of its own, by the
+-- | fixed codes, or stored as it is, where it does not compress.
+-- | >>> debug (compress b[])
+-- | "b[3, 0]"
+-- | >>> debug (compress b["a"])
+-- | "b[\"K\", 4, 0]"
+-- | >>> debug (compress b["hello, hello, hello!"])
+-- | "b[203, \"H\", 205, 201, 201, 215, \"Q@\", 166, 20, 1]"
+-- | >>> decompress (compress b["hello, hello, hello!"])
+-- | Right b["hello, hello, hello!"]
+-- |
+-- | (bytes that repeat; bytes that do not compress, stored, five bytes
+-- | more a block; and each read back)
+-- | >>> Bytes.length (compress (Bytes.fromString (String.repeat 40 "hello, ")))
+-- | 12
+-- | >>> Bytes.length (compress (Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300))))
+-- | 306
+-- | >>> List.map (\b -> either (\e -> False) (Bytes.eq b) (decompress (compress b))) [Bytes.fromString (String.repeat 40 "hello, "), Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300)), Bytes.fromString (String.repeat 200 "ab")]
+-- | [True, True, True]
+compress : Bytes -> Bytes
+compress input =
+  blocks
+    0
+    (Array.replicate windowSize (0 - 1))
+    (Array.replicate windowSize 0)
+    { out = "", buffer = 0, count = 0 }
+  where
+  size : Int
+  size = Bytes.length input
+  byteAt : Int -> Int
+  byteAt i = UInt8.toInt (Bytes.bytesAt input i)
+  -- (the hash of the three bytes at `i`)
+  hashAt : Int -> Int
+  hashAt i =
+    and
+      (xor
+         (xor (shiftL (byteAt i) 10) (shiftL (byteAt (i + 1)) 5))
+         (byteAt (i + 2)))
+      (windowSize - 1)
+  -- (how many bytes at `a` and at `b` are the same, `k` known to be,
+  -- `limit` at most)
+  same : Int -> Int -> Int -> Int -> Int
+  same a b k limit =
+    if k < limit && byteAt (a + k) == byteAt (b + k) then same a b (k + 1) limit
+    else k
+  -- (the longest match at `i` among the places before it of its hash,
+  -- from `candidate` back, `left` of them tried at most: its length
+  -- times 65536 and its distance, the best so far `best` bytes at
+  -- `distance`; 0 where none is worth writing)
+  tried : Array Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+  tried prev i limit candidate left best distance =
+    if candidate < 0 || left == 0 || i - candidate > windowSize
+    then (if best < 3 || best == 3 && distance > shortFar then 0
+          else 65536 * best + distance)
+    else let n : Int =
+           if byteAt (candidate + best) == byteAt (i + best)
+           then same candidate i 0 limit
+           else 0
+         in let before : Int =
+           Array.arrayIndex prev (and candidate (windowSize - 1))
+         in let next : Int = if before < candidate then before else 0 - 1
+         in if n > best
+         then (if n >= limit then 65536 * n + (i - candidate)
+               else tried prev i limit next (left - 1) n (i - candidate))
+         else tried prev i limit next (left - 1) best distance
+  -- (the longest match at `i`, three bytes at least there)
+  longest : Array Int -> Array Int -> Int -> Int
+  longest head prev i =
+    tried
+      prev
+      i
+      (if size - i < matchMost then size - i else matchMost)
+      (Array.arrayIndex head (hashAt i))
+      chainMost
+      2
+      0
+  -- (a block's literals and matches from byte `i` on, the bytes before
+  -- `skip` in a match already: each place given to its hash, and where
+  -- none is skipped, a match or a literal taken)
+  scan : Int -> Int -> Array Int -> Array Int -> Array Int -> Int -> Scanned
+  scan i skip head prev tokens count =
+    if i >= size || count >= blockTokens && i >= skip
+    then { at = i, head = head, prev = prev, tokens = tokens, count = count }
+    else if i + 2 >= size
+    then (if i < skip then scan (i + 1) skip head prev tokens count
+          else scan
+              (i + 1)
+              skip
+              head
+              prev
+              (Unsafe.set count (byteAt i) tokens)
+              (count + 1))
+    else if i < skip
+    then (let h : Int = hashAt i
+          in let old : Int = Array.arrayIndex head h
+          in scan
+            (i + 1)
+            skip
+            (Unsafe.set h i head)
+            (Unsafe.set (and i (windowSize - 1)) old prev)
+            tokens
+            count)
+    else let match : Int = longest head prev i
+         in let h : Int = hashAt i
+         in let old : Int = Array.arrayIndex head h
+         in let head1 = Unsafe.set h i head
+         in let prev1 = Unsafe.set (and i (windowSize - 1)) old prev
+         in if match == 0
+         then scan
+             (i + 1)
+             skip
+             head1
+             prev1
+             (Unsafe.set count (byteAt i) tokens)
+             (count + 1)
+         else let later : Int =
+                if shiftR match 16 < lazyBelow && i + 3 < size
+                then longest head1 prev1 (i + 1)
+                else 0
+              in if shiftR later 16 > shiftR match 16
+              then scan
+                  (i + 1)
+                  (i + 1 + shiftR later 16)
+                  head1
+                  prev1
+                  (Unsafe.set
+                     (count + 1)
+                     later
+                     (Unsafe.set count (byteAt i) tokens))
+                  (count + 2)
+              else scan
+                  (i + 1)
+                  (i + shiftR match 16)
+                  head1
+                  prev1
+                  (Unsafe.set count match tokens)
+                  (count + 1)
+  -- (how often each literal/length symbol is among the tokens, the
+  -- block's end once)
+  literalCounts : Array Int -> Int -> Array Int
+  literalCounts tokens count = from 0 (Unsafe.set 256 1 (Array.replicate 286 0))
+    where
+    from : Int -> Array Int -> Array Int
+    from k counts =
+      if k >= count then counts
+      else let t : Int = Array.arrayIndex tokens k
+           in from
+             (k + 1)
+             (Unsafe.modify
+                (if t < 256 then t
+                 else 257 + Array.arrayIndex lengthSymbols (shiftR t 16))
+                (\c -> c + 1)
+                counts)
+  -- (how often each distance symbol is)
+  distanceCounts : Array Int -> Int -> Array Int
+  distanceCounts tokens count = from 0 (Array.replicate 30 0)
+    where
+    from : Int -> Array Int -> Array Int
+    from k counts =
+      if k >= count then counts
+      else let t : Int = Array.arrayIndex tokens k
+           in if t < 256 then from (k + 1) counts
+           else from
+               (k + 1)
+               (Unsafe.modify
+                  (distanceSymbol (and t 65535))
+                  (\c -> c + 1)
+                  counts)
+  -- (how many bits the tokens' lengths and distances take after their
+  -- codes)
+  extraBits : Array Int -> Array Int -> Int
+  extraBits literals distances = bitsBy distances distanceExtras 30 + from 0 0
+    where
+    from : Int -> Int -> Int
+    from k sum =
+      if k >= 29 then sum
+      else from
+          (k + 1)
+          (sum
+           + Array.arrayIndex literals (257 + k)
+             * Array.arrayIndex lengthExtras k)
+  -- (the tokens from the `k`th written by the codes given, then the
+  -- block's end)
+  coded : Array Int
+        -> Int
+        -> Array Int
+        -> Array Int
+        -> Int
+        -> String
+        -> Int
+        -> Int
+        -> Written
+  coded tokens count literals distances k out buffer bits =
+    if bits >= 8
+    then coded
+        tokens
+        count
+        literals
+        distances
+        k
+        (out ^ String.fromByte (UInt8.fromInt (and buffer 255)))
+        (shiftR buffer 8)
+        (bits - 8)
+    else if k >= count
+    then (let end : Int = Array.arrayIndex literals 256
+          in drained
+            out
+            (or buffer (shiftL (shiftR end 4) bits))
+            (bits + and end 15))
+    else let t : Int = Array.arrayIndex tokens k
+         in if t < 256
+         then (let code : Int = Array.arrayIndex literals t
+               in coded
+                 tokens
+                 count
+                 literals
+                 distances
+                 (k + 1)
+                 out
+                 (or buffer (shiftL (shiftR code 4) bits))
+                 (bits + and code 15))
+         else let length : Int = shiftR t 16
+              in let distance : Int = and t 65535
+              in let ls : Int = Array.arrayIndex lengthSymbols length
+              in let lc : Int = Array.arrayIndex literals (257 + ls)
+              in let ln : Int = and lc 15
+              in let le : Int = Array.arrayIndex lengthExtras ls
+              in let ds : Int = distanceSymbol distance
+              in let dc : Int = Array.arrayIndex distances ds
+              in let dn : Int = and dc 15
+              in let de : Int = Array.arrayIndex distanceExtras ds
+              in coded
+                tokens
+                count
+                literals
+                distances
+                (k + 1)
+                out
+                (or
+                   (or
+                      (or
+                         (or buffer (shiftL (shiftR lc 4) bits))
+                         (shiftL
+                            (length - Array.arrayIndex lengthBases ls)
+                            (bits + ln)))
+                      (shiftL (shiftR dc 4) (bits + ln + le)))
+                   (shiftL
+                      (distance - Array.arrayIndex distanceBases ds)
+                      (bits + ln + le + dn)))
+                (bits + ln + le + dn + de)
+  -- (the input's bytes from `from` up to `to` written as stored blocks,
+  -- the last marked the last where `final`)
+  stored : Bool -> Int -> Int -> Written -> Written
+  stored final from to w =
+    let n : Int = if to - from > storedMost then storedMost else to - from
+    in let last : Bool = from + n >= to
+    in let headed =
+      put
+        (xor n 65535)
+        16
+        (put n 16 (padded (put (if final && last then 1 else 0) 3 w)))
+    in let held : Written =
+      { out = headed.out ^ Bytes.asString (Bytes.slice from (from + n) input)
+      , buffer = 0
+      , count = 0
+      }
+    in if last then held else stored final (from + n) to held
+  -- (a block written: the input's bytes from `from` up to `to`, as the
+  -- tokens have them, the shortest way)
+  written : Bool -> Int -> Int -> Array Int -> Int -> Written -> Written
+  written final from to tokens count w =
+    let literals = literalCounts tokens count
+    in let distances = distanceCounts tokens count
+    in let literalLengths = lengthsOf 15 literals 286
+    in let distanceLengths = lengthsOf 15 distances 30
+    in let header = headerOf literalLengths distanceLengths
+    in let extra : Int = extraBits literals distances
+    in let own : Int =
+      headerBits header
+      + bitsBy literals literalLengths 286
+      + bitsBy distances distanceLengths 30
+      + extra
+    in let fixed : Int =
+      bitsBy literals fixedLiteralLengths 286
+      + bitsBy distances fixedDistanceLengths 30
+      + extra
+    in let asIs : Int =
+      8 * (to - from) + 40 * ((to - from + storedMost) / storedMost)
+    in if asIs <= own && asIs <= fixed then stored final from to w
+    else if fixed <= own
+    then (let begun = put (if final then 3 else 2) 3 w
+          in coded
+            tokens
+            count
+            fixedLiteralCodes
+            fixedDistanceCodes
+            0
+            begun.out
+            begun.buffer
+            begun.count)
+    else let begun = headerPut header (put (if final then 5 else 4) 3 w)
+         in coded
+           tokens
+           count
+           (codesOf literalLengths 286)
+           (codesOf distanceLengths 30)
+           0
+           begun.out
+           begun.buffer
+           begun.count
+  -- (the blocks from byte `at` on, after what is written)
+  blocks : Int -> Array Int -> Array Int -> Written -> Bytes
+  blocks at head prev w =
+    let s = scan at at head prev (Array.replicate (blockTokens + 2) 0) 0
+    in let done = written (s.at >= size) at s.at s.tokens s.count w
+    in if s.at >= size then Bytes.fromString (padded done).out
+    else blocks s.at s.head s.prev done

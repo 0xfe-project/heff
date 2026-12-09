@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.flate, std.gzip and std.zlib compress: `Flate.compress`, `Gzip.compress` and `Zlib.compress`, each `Bytes -> Bytes`, all the bytes at once, written in heff -- matches found within 32 KiB by a hash of three bytes, one given up for a longer a byte later, each block by codes of its own, the fixed codes or stored, whichever is shortest. What they write any inflater reads, within about 1% of `gzip -6` in size, at about a fifth of its speed. No levels, and nothing compressed a piece at a time yet.
 - std.http.files: `Files.file path request` and `Files.under root segments request` answer with a file: its type by its extension, `ETag` and `Last-Modified`, `304` to a request that has it, a part to a `Range` (`206`, `416`), its body pulled from the disk 64 KiB at a time. A path that would leave `root`, or names a hidden file, is `404`.
 - std.http.bocserver: a `Pulled` head that says its `Content-Length` is written with it, its body not in chunks; std.http.wire's `sizedHead` writes such a head.
 - std.http.bocserver: `serve (answerWithin := ms)` answers `503` a request its handler has had that long and not answered, and closes its connection; `serve (stopWithin := ms)` closes the connections still open that long after the listener is closed. Neither is minded unless given.
