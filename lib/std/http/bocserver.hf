@@ -238,6 +238,67 @@
 --          (Stream.source (pieces b 0)))
 -- ```
 --
+-- A request's body is read whole before its handler has the request,
+-- `body` bytes at most.  One that should not be -- an upload longer
+-- than memory should hold, one refused by its head, one passed on as it
+-- comes -- is taken at its head: `serve (receiving := Just f)` asks `f`
+-- of every request that has a body, once its head is read and none of
+-- the body.  `Nothing` leaves it to the handler, as any; else what `f`
+-- gives is called at once with the body as a source and the request's
+-- responder.  Each pull, an act awaited, reads a piece from the client,
+-- so no more than a piece is held, and `body` is not minded: what is too
+-- long is the taker's to say, by the head or as it counts.  The source
+-- ends `Right` once the body is all pulled, `Left` where it is cut
+-- (`BodyError`).  A client that waits for `100 Continue` is sent it at
+-- the first pull, so one refused by its head sends nothing.  A
+-- connection is read on for its next request once the answer is written
+-- and the body all pulled; answered with body left, it is closed, what
+-- the client still sends let go of.  The source is of the server's
+-- world, and what takes it of the handler's, which may throw: pulling,
+-- in the server's world, is lifted there (`lift`).
+--
+-- ```haskell
+-- import boc as BOC
+-- import bytes as Bytes
+-- import co
+-- import exception
+-- import std.http.bocserver as BocServer
+-- import std.http.server as Server
+-- import stream as Stream
+--
+-- -- | a body pulled to its end, its bytes counted: answered how many
+-- counted : {e : HFunctor}
+--         -> {{bc : BOC.boc <: e}}
+--         -> BocServer.Responder e Empty
+--         -> Int
+--         -> Stream.Source e Bytes (Either BocServer.BodyError Unit)
+--         -> Co e Unit
+-- counted respond n body = do
+--   with step := BOC.await body do
+--     case step of
+--       Next b more -> counted respond (n + Bytes.length b) more
+--       Done (Right u) ->
+--         respond (Whole (Server.plain 201 (show n ^ " bytes\n")))
+--       Done (Left why) -> respond (Whole (Server.plain 400 (show why ^ "\n")))
+--
+-- -- | whether a request says its body is longer than a gibibyte
+-- tooLong : Server.Request -> Bool
+-- tooLong r = case Server.header "Content-Length" r of
+--   Just n -> fromMaybe 0 (parseInt n) > 1024 * 1024 * 1024
+--   Nothing -> False
+--
+-- -- | `POST /files` taken at its head: refused there where it is too
+-- -- | long, none of it read; else pulled a piece at a time
+-- uploads : {e : HFunctor} -> {{bc : BOC.boc <: e}} -> BocServer.Receiving e Empty
+-- uploads r =
+--   if r.method == "POST" && r.target == "/files"
+--   then Just
+--       (\body respond ->
+--          if tooLong r then respond (Whole (Server.plain 413 "too long\n"))
+--          else lift (counted respond 0 body))
+--   else Nothing
+-- ```
+--
 -- What is done around every request is a function around the handler,
 -- its request and its responder in hand: a request refused before the
 -- handler has it; and, the responder given on another that changes what
@@ -347,6 +408,9 @@ module std.http.bocserver
   , failed
   , Responder
   , Answer(..)
+  , BodyError(..)
+  , instanceShowBodyError
+  , Receiving
   , statusOf
   , headChanged
   , Streaming
@@ -489,6 +553,33 @@ type Responder (e : HFunctor) (err : Type) =
 -- The cowns
 --------------------------------------------------------------------------------
 
+-- | Why a request's body, pulled, ended before its end: its client gone,
+-- | or the connection closed (`BodyGone`); nothing of it sent within
+-- | `idle` milliseconds (`BodyTimedOut`); or its chunks not written as
+-- | chunks are (`BodyMalformed`).
+data BodyError = BodyGone | BodyTimedOut | BodyMalformed
+
+instance instanceShowBodyError : Show BodyError
+instanceShowBodyError = { show = said }
+  where
+  said : BodyError -> String
+  said BodyGone = "the client is gone before its body's end"
+  said BodyTimedOut = "nothing of the body was sent in time"
+  said BodyMalformed = "the body's chunks are not written as chunks are"
+
+-- | What `serve` asks of a request once its head is read, before any of
+-- | its body, where it is given one (`receiving`): `Nothing`, the body
+-- | read whole and the request handed to the handler, as any is; or what
+-- | takes the request there, given its body as a source, each piece
+-- | read as it is pulled, and its responder.  The source ends `Right`
+-- | once the body is all pulled, `Left` where it is cut.
+type Receiving (e : HFunctor) (err : Type) =
+  Server.Request
+  -> Maybe
+    (Stream.Source e Bytes (Either BodyError Unit)
+     -> Responder e err
+     -> Co (exception err <+> e) Unit)
+
 -- (what the outbox has: bytes to write; or what is to be done once
 -- those before it are written)
 data Out (e : HFunctor) = Piece Bytes | Then (Co e Unit)
@@ -517,6 +608,8 @@ type Exchange (e : HFunctor) =
   , halt : Maybe Bytes
   , quiet : Bool
   , gone : Co e Unit
+  , drawn : Bool
+  , after : Bytes
   }
 
 -- (a connection's inbox: whether the connection is closed; whether the
@@ -553,6 +646,7 @@ type Serving (e : HFunctor) (err : Type) =
         -> Responder e err
         -> Co (exception err <+> e) Unit
   , thrown : Server.Request -> err -> Co e Server.Response
+  , receiving : Maybe (Receiving e err)
   }
 
 -- (a connection: the server's, its socket, its number among the
@@ -575,6 +669,8 @@ exchangeBegun =
   , halt = Nothing
   , quiet = True
   , gone = pure ()
+  , drawn = False
+  , after = Bytes.empty
   }
 
 -- What is written
@@ -1042,6 +1138,206 @@ refused idle c status = do
       drained idle c 0
     Left err -> pure ()
 
+-- (this side shut down, and what the client still sends drained: for a
+-- connection closed with a body not all pulled)
+shutDrained : {e : HFunctor}
+            -> {rg : Type}
+            -> {{nt : Net.net <: e}}
+            -> Int
+            -> With rg Net.TcpStream
+            -> Co e Unit
+shutDrained idle c = do
+  _ <- Net.shutdown c
+  drained idle c 0
+
+-- A request's body, pulled
+--------------------------------------------------------------------------------
+
+-- (what was read after a request: bytes, known as it is handed to its
+-- handler; or, its body pulled, known once that is all pulled, and kept
+-- in its exchange)
+data Rest = RestRead Bytes | RestLate
+
+-- (whether what was read after a request is known only later)
+late : Rest -> Bool
+late RestLate = True
+late (RestRead b) = False
+
+-- (the bytes read after a request, where they are known)
+restKnown : Rest -> Bytes
+restKnown (RestRead b) = b
+restKnown RestLate = Bytes.empty
+
+-- | The most a body sent in chunks and pulled may be, which is no
+-- | limit: 2^56 bytes, a chunk's size read below where 16 times it
+-- | would not be an `Int`.
+pulledMost : Int
+pulledMost = 72057594037927936
+
+-- (a body all pulled, `rest` read after it)
+drawnAll : {e : HFunctor}
+         -> Bytes
+         -> (Exchange e, Outbox e)
+         -> (Exchange e, Outbox e)
+drawnAll rest (x, o) = ({ x | drawn = True, after = rest }, o)
+
+-- (the client told to send its body, where no answer was given yet)
+continuing : {e : HFunctor} -> (Exchange e, Outbox e) -> (Exchange e, Outbox e)
+continuing (x, o) =
+  if x.answered then (x, o)
+  else (x, piece b["HTTP/1.1 100 Continue\r\n\r\n"] o)
+
+-- (why a read of a body failed)
+cutBy : Net.NetError -> BodyError
+cutBy why = if isTimeout why then BodyTimedOut else BodyGone
+
+-- (a body of a length, `left` bytes of it to pull, `have` read and not
+-- yet given: given, then more read as it is pulled; at its end, what
+-- was read after it kept)
+lengthDrawn : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> Connection e rg err
+            -> BOC.Cown (Exchange e)
+            -> Bytes
+            -> Int
+            -> Stream.Source e Bytes (Either BodyError Unit)
+lengthDrawn cn ex have left =
+  if left <= 0
+  then do
+    exchanged ex cn.outbox (drawnAll have)
+    pure (Done (Right ()))
+  else if Bytes.length have > 0
+  then let m : Int =
+         if left < Bytes.length have then left else Bytes.length have
+       in pure
+         (Next
+            (Bytes.slice 0 m have)
+            (lengthDrawn
+               cn
+               ex
+               (Bytes.slice m (Bytes.length have) have)
+               (left - m)))
+  else do
+    got <-
+      Net.read
+        (timeout := cn.server.idle)
+        cn.socket
+        (if left < Wire.readSize then left else Wire.readSize)
+    case got of
+      Right b ->
+        if Bytes.length b == 0 then pure (Done (Left BodyGone))
+        else lengthDrawn cn ex b left
+      Left why -> pure (Done (Left (cutBy why)))
+
+-- (a body sent in chunks, read so far: the data read given, then more
+-- read as it is pulled; at its end, what was read after it kept)
+chunksDrawn : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> Connection e rg err
+            -> BOC.Cown (Exchange e)
+            -> Wire.Dechunked
+            -> Stream.Source e Bytes (Either BodyError Unit)
+chunksDrawn cn ex (BodyRead body rest) =
+  if Bytes.length body > 0
+  then pure (Next body (chunksDrawn cn ex (BodyRead Bytes.empty rest)))
+  else do
+    exchanged ex cn.outbox (drawnAll rest)
+    pure (Done (Right ()))
+chunksDrawn cn ex (ChunksRefused status) = pure (Done (Left BodyMalformed))
+chunksDrawn cn ex (ChunksToCome st) =
+  let read = leftOf st.parts
+  in if Bytes.length read > 0
+  then pure (Next read (chunksDrawn cn ex (ChunksToCome { st | parts = Nil })))
+  else do
+    got <- Net.read (timeout := cn.server.idle) cn.socket Wire.readSize
+    case got of
+      Right b ->
+        if Bytes.length b == 0 then pure (Done (Left BodyGone))
+        else chunksDrawn cn ex (Wire.feedChunks st b)
+      Left why -> pure (Done (Left (cutBy why)))
+
+-- (a request's body as its source: `have` read of it with its head)
+bodyDrawn : {e : HFunctor}
+          -> {rg err : Type}
+          -> {{bc : BOC.boc <: e}}
+          -> {{nt : Net.net <: e}}
+          -> Connection e rg err
+          -> BOC.Cown (Exchange e)
+          -> Bytes
+          -> Wire.BodyIs
+          -> Stream.Source e Bytes (Either BodyError Unit)
+bodyDrawn cn ex have (Length n) = lengthDrawn cn ex have n
+bodyDrawn cn ex have Chunked =
+  let none = Wire.chunks
+  in chunksDrawn cn ex (Wire.feedChunks { none | most = pulledMost } have)
+bodyDrawn cn ex have (Refuse status) = pure (Done (Left BodyMalformed))
+
+-- (a request's body as its source, its client told to send it at the
+-- first pull, where it waits to be and has sent none)
+bodyAsked : {e : HFunctor}
+          -> {rg err : Type}
+          -> {{bc : BOC.boc <: e}}
+          -> {{nt : Net.net <: e}}
+          -> Connection e rg err
+          -> BOC.Cown (Exchange e)
+          -> Server.Request
+          -> Bytes
+          -> Wire.BodyIs
+          -> Stream.Source e Bytes (Either BodyError Unit)
+bodyAsked cn ex r have is =
+  if Wire.expects r && Bytes.length have == 0
+  then do
+    exchanged ex cn.outbox continuing
+    bodyDrawn cn ex have is
+  else bodyDrawn cn ex have is
+
+-- (a request taken at its head: the request, how its body is sent, where
+-- that starts in what is read, and what takes it)
+data Early (e : HFunctor) (err : Type)
+  = MkEarly Server.Request Wire.BodyIs Int (Stream.Source
+                                              e
+                                              Bytes
+                                              (Either BodyError Unit)
+                                            -> Responder e err
+                                            -> Co (exception err <+> e) Unit)
+
+-- (a request that has a body, taken at its head where `taken` says so)
+earlyBody : {e : HFunctor}
+          -> {err : Type}
+          -> Server.Request
+          -> Int
+          -> Wire.BodyIs
+          -> Receiving e err
+          -> Maybe (Early e err)
+earlyBody r at (Refuse status) taken = Nothing
+earlyBody r at (Length n) taken =
+  if n == 0 then Nothing
+  else maybe Nothing (\take -> Just (MkEarly r (Length n) at take)) (taken r)
+earlyBody r at Chunked taken =
+  maybe Nothing (\take -> Just (MkEarly r Chunked at take)) (taken r)
+
+-- (the request whose head is read, in `buf`, its blank line looked for
+-- from `from`: taken at its head, where the server is given what takes
+-- such and that takes it)
+earlyIn : {e : HFunctor}
+        -> {err : Type}
+        -> Maybe (Receiving e err)
+        -> Net.Address
+        -> Bytes
+        -> Int
+        -> Maybe (Early e err)
+earlyIn Nothing peer buf from = Nothing
+earlyIn (Just taken) peer buf from =
+  let i = Wire.blankIn buf Bytes.empty from
+  in if i < 0 then Nothing
+  else case Wire.parseHead peer (show (Bytes.slice 0 i buf)) of
+    Nothing -> Nothing
+    Just r -> earlyBody r (i + 4) (Wire.bodyOf pulledMost r) taken
+
 -- Closing, and the writer
 --------------------------------------------------------------------------------
 
@@ -1504,17 +1800,37 @@ mutual
          -> Co e (Inbox e)
   headed cn i pg at = do
     let buf = leftOf pg.parts
-    case Wire.requestIn (from := at) (most := cn.server.body) cn.peer buf of
-      Left wanted -> do
-        let more = wanting pg buf at wanted
-        if expectsOf wanted && not pg.continued
-        then do
-          with o := cn.outbox do
-            o := piece b["HTTP/1.1 100 Continue\r\n\r\n"] o
-          reading cn (sizeFor more) { more | continued = True }
-        else reading cn (sizeFor more) more
-        pure i
-      Right g -> answered cn i g
+    case earlyIn cn.server.receiving cn.peer buf at of
+      Just (MkEarly r is from take) ->
+        handed
+          cn
+          i
+          r
+          RestLate
+          (\ex ->
+             take
+               (bodyAsked
+                  cn
+                  ex
+                  r
+                  (Bytes.slice from (Bytes.length buf) buf)
+                  is))
+          i.exchange
+      Nothing -> case Wire.requestIn
+          (from := at)
+          (most := cn.server.body)
+          cn.peer
+          buf of
+        Left wanted -> do
+          let more = wanting pg buf at wanted
+          if expectsOf wanted && not pg.continued
+          then do
+            with o := cn.outbox do
+              o := piece b["HTTP/1.1 100 Continue\r\n\r\n"] o
+            reading cn (sizeFor more) { more | continued = True }
+          else reading cn (sizeFor more) more
+          pure i
+        Right g -> answered cn i g
 
   -- (what is read of a request's body: more read, where too little is;
   -- else the request handed to the handler)
@@ -1569,7 +1885,8 @@ mutual
            -> Inbox e
            -> Wire.Got
            -> Co e (Inbox e)
-  answered cn i (Asked r rest) = handed cn i r rest i.exchange
+  answered cn i (Asked r rest) =
+    handed cn i r (RestRead rest) (\ex -> cn.server.handler r) i.exchange
   answered cn i (Refused status) = do
     refusing cn status
     pure i
@@ -1587,17 +1904,20 @@ mutual
          -> Connection e rg err
          -> Inbox e
          -> Server.Request
-         -> Bytes
+         -> Rest
+         -> (BOC.Cown (Exchange e)
+             -> Responder e err
+             -> Co (exception err <+> e) Unit)
          -> Maybe (BOC.Cown (Exchange e))
          -> Co e (Inbox e)
-  handed cn i r rest (Just ex) = do
+  handed cn i r rest run (Just ex) = do
     now <- Time.now
     let date = Server.httpDate now
     outcome <-
       attempt
         err
-        (cn.server.handler
-           r
+        (run
+           ex
            (\a ->
               exchanged ex cn.outbox (answering cn ex r rest (dated date a))))
     case outcome of
@@ -1609,7 +1929,7 @@ mutual
             cn.outbox
             (answering cn ex r rest (dated date (Whole res)))
         pure i
-  handed cn i r rest Nothing = do
+  handed cn i r rest run Nothing = do
     closer cn
     pure i
 
@@ -1622,7 +1942,7 @@ mutual
             -> Connection e rg err
             -> BOC.Cown (Exchange e)
             -> Server.Request
-            -> Bytes
+            -> Rest
             -> Answer e err
             -> (Exchange e, Outbox e)
             -> (Exchange e, Outbox e)
@@ -1642,7 +1962,7 @@ mutual
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
            -> Server.Request
-           -> Bytes
+           -> Rest
            -> Answer e err
            -> (Exchange e, Outbox e)
            -> (Exchange e, Outbox e)
@@ -1653,7 +1973,7 @@ mutual
       || Wire.connectionSays "close" res.headers
     in ( x
        , thenDo
-         (afterAnswer cn close True rest)
+         (afterOf cn ex close True rest)
          (piece
             (Wire.responseBytes
                (Wire.connectionWord r close)
@@ -1705,7 +2025,7 @@ mutual
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
            -> Server.Request
-           -> Bytes
+           -> Rest
            -> Server.Head
            -> Body e err
            -> Bool
@@ -1719,7 +2039,7 @@ mutual
         (chunked && not (Wire.bodiless h.status))
         h
     in if Wire.bodiless h.status || r.method == "HEAD"
-    then (x, thenDo (afterAnswer cn close True rest) (piece head o))
+    then (x, thenDo (afterOf cn ex close True rest) (piece head o))
     else streamBegun
         cn
         ex
@@ -1741,7 +2061,7 @@ mutual
               -> {{clock : Time.time <: e}}
               -> Connection e rg err
               -> BOC.Cown (Exchange e)
-              -> Bytes
+              -> Rest
               -> Body e err
               -> Way
               -> Bool
@@ -1759,7 +2079,7 @@ mutual
              (streamStep
                 cn.server.most
                 way
-                (afterAnswer cn close False Bytes.empty)
+                (afterStream cn ex close rest)
                 b))
     in ( { x
          | going = True
@@ -1779,7 +2099,7 @@ mutual
            -> Connection e rg err
            -> BOC.Cown (Exchange e)
            -> Server.Request
-           -> Bytes
+           -> Rest
            -> Socket e err
            -> WebSocket.Handshake
            -> (Exchange e, Outbox e)
@@ -1792,7 +2112,7 @@ mutual
       , gone = goneWith s.gone (socketSender cn ex)
       }
     , thenDo
-      (socketOpening cn ex s rest)
+      (socketOpening cn ex s (restKnown rest))
       (piece
          (Wire.takeoverHead
             { status = 101, headers = WebSocket.upgradeHeaders key })
@@ -1823,6 +2143,46 @@ mutual
           { i | exchange = Nothing, kept = Bytes.empty }
           again
           (Bytes.append i.kept rest))
+
+  -- (what comes once an answer is written, `rest` read after its
+  -- request: where that is known once the request's body is all pulled,
+  -- and it is not, the connection closed, what the client still sends of
+  -- it let go of)
+  afterOf : {e : HFunctor}
+          -> {rg err : Type}
+          -> {{bc : BOC.boc <: e}}
+          -> {{nt : Net.net <: e}}
+          -> {{clock : Time.time <: e}}
+          -> Connection e rg err
+          -> BOC.Cown (Exchange e)
+          -> Bool
+          -> Bool
+          -> Rest
+          -> Co e Unit
+  afterOf cn ex close again (RestRead rest) = afterAnswer cn close again rest
+  afterOf cn ex close again RestLate = do
+    with x := ex do
+      if x.drawn then afterAnswer cn close True x.after
+      else do
+        with _ := BOC.await (shutDrained cn.server.idle cn.socket) do
+          closer cn
+
+  -- (what comes once a stream is finished: its connection's read, which
+  -- waits, the next request's; or, its request's body pulled, as after
+  -- any answer)
+  afterStream : {e : HFunctor}
+              -> {rg err : Type}
+              -> {{bc : BOC.boc <: e}}
+              -> {{nt : Net.net <: e}}
+              -> {{clock : Time.time <: e}}
+              -> Connection e rg err
+              -> BOC.Cown (Exchange e)
+              -> Bool
+              -> Rest
+              -> Co e Unit
+  afterStream cn ex close (RestRead rest) =
+    afterAnswer cn close False Bytes.empty
+  afterStream cn ex close RestLate = afterOf cn ex close True RestLate
 
   -- (the next request read, `rest` read of it already, where there is
   -- some; else by a read, `again`, or, after a stream, by the read it
@@ -1871,7 +2231,7 @@ mutual
           -> Way
           -> Body e err
           -> Sender Bytes
-          -> Bytes
+          -> Rest
           -> Co e Unit
   opening cn ex way s out rest = do
     outcome <- bodyOpened ex cn.outbox way s out
@@ -1879,10 +2239,10 @@ mutual
       Left thrown -> closer cn
       Right u -> do
         with i := cn.inbox do
-          if i.closed then pure ()
-          else if Bytes.length rest > 0
+          if i.closed || late rest then pure ()
+          else if Bytes.length (restKnown rest) > 0
           then do
-            i := { i | kept = rest }
+            i := { i | kept = restKnown rest }
           else listening
               cn
               ex
@@ -2108,7 +2468,9 @@ failed r what = pure (Server.plain 500 "internal server error\n")
 -- | connection it would have had, and the program has none left for a
 -- | file or a request of its own.  A request whose body is longer than
 -- | `body` bytes (64 MiB, 64 * 1024 * 1024, where none is given) is
--- | refused `413`, by its `Content-Length` before any of it is read.  The
+-- | refused `413`, by its `Content-Length` before any of it is read.  A
+-- | request `receiving` takes (`Receiving`) is handed over at its head,
+-- | its body a source pulled a piece at a time, of any length.  The
 -- | handler, of the server's world,
 -- | may throw an `err`: its request is answered by `thrown`'s response,
 -- | given the request and what was thrown, where it may be said, the
@@ -2129,6 +2491,7 @@ serve : {e : HFunctor}
       -> (err : Type)
       -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
       Nothing}
+      -> {receiving : Maybe (Receiving e err) := Nothing}
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
       -> {{clock : Time.time <: e}}
@@ -2152,6 +2515,7 @@ serve err l handle = do
       , served = served
       , handler = handle
       , thrown = fromMaybe failed thrown
+      , receiving = receiving
       }
       l
 
@@ -2168,6 +2532,7 @@ servedOn : {e : HFunctor}
          -> (body : Int)
          -> (err : Type)
          -> (thrown : Maybe (Server.Request -> err -> Co e Server.Response))
+         -> (receiving : Maybe (Receiving e err))
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
          -> {{clock : Time.time <: e}}
@@ -2178,7 +2543,7 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin pending heartbeat ping connections body err thrown handle l = do
+servedOn idle headerWithin pending heartbeat ping connections body err thrown receiving handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
@@ -2189,6 +2554,7 @@ servedOn idle headerWithin pending heartbeat ping connections body err thrown ha
       (body := body)
       err
       (thrown := thrown)
+      (receiving := receiving)
       l
       handle
   with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
@@ -2216,6 +2582,7 @@ served : {e : HFunctor}
        -> (err : Type)
        -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
        Nothing}
+       -> {receiving : Maybe (Receiving e err) := Nothing}
        -> {{bc : BOC.boc <: e}}
        -> {{nt : Net.net <: e}}
        -> {{clock : Time.time <: e}}
@@ -2241,5 +2608,6 @@ served err address handle = do
          body
          err
          thrown
+         receiving
          handle)
   pure (either Left (\at -> at) listened)

@@ -11,7 +11,9 @@
 -- stream kept in another, `/pump` 64 KiB to each; `/ws`, a socket, each
 -- message sent back; `/echo`, its body; `/log`, each `gone` called so
 -- far, a line each; `/pulled`, 4 MiB pulled 64 KiB at a time;
--- `/changed`, `/stream`'s answer, its head changed.
+-- `/changed`, `/stream`'s answer, its head changed.  Taken at its head,
+-- its body pulled: `/upload`, answered how many bytes it was; `/mirror`,
+-- its body sent back as it is pulled; `/refuse`, `413`, none of it pulled.
 
 module test.node.boc-streams
 
@@ -32,6 +34,7 @@ import std.time
 import resource
 import stream as Stream
 import string as String
+import uint8 as UInt8
 
 -- | What a handler throws.
 data Thrown = MkThrown
@@ -196,6 +199,57 @@ answering k l r respond =
     pure ()
   else respond (Whole (Server.plain 200 r.target))
 
+-- (a body pulled to its end: answered how many bytes it was and what
+-- they add up to, or why it was cut)
+measured : {e : HFunctor}
+         -> {{bc : BOC.boc <: e}}
+         -> BocServer.Responder e Thrown
+         -> Int
+         -> Int
+         -> Stream.Source e Bytes (Either BocServer.BodyError Unit)
+         -> Co e Unit
+measured respond n sum src = do
+  with step := BOC.await src do
+    case step of
+      Next b more ->
+        measured
+          respond
+          (n + Bytes.length b)
+          (Bytes.foldl (\acc x -> acc + UInt8.toInt x) sum b)
+          more
+      Done (Right u) ->
+        respond (Whole (Server.plain 200 (show n ^ " bytes, sum " ^ show sum)))
+      Done (Left why) -> respond (Whole (Server.plain 400 (show why)))
+
+-- (a body's source as one a response is pulled from)
+mirrored : {e : HFunctor}
+         -> Stream.Source e Bytes (Either BocServer.BodyError Unit)
+         -> Stream.Source e Bytes Unit
+mirrored src =
+  bind src (\step -> case step of
+    Next b more -> pure (Next b (mirrored more))
+    Done end -> pure (Done ()))
+
+-- (the requests taken at their heads)
+receiving : {e : HFunctor}
+          -> {{bc : BOC.boc <: e}}
+          -> BocServer.Receiving e Thrown
+receiving r =
+  if r.target == "/upload"
+  then Just (\body respond -> lift (measured respond 0 0 body))
+  else if r.target == "/mirror"
+  then Just
+      (\body respond ->
+         respond
+           (Pulled
+              { status = 200
+              , headers = [("Content-Type", "application/octet-stream")]
+              }
+              (mirrored body)))
+  else if r.target == "/refuse"
+  then Just (\body respond -> respond (Whole (Server.plain 413 "too long\n")))
+  else Nothing
+
 -- (the n-th argument, a number, or `fallback`)
 argument : List String -> Int -> Int -> Int
 argument argv n fallback =
@@ -224,6 +278,7 @@ program = do
            (heartbeat := argument argv 2 15000)
            (ping := argument argv 3 30000)
            Thrown
+           (receiving := Just receiving)
            l
            (answering (e := e) k l))
   case r of

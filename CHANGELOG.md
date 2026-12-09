@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.http.bocserver: `serve (receiving := Just f)` takes a request at its head, before its body: `f request` is `Nothing`, the body read whole as before, or what is given the body as a `Stream.Source` of bytes, each piece read from the client as it is pulled, and the responder. An upload of any length in a piece's memory, a body refused by its head with none of it read, a body passed on as it comes (`Pulled`). The source ends `Left` a `BodyError` where it is cut.
 - std.http.bocserver: `Pulled head source` answers with a body pulled from a `Stream.Source` of bytes, its next piece once the one before is written: a body of any length in a piece's memory, however slow its client and whatever `pending` is.
 - std.http.bocserver: `headChanged change answer` changes an answer's status and headers, whichever answer it is, and `statusOf` reads its status: a function around a handler gives it a responder that changes every answer (a CORS header), or refuses a request before it (a token).
 - std.http.bocserver: every response has a `Date` header, where its handler gave none.

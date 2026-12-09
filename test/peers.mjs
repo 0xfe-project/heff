@@ -573,6 +573,54 @@ if (mode === "streams") {
     await Promise.race([c.ended, wait(5000)]);
     said("a body pulled, past what may be pending", `${body.slice(0, 12)}, ${(body.match(/x/g) || []).length} bytes, then ${c.text().slice(body.length).split("\r\n\r\n")[1]}`);
   }
+  {
+    const lump = Buffer.from(Array.from({ length: 65536 }, (_, k) => k % 251));
+    const sumOf = (n) => { let t = 0; for (let k = 0; k < n; k++) t += lump[k % 65536]; return t; };
+    const bodyOf = (t, n = 0) => t.split("\r\n\r\n").slice(1 + n).join("\r\n\r\n");
+    const c = await opened();
+    c.s.write("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 3145728\r\n\r\n");
+    for (let k = 0; k < 48; k++) { c.s.write(lump); if (k % 8 === 7) await wait(20); }
+    await c.until((b) => b.toString("latin1").includes(" bytes, sum "), 20000);
+    c.s.write("GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await Promise.race([c.ended, wait(5000)]);
+    said("a body of a length, pulled", `${c.text().includes(`3145728 bytes, sum ${sumOf(3145728)}`)}, then ${c.text().endsWith("/hello")}`);
+    const k = await opened();
+    k.s.write("POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+    await wait(50);
+    k.s.write("lo\r\n7;ext=1\r\n, world\r\n0\r\nX-Trailer: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await Promise.race([k.ended, wait(5000)]);
+    said("a body in chunks, pulled, and another request", `${k.text().includes("12 bytes, sum 1160")}, then ${k.text().endsWith("/hello")}`);
+    const e = await opened();
+    e.s.write("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+    const told = await e.until((b) => b.toString("latin1").includes("100 Continue\r\n\r\n"));
+    e.s.write("hello");
+    await Promise.race([e.ended, wait(5000)]);
+    said("a body waited for, pulled", `${told}, ${bodyOf(e.text(), 1)}`);
+    const r = await opened();
+    r.s.write("POST /refuse HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\nExpect: 100-continue\r\n\r\n");
+    const closed = await ended(r, 5000);
+    said("a body refused by its head", `${r.text().split("\r\n")[0]}, continue sent: ${r.text().includes("100 Continue")}, closed: ${closed}`);
+    const m = await opened();
+    m.s.write("POST /mirror HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n");
+    for (let q = 0; q < 16; q++) { m.s.write(lump); await wait(5); }
+    await Promise.race([m.ended, wait(20000)]);
+    const back = m.bytes();
+    let same = 0;
+    for (let at = back.indexOf("\r\n\r\n") + 4; at < back.length;) {
+      const end = back.indexOf("\r\n", at), n = parseInt(back.slice(at, end).toString("latin1"), 16);
+      if (!(n > 0)) break;
+      for (let q = 0; q < n; q++) if (back[end + 2 + q] === lump[(same + q) % 65536]) continue; else { same = -1e9; break; }
+      same += n;
+      at = end + 2 + n + 2;
+    }
+    said("a body sent back as it is pulled", `${same} bytes the same, ended: ${back.toString("latin1").endsWith("0\r\n\r\n")}`);
+    const g = await opened();
+    g.s.write("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789");
+    await wait(100);
+    g.s.end();
+    await Promise.race([g.ended, wait(5000)]);
+    said("a body cut", `${g.text().split("\r\n")[0]}, ${bodyOf(g.text())}`);
+  }
   // (two streams of events, each sent what is published; one closed by
   // its client, gone once; the other sent heartbeats while nothing is
   // published)
