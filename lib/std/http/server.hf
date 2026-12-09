@@ -10,7 +10,8 @@
 -- (`form`); a header by its name (`header`); a cookie by its name
 -- (`cookie`).  It answers with text (`plain`), with `json`, with `html`,
 -- by a `redirect`, and a method a path has not with `notAllowed`, its
--- `Allow` the methods it has; `setCookie` adds a cookie to a response.
+-- `Allow` the methods it has; `setCookie` adds a cookie to a response;
+-- `compressed` answers in gzip a request that takes it.
 --
 -- ```haskell
 -- import json as JSON
@@ -48,10 +49,14 @@ module std.http.server
   , cookieOf
   , setCookie
   , httpDate
+  , acceptsGzip
+  , compressible
+  , compressed
   )
 
 import bytes as Bytes
 import json as JSON
+import std.gzip as Gzip
 import std.http as HTTP
 import std.instant as Instant
 import std.localdate as LocalDate
@@ -434,3 +439,143 @@ cookieText c =
 setCookie : Cookie -> Response -> Response
 setCookie c res =
   { res | headers = res.headers ++ [("Set-Cookie", cookieText c)] }
+
+-- | Whether a request takes a body in gzip: its `Accept-Encoding` names
+-- | `gzip` (or `x-gzip`), or `*` where it does not, with a weight not 0.
+-- | >>> List.map (\(v : String) -> acceptsGzip { asking "/" | headers = [("Accept-Encoding", v)] }) ["gzip, deflate, br", "br;q=1.0, GZIP;q=0.5", "deflate, *;q=0.1", "gzip;q=0, *", "gzip; q=0.000", "identity", ""]
+-- | [True, True, True, False, False, False, False]
+-- | >>> acceptsGzip (asking "/")
+-- | False
+acceptsGzip : Request -> Bool
+acceptsGzip r =
+  let codings : List (String, Bool) =
+    List.map
+      weighed
+      (String.split
+         ","
+         (String.toLower (maybe "" id (header "accept-encoding" r))))
+  in case List.find (\c -> fst c == "gzip" || fst c == "x-gzip") codings of
+  Just c -> snd c
+  Nothing -> List.any (\c -> fst c == "*" && snd c) codings
+  where
+  nothing : String -> Bool
+  nothing weight = String.replace "0" "" (String.replace "." "" weight) == ""
+  taken : List String -> Bool
+  taken [] = True
+  taken (p :: rest) =
+    let param = String.trim p
+    in if String.startsWith "q=" param
+    then not
+        (nothing (String.trim (String.slice 2 (String.length param) param)))
+    else taken rest
+  weighed : String -> (String, Bool)
+  weighed item = case String.split ";" item of
+    [] -> ("", False)
+    name :: params -> (String.trim name, taken params)
+
+-- | Whether a body of the type is worth compressing: text, JSON, XML,
+-- | JavaScript, WebAssembly and what is made of them (`+json`, `+xml`),
+-- | not what is compressed already -- images, video, archives.
+-- | >>> List.map compressible ["text/html; charset=utf-8", "Application/JSON", "image/svg+xml", "application/problem+json", "application/wasm", "image/png", "application/zip", "application/octet-stream", ""]
+-- | [True, True, True, True, True, False, False, False, False]
+compressible : (contentType : String) -> Bool
+compressible contentType =
+  let kind =
+    String.trim
+      (String.toLower (maybe "" id (List.head (String.split ";" contentType))))
+  in String.startsWith "text/" kind
+  || String.endsWith "+json" kind
+  || String.endsWith "+xml" kind
+  || List.any
+    (\known -> known == kind)
+    [ "application/json"
+    , "application/javascript"
+    , "application/xml"
+    , "application/wasm"
+    , "application/x-ndjson"
+    , "application/x-www-form-urlencoded"
+    , "application/manifest+json"
+    , "image/bmp"
+    , "image/x-icon"
+    , "image/vnd.microsoft.icon"
+    ]
+
+-- | A body shorter than this, in bytes, is sent as it is: under about
+-- | a packet's worth gzip saves no packet and costs its 18 bytes.
+compressedFrom : Int
+compressedFrom = 1024
+
+-- | The response as the request takes it: its body in gzip
+-- | (`Content-Encoding: gzip`) where the request takes gzip
+-- | (`acceptsGzip`), the body is of a type worth it (`compressible`), a
+-- | kibibyte or more, and shorter in gzip; else as it is.  A response
+-- | that could go either way says so, `Vary: Accept-Encoding`, for a
+-- | cache between; a compressed one's `ETag` is made weak, the bytes no
+-- | longer those it named.  Left alone: a response that has a
+-- | `Content-Encoding` or a `Content-Range`, or `Cache-Control:
+-- | no-transform`, and one of a status that has no body or is a part's
+-- | (`206`).
+-- | >>> (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("ETag", "\"v1\"")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "ETag" "W/\"v1\"", MkPair "Vary" "Accept-Encoding", MkPair "Content-Encoding" "gzip"]
+-- | >>> Bytes.length (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } (plain 200 (String.repeat 300 "hello, "))).body
+-- | 43
+-- | >>> either (\e -> 0) Bytes.length (Gzip.decompress (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } (plain 200 (String.repeat 300 "hello, "))).body)
+-- | 2100
+-- |
+-- | (a request that does not take gzip; then what is left alone: a short
+-- | body, an image, a part, a body encoded already, one not to be
+-- | transformed)
+-- | >>> (compressed (asking "/") { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Vary", "Origin")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "Vary" "Origin, Accept-Encoding"]
+-- | >>> List.map (\(res : Response) -> (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } res).headers == res.headers) [plain 200 "short", { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "image/png")] }, { plain 206 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain")] }, { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Content-Encoding", "br")] }, { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Cache-Control", "public, no-transform")] }]
+-- | [True, True, True, True, True]
+compressed : Request -> Response -> Response
+compressed r res =
+  if res.status < 200
+     || res.status == 204
+     || res.status == 206
+     || res.status == 304
+     || Bytes.length res.body < compressedFrom
+     || has "content-encoding"
+     || has "content-range"
+     || String.contains
+       "no-transform"
+       (String.toLower (maybe "" id (headerIn "cache-control" res.headers)))
+     || not (compressible (maybe "" id (headerIn "content-type" res.headers)))
+  then res
+  else if not (acceptsGzip r) then { res | headers = varying res.headers }
+  else let packed = Gzip.compress res.body
+       in if Bytes.length packed >= Bytes.length res.body
+       then { res | headers = varying res.headers }
+       else { res
+            | headers =
+                varying (List.map weakened res.headers)
+                ++ [("Content-Encoding", "gzip")]
+            , body = packed
+            }
+  where
+  has : String -> Bool
+  has name = maybe False (\v -> True) (headerIn name res.headers)
+  weakened : (String, String) -> (String, String)
+  weakened h =
+    if HTTP.sameName (fst h) "ETag" && not (String.startsWith "W/" (snd h))
+    then (fst h, "W/" ^ snd h)
+    else h
+  named : String -> Bool
+  named vary =
+    List.any
+      (\field ->
+         let name = String.toLower (String.trim field)
+         in name == "accept-encoding" || name == "*")
+      (String.split "," vary)
+  varying : List (String, String) -> List (String, String)
+  varying headers = case headerIn "vary" headers of
+    Nothing -> headers ++ [("Vary", "Accept-Encoding")]
+    Just vary ->
+      if named vary then headers
+      else List.map
+          (\h ->
+             if HTTP.sameName (fst h) "Vary"
+             then (fst h, snd h ^ ", Accept-Encoding")
+             else h)
+          headers

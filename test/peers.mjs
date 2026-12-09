@@ -62,6 +62,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { Agent, createServer, request } from "node:http";
 import { connect } from "node:net";
+import { gunzipSync } from "node:zlib";
 
 const [mode, arg] = process.argv.slice(2);
 const listening = (s) => new Promise((ok) => s.listen(0, "127.0.0.1", () => ok(s.address().port)));
@@ -599,6 +600,19 @@ if (mode === "streams") {
     g.s.write("HEAD /changed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     await Promise.race([g.ended, wait(5000)]);
     said("an answer's head changed", JSON.stringify(g.text()));
+    const packed = async (accept) => {
+      const p = await opened();
+      p.s.write(`GET /packed HTTP/1.1\r\nHost: x\r\n${accept}Connection: close\r\n\r\n`);
+      await Promise.race([p.ended, wait(5000)]);
+      const all = p.bytes(), at = all.indexOf("\r\n\r\n");
+      const head = undated(all.subarray(0, at).toString("latin1")), body = all.subarray(at + 4);
+      const coded = /Content-Encoding: gzip/.test(head);
+      const text = (coded ? gunzipSync(body) : body).toString();
+      return `${JSON.stringify(head)} ${body.length} bytes, ${text.length} of text, as written: ${text === "hello, packed\n".repeat(2000)}`;
+    };
+    said("a body in gzip, asked for", await packed("Accept-Encoding: br, gzip\r\n"));
+    said("a body in gzip, not asked for", await packed(""));
+    said("a body in gzip, refused", await packed("Accept-Encoding: gzip;q=0\r\n"));
   }
   {
     const c = await opened();
