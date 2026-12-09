@@ -1,0 +1,245 @@
+-- For TLS: a server's side of a connection, its bytes sealed and
+-- unsealed.  A session reads and writes no socket: what the other side
+-- sent is given it (`received`) and comes back as what was meant; what
+-- is meant for the other side is given it (`sealed`); and what is to be
+-- written to the socket, of the handshake and of what was sealed, is
+-- taken out of it (`toSend`).  So whoever has the socket reads and
+-- writes it as before, by its own time limits -- std.http.tls does so
+-- for std.http.bocserver.
+--
+-- An effect, done by the host: OpenSSL's libssl, 3.0 or later, in a C
+-- program alone (pkg-config's `libssl`, linked into every program that
+-- imports the module).  TLS 1.2 or later; of the protocols a client
+-- offers (ALPN), `http/1.1`.  Import it by a name, `import std.tls as
+-- Tls`.
+--
+-- ```haskell
+-- import bytes as Bytes
+-- import co
+-- import std.tls as Tls
+--
+-- -- | what a client's first bytes come to: the handshake's answer for
+-- -- | the socket, or why they are not TLS
+-- greeted : {e : HFunctor} -> {{tl : Tls.tls <: e}} -> Tls.Context -> Bytes -> Co e (Either Tls.TlsError Bytes)
+-- greeted context hello = do
+--   session <- Tls.accepting context
+--   r <- Tls.received hello session
+--   case r of
+--     Left why -> pure (Left why)
+--     Right _ -> do
+--       answer <- Tls.toSend session
+--       pure (Right answer)
+-- ```
+
+module std.tls
+  ( Context
+  , Session
+  , TlsError
+  , instanceShowTlsError
+  , TlsF
+  , tls
+  , tlsInC
+  , tlsLinks
+  , serverContext
+  , accepting
+  , received
+  , sealed
+  , toSend
+  , closing
+  , established
+  , ended
+  )
+
+import co
+import ffi as FFI
+
+-- | A server's certificates and its key, the host's: what its sessions
+-- | are made of.
+data Context
+
+-- | One connection's TLS, the host's: its keys and its state.
+data Session
+
+-- | Why TLS failed, as OpenSSL says it: no certificate or key read, a
+-- | key not the certificate's, bytes that are not TLS, a handshake
+-- | refused.
+type TlsError = { message : String }
+
+-- | What OpenSSL said.
+-- | >>> show ({ message = "no certificate in the PEM" } : TlsError)
+-- | "no certificate in the PEM"
+instance instanceShowTlsError : Show TlsError
+instanceShowTlsError = { show = \err -> err.message }
+
+data Outcome
+
+data TlsF (m : Type -> Type) x
+  = ServerContext Bytes Bytes (Outcome -> x)
+  | ContextOf Outcome (Either FFI.Errno Context -> x)
+  | OutcomeWhy Outcome (String -> x)
+  | Accepting Context (Session -> x)
+  | Received Session Bytes (Either FFI.Errno Bytes -> x)
+  | Sealed Session Bytes (Either FFI.Errno Unit -> x)
+  | ToSend Session (Bytes -> x)
+  | Closing Session (Unit -> x)
+  | Established Session (Bool -> x)
+  | Ended Session (Bool -> x)
+  | Why Session (String -> x)
+
+-- | For TLS: contexts made, sessions begun, bytes sealed and unsealed.
+tls : HFunctor
+tls =
+  { f = TlsF
+  , hfmap = \m g p -> case p of
+      ServerContext chain key k -> ServerContext chain key (\r -> g (k r))
+      ContextOf o k -> ContextOf o (\r -> g (k r))
+      OutcomeWhy o k -> OutcomeWhy o (\r -> g (k r))
+      Accepting c k -> Accepting c (\r -> g (k r))
+      Received s b k -> Received s b (\r -> g (k r))
+      Sealed s b k -> Sealed s b (\r -> g (k r))
+      ToSend s k -> ToSend s (\r -> g (k r))
+      Closing s k -> Closing s (\r -> g (k r))
+      Established s k -> Established s (\r -> g (k r))
+      Ended s k -> Ended s (\r -> g (k r))
+      Why s k -> Why s (\r -> g (k r))
+  , hmap = \m n nt p -> case p of
+      ServerContext chain key k -> ServerContext chain key k
+      ContextOf o k -> ContextOf o k
+      OutcomeWhy o k -> OutcomeWhy o k
+      Accepting c k -> Accepting c k
+      Received s b k -> Received s b k
+      Sealed s b k -> Sealed s b k
+      ToSend s k -> ToSend s k
+      Closing s k -> Closing s k
+      Established s k -> Established s k
+      Ended s k -> Ended s k
+      Why s k -> Why s k
+  }
+
+context : FFI.CType
+context = FFI.pointer "SSL_CTX" "SSL_CTX_free"
+
+session : FFI.CType
+session = FFI.pointer "TlsSession" "tls_session_free"
+
+outcome : FFI.CType
+outcome = FFI.pointer "TlsOutcome" "tls_outcome_free"
+
+-- | The operations, each a function of the module's C, on OpenSSL's.
+tlsInC : FFI.Described
+tlsInC =
+  FFI.describe
+    ["<openssl/ssl.h>"]
+    [ FFI.operation
+      "ServerContext"
+      (FFI.fun
+         "tls_server_context"
+         [FFI.bytes, FFI.bytes]
+         (FFI.gives outcome))
+    , FFI.operation
+      "ContextOf"
+      (FFI.fun "tls_outcome_context" [outcome] (FFI.givesOrErrno context))
+    , FFI.operation
+      "OutcomeWhy"
+      (FFI.fun "tls_outcome_why" [outcome] (FFI.gives FFI.string))
+    , FFI.operation
+      "Accepting"
+      (FFI.fun "tls_accepting" [context] (FFI.gives session))
+    , FFI.operation
+      "Received"
+      (FFI.fun
+         "tls_received"
+         [session, FFI.bytes]
+         (FFI.givesOrErrno FFI.ownedBytes))
+    , FFI.operation
+      "Sealed"
+      (FFI.fun "tls_sealed" [session, FFI.bytes] FFI.doneOrErrno)
+    , FFI.operation
+      "ToSend"
+      (FFI.fun "tls_to_send" [session] (FFI.gives FFI.ownedBytes))
+    , FFI.operation
+      "Closing"
+      (FFI.fun "tls_closing" [session] (FFI.gives FFI.void))
+    , FFI.operation
+      "Established"
+      (FFI.fun "tls_established" [session] (FFI.gives FFI.bool))
+    , FFI.operation "Ended" (FFI.fun "tls_ended" [session] (FFI.gives FFI.bool))
+    , FFI.operation "Why" (FFI.fun "tls_why" [session] (FFI.gives FFI.string))
+    ]
+
+-- | What the module's C is linked with: libssl, and libcrypto under it.
+tlsLinks : FFI.Links
+tlsLinks = { pkgConfig = ["libssl", "libcrypto"] }
+
+-- | A server's context: of `certificates`, a PEM of its certificate and
+-- | then those that signed it, up to but not the root, and
+-- | `privateKey`, a PEM of the certificate's key, not encrypted.
+serverContext : {e : HFunctor}
+              -> {{tl : tls <: e}}
+              -> (certificates : Bytes)
+              -> (privateKey : Bytes)
+              -> Co e (Either TlsError Context)
+serverContext certificates privateKey = do
+  o <- op (tl (ServerContext certificates privateKey (\r -> r))) val
+  r <- op (tl (ContextOf o (\r -> r))) val
+  case r of
+    Right c -> pure (Right c)
+    Left _ -> do
+      why <- op (tl (OutcomeWhy o (\s -> s))) val
+      pure (Left { message = why })
+
+-- | A session of the context: the server's side of a connection just
+-- | accepted, no hands shaken yet.
+accepting : {e : HFunctor} -> {{tl : tls <: e}} -> Context -> Co e Session
+accepting c = op (tl (Accepting c (\s -> s))) val
+
+-- | What the other side sent, read off the socket, given the session:
+-- | what it comes to, unsealed -- no bytes while the hands are shaken,
+-- | or a record is not all there yet.  The session may have bytes for
+-- | the other side after it (`toSend`): the handshake's.
+received : {e : HFunctor}
+         -> {{tl : tls <: e}}
+         -> Bytes
+         -> Session
+         -> Co e (Either TlsError Bytes)
+received b s = do
+  r <- op (tl (Received s b (\r -> r))) val
+  case r of
+    Right plain -> pure (Right plain)
+    Left _ -> do
+      why <- op (tl (Why s (\w -> w))) val
+      pure (Left { message = why })
+
+-- | Bytes for the other side sealed: `toSend` gives them, as records,
+-- | after what it had.  Not before the hands are shaken.
+sealed : {e : HFunctor}
+       -> {{tl : tls <: e}}
+       -> Bytes
+       -> Session
+       -> Co e (Either TlsError Unit)
+sealed b s = do
+  r <- op (tl (Sealed s b (\r -> r))) val
+  case r of
+    Right u -> pure (Right u)
+    Left _ -> do
+      why <- op (tl (Why s (\w -> w))) val
+      pure (Left { message = why })
+
+-- | What the session has for the other side, taken out of it: to be
+-- | written to the socket, all of it, in the order taken.
+toSend : {e : HFunctor} -> {{tl : tls <: e}} -> Session -> Co e Bytes
+toSend s = op (tl (ToSend s (\b -> b))) val
+
+-- | The session's end said to the other side (`close_notify`), for
+-- | `toSend` to give: before the socket is shut down.
+closing : {e : HFunctor} -> {{tl : tls <: e}} -> Session -> Co e Unit
+closing s = op (tl (Closing s (\u -> u))) val
+
+-- | Whether the hands are shaken: what is `received` from now on is the
+-- | other side's own bytes, and bytes may be `sealed`.
+established : {e : HFunctor} -> {{tl : tls <: e}} -> Session -> Co e Bool
+established s = op (tl (Established s (\b -> b))) val
+
+-- | Whether the other side has said its end: nothing more is received.
+ended : {e : HFunctor} -> {{tl : tls <: e}} -> Session -> Co e Bool
+ended s = op (tl (Ended s (\b -> b))) val

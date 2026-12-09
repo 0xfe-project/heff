@@ -1,0 +1,150 @@
+-- std.http.bocserver over TLS, std.http.tls's: `/hello`, text; `/echo`,
+-- its body; `/stream`, three pieces; `/pulled`, 4 MiB pulled 64 KiB at
+-- a time; `/packed`, text in gzip to a request that takes it.  Said
+-- first, whether a context is made of a certificate for a key.  The
+-- certificate and the key are test/node/tls's, `localhost`'s, signed by
+-- itself (OpenSSL's `openssl req -x509 -newkey ec -pkeyopt
+-- ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost
+-- -addext subjectAltName=DNS:localhost,IP:127.0.0.1`), good until
+-- December 2036, the key no secret.
+
+module test.node.tls-served
+
+import boc as BOC
+import bytes as Bytes
+import co
+import exception
+import std.filesystem
+import std.http.bocserver as BocServer
+import std.http.server as Server
+import std.http.tls as HttpTls
+import std.io
+import std.net as Net
+import std.path as Path
+import std.process
+import std.signal as Signal
+import std.time as Time
+import std.tls as Tls
+import stream as Stream
+import string as String
+
+counted : {f : HFunctor}
+        -> {{bc : BOC.boc <: f}}
+        -> BocServer.Sender Bytes
+        -> Co f Unit
+counted out = do
+  BocServer.send out b["one\n"]
+  BocServer.send out b["two\n"]
+  BocServer.send out b["three\n"]
+  BocServer.finish out
+
+lump : Bytes
+lump =
+  Bytes.concat
+    (List.replicate
+       1024
+       b["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"])
+
+lumps : {f : HFunctor}
+      -> {{ys : Stream.yielding Bytes <: f}}
+      -> Int
+      -> Co f Unit
+lumps n =
+  if n <= 0 then pure ()
+  else do
+    Stream.yield lump
+    lumps (n - 1)
+
+answering : {e : HFunctor}
+          -> {{bc : BOC.boc <: e}}
+          -> Server.Request
+          -> BocServer.Responder e Empty
+          -> Co (exception Empty <+> e) Unit
+answering r respond =
+  if r.target == "/hello"
+  then respond (Whole (Server.plain 200 "hello, over TLS\n"))
+  else if r.target == "/echo"
+  then respond
+      (Whole
+         { status = 200
+         , headers = [("Content-Type", "application/octet-stream")]
+         , body = r.body
+         })
+  else if r.target == "/stream"
+  then respond
+      (Streamed
+         { status = 200, headers = [("Content-Type", "text/plain")] }
+         { opened = counted, gone = \out -> pure () })
+  else if r.target == "/pulled"
+  then respond
+      (Pulled
+         { status = 200
+         , headers = [("Content-Type", "application/octet-stream")]
+         }
+         (Stream.source (lumps 64)))
+  else if r.target == "/packed"
+  then respond
+      (BocServer.compressed
+         r
+         (Whole (Server.plain 200 (String.repeat 2000 "hello, packed\n"))))
+  else respond (Whole (Server.plain 404 "not found\n"))
+
+program : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{nt : Net.net <: e}}
+        -> {{clock : Time.time <: e}}
+        -> {{sg : Signal.signals <: e}}
+        -> {{io : stdio <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{tl : Tls.tls <: e}}
+        -> {{failing : exception FileError <: e}}
+        -> Int
+        -> String
+        -> String
+        -> Co e Unit
+program port certificates key = do
+  chain <- readBytes (Path.parse certificates)
+  secret <- readBytes (Path.parse key)
+  made <- Tls.serverContext chain secret
+  wrong <- Tls.serverContext chain chain
+  print
+      ("a certificate for a key: "
+       ^ either (\why -> "refused") (\c -> "taken") wrong)
+  case made of
+    Left why -> print ("no context: " ^ show why)
+    Right context -> do
+      r <-
+        BocServer.served
+          (headerWithin := 2000)
+          Empty
+          (secure := Just (HttpTls.secured context))
+          { host = "127.0.0.1", port = port }
+          (answering (e := e))
+      case r of
+        Left err -> print ("not served: " ^ show err)
+        Right at -> do
+          print ("listening on " ^ debug at.port)
+          flush
+
+main : Co
+       (BOC.boc
+        <+> Net.net
+        <+> Time.time
+        <+> Signal.signals
+        <+> stdio
+        <+> process
+        <+> filesystem
+        <+> Tls.tls)
+       Unit
+main = do
+  argv <- args
+  case argv of
+    [port, certificates, key] -> do
+      r <-
+        attempt
+          FileError
+          (program (fromMaybe 0 (parseInt port)) certificates key)
+      case r of
+        Right u -> pure ()
+        Left err -> print "certificate or key not read"
+    _ -> print "tls-served PORT CERTIFICATES KEY"

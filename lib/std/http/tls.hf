@@ -1,0 +1,122 @@
+-- For HTTPS: std.http.bocserver's connections read and written over
+-- TLS, std.tls's.  `secured context` is what `serve` and `served` take
+-- by `secure`: each connection accepted gets a session of the context,
+-- its handshake done as its first bytes are read -- within the time a
+-- request's head has -- and from then on what the server reads is
+-- unsealed and what it writes sealed.  The handler sees no difference.
+-- Import it by a name, `import std.http.tls as HttpTls`.
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import exception
+-- import std.http.bocserver as BocServer
+-- import std.http.server as Server
+-- import std.http.tls as HttpTls
+-- import std.net as Net
+-- import std.signal as Signal
+-- import std.time as Time
+-- import std.tls as Tls
+--
+-- hello : {e : HFunctor} -> {{bc : BOC.boc <: e}} -> Server.Request -> BocServer.Responder e Empty -> Co (exception Empty <+> e) Unit
+-- hello r respond = respond (Whole (Server.plain 200 "hello, over TLS\n"))
+--
+-- -- | `https://localhost:8443/`, by the certificate and the key, each a PEM
+-- https : {e : HFunctor}
+--       -> {{bc : BOC.boc <: e}}
+--       -> {{nt : Net.net <: e}}
+--       -> {{clock : Time.time <: e}}
+--       -> {{sg : Signal.signals <: e}}
+--       -> {{tl : Tls.tls <: e}}
+--       -> Bytes
+--       -> Bytes
+--       -> Co e (Either String Net.Address)
+-- https certificates key = do
+--   made <- Tls.serverContext certificates key
+--   case made of
+--     Left why -> pure (Left (show why))
+--     Right context -> do
+--       at <- BocServer.served Empty (secure := Just (HttpTls.secured context)) { host = "localhost", port = 8443 } hello
+--       pure (either (\err -> Left (show err)) Right at)
+-- ```
+
+module std.http.tls (secured)
+
+import bytes as Bytes
+import co
+import std.http.bocserver as BocServer
+import std.net as Net
+import std.tls as Tls
+
+-- | How long, in milliseconds, the session's end may take to be written
+-- | before the socket is shut down regardless.
+endWithin : Int
+endWithin = 1000
+
+broken : Tls.TlsError -> Net.NetError
+broken why = { code = 0, name = "EPROTO", message = show why, address = "" }
+
+-- | What a connection is read and written by over TLS, a session of
+-- | `context` each: for `BocServer.serve err (secure := Just (secured
+-- | context))`.  Read, the socket's bytes are given the session until
+-- | it has some unsealed, its handshake written back on the way;
+-- | written, bytes are sealed, then written whole -- none at once, a
+-- | record half written being no use to send the rest of later; shut
+-- | down, the session's end is said first.  Bytes that are not TLS, or
+-- | a handshake refused, are a read failed, `EPROTO`, and the
+-- | connection is closed as any whose read fails.
+secured : {e : HFunctor}
+        -> {{tl : Tls.tls <: e}}
+        -> Tls.Context
+        -> BocServer.Securing e
+secured context socket = do
+  session <- Tls.accepting context
+  pure
+      { read = \within size -> unsealed session within size
+      , write = \within b -> do
+          r <- Tls.sealed b session
+          case r of
+            Left why -> pure (Left (broken why))
+            Right u -> do
+              out <- Tls.toSend session
+              socket.write within out
+      , writeNow = \b -> pure (Right 0)
+      , shutdown = do
+          Tls.closing session
+          out <- Tls.toSend session
+          _ <-
+            if Bytes.length out == 0 then pure (Right MkUnit)
+            else socket.write endWithin out
+          socket.shutdown
+      , close = socket.close
+      }
+  where
+  answered : Tls.Session -> Int -> Co e (Either Net.NetError Unit)
+  answered session within = do
+    out <- Tls.toSend session
+    if Bytes.length out == 0 then pure (Right MkUnit)
+    else socket.write within out
+  unsealed : Tls.Session -> Int -> Int -> Co e (Either Net.NetError Bytes)
+  unsealed session within size = do
+    got <- socket.read within size
+    case got of
+      Left err -> pure (Left err)
+      Right sent ->
+        if Bytes.length sent == 0 then pure (Right sent)
+        else do
+          shaking <- bind (Tls.established session) (\done -> pure (not done))
+          r <- Tls.received sent session
+          case r of
+            Left why -> do
+              _ <- answered session endWithin
+              pure (Left (broken why))
+            Right plain -> do
+              wrote <-
+                if shaking then answered session within
+                else pure (Right MkUnit)
+              over <- Tls.ended session
+              case wrote of
+                Left err -> pure (Left err)
+                Right u ->
+                  if Bytes.length plain > 0 || over then pure (Right plain)
+                  else unsealed session within size

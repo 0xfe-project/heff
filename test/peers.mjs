@@ -496,6 +496,66 @@ if (mode === "boc") {
   if (saidErr) process.stdout.write(`the server's errors: ${saidErr}`);
 }
 
+if (mode === "tls") {
+  const { request: secureRequest, Agent: SecureAgent } = await import("node:https");
+  const { connect: secureConnect } = await import("node:tls");
+  const { readFileSync } = await import("node:fs");
+  const { gunzipSync: unzipped } = await import("node:zlib");
+  const port = Number(arg), ca = readFileSync(process.argv[4]);
+  const agent = new SecureAgent({ keepAlive: true, maxSockets: 1 });
+  const ask = (path, { method = "GET", headers = {}, body = null, options = {} } = {}) => new Promise((ok) => {
+    const q = secureRequest({ host: "localhost", port, path, method, headers, ca, agent, ...options }, (res) => {
+      const parts = [], socket = res.socket;
+      const secured = { protocol: socket.getProtocol(), alpn: socket.alpnProtocol, authorized: socket.authorized };
+      res.on("data", (d) => parts.push(d));
+      res.on("end", () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts), socket, ...secured }));
+    });
+    q.on("error", (e) => ok({ status: 0, error: e.code ?? e.message, headers: {}, body: Buffer.alloc(0) }));
+    q.end(body ?? undefined);
+  });
+  const hello = await ask("/hello", { options: { ALPNProtocols: ["h2", "http/1.1"] } });
+  console.log(`hello: ${hello.status} ${JSON.stringify(hello.body.toString())} ${hello.protocol} ${hello.alpn} authorized: ${hello.authorized}`);
+  const again = await ask("/hello");
+  console.log(`again, on the same connection: ${again.status} ${again.socket === hello.socket}`);
+  const sent = Buffer.from(Array.from({ length: 300000 }, (_, k) => (k * 7) % 251));
+  const echo = await ask("/echo", { method: "POST", headers: { "Content-Length": sent.length }, body: sent });
+  console.log(`a body sent back: ${echo.status} ${echo.body.length} ${echo.body.equals(sent)}`);
+  const stream = await ask("/stream");
+  console.log(`a stream: ${stream.status} ${stream.headers["transfer-encoding"]} ${JSON.stringify(stream.body.toString())}`);
+  const pulled = await ask("/pulled");
+  console.log(`a body pulled: ${pulled.status} ${pulled.body.length} ${pulled.body.every((b) => b === 120)}`);
+  const packed = await ask("/packed", { headers: { "Accept-Encoding": "gzip" } });
+  console.log(`a body in gzip: ${packed.status} ${packed.headers["content-encoding"]} ${packed.body.length} bytes, ${unzipped(packed.body).length} of text`);
+  agent.destroy();
+  const older = await ask("/hello", { options: { agent: false, maxVersion: "TLSv1.2" } });
+  console.log(`TLS 1.2: ${older.status} ${older.protocol}`);
+  const oldest = await ask("/hello", { options: { agent: false, maxVersion: "TLSv1.1", minVersion: "TLSv1" } });
+  console.log(`TLS 1.1: ${oldest.status}, refused: ${oldest.error !== undefined}`);
+  const unknown = await ask("/hello", { options: { agent: false, ca: undefined } });
+  console.log(`a certificate not trusted: ${unknown.status} ${unknown.error}`);
+  const plain = await new Promise((ok) => {
+    const c = connect({ host: "127.0.0.1", port });
+    let back = "";
+    c.setEncoding("latin1");
+    c.on("data", (d) => { back += d; });
+    c.on("error", () => {});
+    c.on("close", () => ok(back));
+    c.on("connect", () => c.write("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"));
+    setTimeout(() => c.destroy(), 5000);
+  });
+  console.log(`not TLS: closed, ${/HTTP\/1\.1/.test(plain) ? "answered" : "no answer"}`);
+  const silent = await new Promise((ok) => {
+    const started = Date.now();
+    const c = connect({ host: "127.0.0.1", port });
+    c.on("error", () => {});
+    c.on("close", () => ok(Date.now() - started));
+    setTimeout(() => { c.destroy(); ok(-1); }, 8000);
+  });
+  console.log(`no handshake: closed in the head's time: ${silent >= 1500 && silent < 6000}`);
+  const many = await Promise.all(Array.from({ length: 40 }, (_, k) => ask("/hello", { options: { agent: false } })));
+  console.log(`40 connections at once: ${many.filter((r) => r.status === 200).length}`);
+  process.exit(0);
+}
 if (mode === "files") {
   const at = `http://127.0.0.1:${arg}`;
   const big = Buffer.from(Array.from({ length: 300000 }, (_, k) => (k * 7) % 251));
