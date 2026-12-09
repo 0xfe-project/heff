@@ -62,7 +62,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { Agent, createServer, request } from "node:http";
 import { connect } from "node:net";
-import { gunzipSync } from "node:zlib";
+import { constants, gunzipSync } from "node:zlib";
 
 const [mode, arg] = process.argv.slice(2);
 const listening = (s) => new Promise((ok) => s.listen(0, "127.0.0.1", () => ok(s.address().port)));
@@ -613,6 +613,38 @@ if (mode === "streams") {
     said("a body in gzip, asked for", await packed("Accept-Encoding: br, gzip\r\n"));
     said("a body in gzip, not asked for", await packed(""));
     said("a body in gzip, refused", await packed("Accept-Encoding: gzip;q=0\r\n"));
+    const chunksOf = (body) => {
+      const found = [];
+      for (let at = 0; at < body.length;) {
+        const end = body.indexOf("\r\n", at), size = parseInt(body.subarray(at, end).toString("latin1"), 16);
+        if (!(size > 0)) break;
+        found.push(body.subarray(end + 2, end + 2 + size));
+        at = end + 2 + size + 2;
+      }
+      return found;
+    };
+    const pieces = async (target, accept) => {
+      const p = await opened();
+      p.s.write(`GET ${target} HTTP/1.1\r\nHost: x\r\n${accept}Connection: close\r\n\r\n`);
+      await Promise.race([p.ended, wait(10000)]);
+      const all = p.bytes(), at = all.indexOf("\r\n\r\n");
+      return { head: undated(all.subarray(0, at).toString("latin1")), chunks: chunksOf(all.subarray(at + 4)) };
+    };
+    {
+      const got = await pieces("/packed-stream", "Accept-Encoding: gzip\r\n");
+      const first = gunzipSync(got.chunks[0], { finishFlush: constants.Z_SYNC_FLUSH }).toString();
+      said("a stream in gzip", `${JSON.stringify(got.head)} ${got.chunks.length} chunks, the first alone ${JSON.stringify(first)}, all ${JSON.stringify(gunzipSync(Buffer.concat(got.chunks)).toString())}`);
+      const plain = await pieces("/packed-stream", "");
+      said("a stream in gzip, not asked for", `${JSON.stringify(plain.head)} ${JSON.stringify(Buffer.concat(plain.chunks).toString())}`);
+      const pulled = await pieces("/packed-pulled", "Accept-Encoding: gzip\r\n");
+      const text = gunzipSync(Buffer.concat(pulled.chunks));
+      said("a body pulled in gzip", `${JSON.stringify(pulled.head)} ${pulled.chunks.length} chunks, ${Buffer.concat(pulled.chunks).length < 8192} small, ${text.length} of text, as written: ${text.every((b) => b === 120)}`);
+      const whole = await opened();
+      whole.s.write("GET /packed-pulled HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      await Promise.race([whole.ended, wait(10000)]);
+      const back = whole.bytes(), cut = back.indexOf("\r\n\r\n");
+      said("a body pulled in gzip, not asked for", `${JSON.stringify(undated(back.subarray(0, cut).toString("latin1")))} ${back.length - cut - 4} bytes`);
+    }
   }
   {
     const c = await opened();

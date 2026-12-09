@@ -306,8 +306,8 @@
 -- its request and its responder in hand: a request refused before the
 -- handler has it; and, the responder given on another that changes what
 -- it is given, every answer changed (`headChanged`, its status and
--- headers; `statusOf`, its status; `compressed`, a whole response's
--- body in gzip where the request takes it).
+-- headers; `statusOf`, its status; `compressed`, its body in gzip
+-- where the request takes it).
 --
 -- ```haskell
 -- import boc as BOC
@@ -430,6 +430,7 @@ import bytes as Bytes
 import co
 import exception
 import std.duration as Duration
+import std.gzip as Gzip
 import std.http as HTTP
 import std.http.server as Server
 import std.http.sse as SSE
@@ -550,17 +551,64 @@ headChanged change (Streamed h s) = Streamed (change h) s
 headChanged change (Pulled h src) = Pulled (change h) src
 headChanged change (Upgraded s) = Upgraded s
 
--- | An answer as the request takes it: a whole response's body in gzip
--- | where std.http.server's `compressed` would have it so.  A body sent
--- | or pulled a piece at a time is left as it is, and a socket.
+-- | A source's pieces in gzip, a piece of the member each, then its end.
+packedSource : {e : HFunctor}
+             -> Gzip.Compressor
+             -> Stream.Source e Bytes Unit
+             -> Stream.Source e Bytes Unit
+packedSource c src =
+  bind src (\step -> case step of
+    Done u -> val (Next (Gzip.compressEnd c) (val (Done MkUnit)))
+    Next piece rest -> case Gzip.compressPiece piece c of
+      (out, next) ->
+        if Bytes.length out == 0 then packedSource next rest
+        else val (Next out (packedSource next rest)))
+
+-- | A sender that sends by `out` each piece in gzip, the compression
+-- | kept in `state`, and the member's end before `out` is finished.
+packedSender : BOC.Cown Gzip.Compressor -> Sender Bytes -> Sender Bytes
+packedSender state (MkSender n go) =
+  MkSender
+    n (\m -> do
+      with c := state do
+        case m of
+          Nothing -> do
+            go (Just (Gzip.compressEnd c))
+            go Nothing
+          Just piece -> case Gzip.compressPiece piece c of
+            (out, next) -> do
+              c := next
+              if Bytes.length out == 0 then pure () else go (Just out))
+
+-- | An answer as the request takes it, in gzip where the request takes
+-- | gzip (std.http.server's `acceptsGzip`) and the answer's head allows
+-- | (`encodable`): a whole response's body as `Server.compressed` has
+-- | it; a body sent or pulled a piece at a time, each piece compressed
+-- | as it comes and sent so that the client can read all of it at once
+-- | -- an event stream's events arrive one by one still -- under a head
+-- | that is `gzipped`, in chunks, whatever length it gave.  A socket is
+-- | left as it is.
 compressed : {e : HFunctor}
            -> {err : Type}
+           -> {{bc : BOC.boc <: e}}
            -> Server.Request
            -> Answer e err
            -> Answer e err
 compressed r (Whole res) = Whole (Server.compressed r res)
-compressed r (Streamed h s) = Streamed h s
-compressed r (Pulled h src) = Pulled h src
+compressed r (Streamed h s) =
+  if not (Server.encodable h) then Streamed h s
+  else if not (Server.acceptsGzip r) then Streamed (Server.varying h) s
+  else Streamed
+      (Server.gzipped h)
+      { s
+      | opened = \out -> do
+          state <- BOC.newCown Gzip.compressor
+          s.opened (packedSender state out)
+      }
+compressed r (Pulled h src) =
+  if not (Server.encodable h) then Pulled h src
+  else if not (Server.acceptsGzip r) then Pulled (Server.varying h) src
+  else Pulled (Server.gzipped h) (packedSource Gzip.compressor src)
 compressed r (Upgraded s) = Upgraded s
 
 -- | How a handler answers its request: in whichever world has boc's

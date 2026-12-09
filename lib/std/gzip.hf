@@ -1,5 +1,6 @@
 -- gzip (RFC 1952), read and written: `compress` writes one member, as
--- `gzip` and a browser read it; `decompress` reads members, one after
+-- `gzip` and a browser read it, and `compressor`, `compressPiece` and
+-- `compressEnd` write one a piece at a time; `decompress` reads members, one after
 -- another, each DEFLATE data between a header and the CRC-32 and the
 -- length of what it
 -- holds, as Go's `compress/gzip` reads them -- the bytes of all the
@@ -19,7 +20,14 @@
 --   Left e -> Left e
 -- ```
 
-module std.gzip (decompress, compress)
+module std.gzip
+  ( decompress
+  , compress
+  , Compressor
+  , compressor
+  , compressPiece
+  , compressEnd
+  )
 
 import bytes as Bytes
 import std.crc32 as CRC32
@@ -154,3 +162,45 @@ compress input =
       , (Bytes.length input % 4294967296)::32-little
       ]
     ]
+
+-- | How far a gzip member written a piece at a time has come.
+data Compressor = MkCompressor Bool Flate.Compressor UInt32 Int
+
+-- | A gzip member a piece at a time, nothing given it yet.
+compressor : Compressor
+compressor = MkCompressor False Flate.compressor 0 0
+
+-- | What ends the member: its last block, the CRC-32 and the length of
+-- | all the pieces -- after its header, where no piece was given.
+-- | >>> decompress (compressEnd compressor)
+-- | Right b[]
+compressEnd : Compressor -> Bytes
+compressEnd (MkCompressor begun flate sum size) =
+  Bytes.concat
+    [ if begun then Bytes.empty else b[31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+    , Flate.compressEnd flate
+    , b[(UInt32.toInt sum)::32-little, (size % 4294967296)::32-little]
+    ]
+
+-- | The next piece compressed: its bytes of the member -- the member's
+-- | header before the first -- and the compressor to give the piece
+-- | after.  All of the piece can be read from them at once (std.flate's
+-- | `compressPiece`).  A piece of no bytes is no bytes.
+-- | >>> debug (fst (compressPiece b["hello, hello, "] compressor))
+-- | "b[31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 202, \"H\", 205, 201, 201, 215, \"Q\", 128, \"R\", 0, 0, 0, 0, 255, 255]"
+-- | >>> decompress (Bytes.concat [fst (compressPiece b["hello, hello, "] compressor), fst (compressPiece b["hello!"] (snd (compressPiece b["hello, hello, "] compressor))), compressEnd (snd (compressPiece b["hello!"] (snd (compressPiece b["hello, hello, "] compressor))))])
+-- | Right b["hello, hello, hello!"]
+compressPiece : (piece : Bytes) -> Compressor -> (Bytes, Compressor)
+compressPiece piece c =
+  if Bytes.length piece == 0 then (Bytes.empty, c)
+  else case c of
+    MkCompressor begun flate sum size -> case Flate.compressPiece piece flate of
+      (packed, next) ->
+        ( if begun then packed
+        else Bytes.append b[31, 139, 8, 0, 0, 0, 0, 0, 0, 255] packed
+        , MkCompressor
+          True
+          next
+          (CRC32.checksumAfter sum piece)
+          (size + Bytes.length piece)
+        )

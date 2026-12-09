@@ -2,8 +2,9 @@
 -- gzip, zip and PNG, as Go's `compress/flate` reads it -- its blocks
 -- stored, of the fixed Huffman codes or of codes of their own, until
 -- the one marked last -- and `compress`, which writes what any inflater
--- reads, all the bytes at once, by one trade of time for size, about
--- zlib's level 6.  Written in heff: a code read by a table of the bits
+-- reads, by one trade of time for size, about zlib's level 6: all the
+-- bytes at once, or a piece at a time (`compressor`, `compressPiece`,
+-- `compressEnd`), each piece's data readable as soon as it is written.  Written in heff: a code read by a table of the bits
 -- it may begin with, matches found by a hash of three bytes.  Import it
 -- by a name, `import std.flate as Flate`.
 --
@@ -29,7 +30,16 @@
 --   Left e -> False
 -- ```
 
-module std.flate (CorruptInput, decompress, decompressAt, compress)
+module std.flate
+  ( CorruptInput
+  , decompress
+  , decompressAt
+  , compress
+  , Compressor
+  , compressor
+  , compressPiece
+  , compressEnd
+  )
 
 import array as Array
 import array.unsafe as Unsafe
@@ -823,40 +833,29 @@ type Scanned =
   , count : Int
   }
 
--- | The bytes as DEFLATE data, which `decompress` and any other inflater
--- | reads: matches found within 32 KiB by a hash of three bytes, a
--- | match given up for a longer one a byte later, in blocks each
--- | written the shortest of three ways -- by codes of its own, by the
--- | fixed codes, or stored as it is, where it does not compress.
--- | >>> debug (compress b[])
--- | "b[3, 0]"
--- | >>> debug (compress b["a"])
--- | "b[\"K\", 4, 0]"
--- | >>> debug (compress b["hello, hello, hello!"])
--- | "b[203, \"H\", 205, 201, 201, 215, \"Q@\", 166, 20, 1]"
--- | >>> decompress (compress b["hello, hello, hello!"])
--- | Right b["hello, hello, hello!"]
--- |
--- | (bytes that repeat; bytes that do not compress, stored, five bytes
--- | more a block; and each read back)
--- | >>> Bytes.length (compress (Bytes.fromString (String.repeat 40 "hello, ")))
--- | 12
--- | >>> Bytes.length (compress (Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300))))
--- | 306
--- | >>> List.map (\b -> either (\e -> False) (Bytes.eq b) (decompress (compress b))) [Bytes.fromString (String.repeat 40 "hello, "), Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300)), Bytes.fromString (String.repeat 200 "ab")]
--- | [True, True, True]
-compress : Bytes -> Bytes
-compress input =
-  blocks
-    0
-    (Array.replicate windowSize (0 - 1))
-    (Array.replicate windowSize 0)
-    { out = "", buffer = 0, count = 0 }
+type Deflated = { head : Array Int, prev : Array Int, written : Written }
+
+-- | The bytes of `input` from place `from` on as DEFLATE blocks, written
+-- | after `w`.  Places are counted from the first byte ever given: the
+-- | input's first byte is at `base`, the bytes before `from` are what
+-- | was compressed before, kept for matches to reach back into -- the
+-- | last 32 KiB of it at least, or all there was -- and `head` and
+-- | `prev` are the places of each hash so far.  The last block is
+-- | marked the last where `final`.
+deflated : Bytes
+         -> (base : Int)
+         -> (from : Int)
+         -> (final : Bool)
+         -> Array Int
+         -> Array Int
+         -> Written
+         -> Deflated
+deflated input base from final head prev w = blocks from head prev w
   where
   size : Int
-  size = Bytes.length input
+  size = base + Bytes.length input
   byteAt : Int -> Int
-  byteAt i = UInt8.toInt (Bytes.bytesAt input i)
+  byteAt i = UInt8.toInt (Bytes.bytesAt input (i - base))
   hashAt : Int -> Int
   hashAt i =
     and
@@ -1068,7 +1067,9 @@ compress input =
         16
         (put n 16 (padded (put (if final && last then 1 else 0) 3 w)))
     in let held : Written =
-      { out = headed.out ^ Bytes.asString (Bytes.slice from (from + n) input)
+      { out =
+          headed.out
+          ^ Bytes.asString (Bytes.slice (from - base) (from + n - base) input)
       , buffer = 0
       , count = 0
       }
@@ -1114,9 +1115,115 @@ compress input =
            begun.out
            begun.buffer
            begun.count
-  blocks : Int -> Array Int -> Array Int -> Written -> Bytes
+  blocks : Int -> Array Int -> Array Int -> Written -> Deflated
   blocks at head prev w =
-    let s = scan at at head prev (Array.replicate (blockTokens + 2) 0) 0
-    in let done = written (s.at >= size) at s.at s.tokens s.count w
-    in if s.at >= size then Bytes.fromString (padded done).out
-    else blocks s.at s.head s.prev done
+    if at >= size && not final then { head = head, prev = prev, written = w }
+    else let s =
+           scan
+             at
+             at
+             head
+             prev
+             (Array.replicate (min blockTokens (size - at) + 2) 0)
+             0
+         in let done =
+           written (final && s.at >= size) at s.at s.tokens s.count w
+         in if s.at >= size
+         then { head = s.head, prev = s.prev, written = done }
+         else blocks s.at s.head s.prev done
+
+-- | The bytes as DEFLATE data, which `decompress` and any other inflater
+-- | reads: matches found within 32 KiB by a hash of three bytes, a
+-- | match given up for a longer one a byte later, in blocks each
+-- | written the shortest of three ways -- by codes of its own, by the
+-- | fixed codes, or stored as it is, where it does not compress.
+-- | >>> debug (compress b[])
+-- | "b[3, 0]"
+-- | >>> debug (compress b["a"])
+-- | "b[\"K\", 4, 0]"
+-- | >>> debug (compress b["hello, hello, hello!"])
+-- | "b[203, \"H\", 205, 201, 201, 215, \"Q@\", 166, 20, 1]"
+-- | >>> decompress (compress b["hello, hello, hello!"])
+-- | Right b["hello, hello, hello!"]
+-- |
+-- | (bytes that repeat; bytes that do not compress, stored, five bytes
+-- | more a block; and each read back)
+-- | >>> Bytes.length (compress (Bytes.fromString (String.repeat 40 "hello, ")))
+-- | 12
+-- | >>> Bytes.length (compress (Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300))))
+-- | 306
+-- | >>> List.map (\b -> either (\e -> False) (Bytes.eq b) (decompress (compress b))) [Bytes.fromString (String.repeat 40 "hello, "), Bytes.fromList (List.map (\i -> UInt8.fromInt (i * i * 31 / 7 % 256)) (List.range 0 300)), Bytes.fromString (String.repeat 200 "ab")]
+-- | [True, True, True]
+compress : Bytes -> Bytes
+compress input =
+  Bytes.fromString
+    (padded
+       (deflated
+          input
+          0
+          0
+          True
+          (Array.replicate windowSize (0 - 1))
+          (Array.replicate windowSize 0)
+          { out = "", buffer = 0, count = 0 }).written).out
+
+-- | How far a compression a piece at a time has come: the last 32 KiB
+-- | given it, for the next piece's matches to reach back into.
+data Compressor = MkCompressor Bytes Int (Array Int) (Array Int)
+
+-- | A compression a piece at a time, nothing given it yet.
+compressor : Compressor
+compressor =
+  MkCompressor
+    Bytes.empty
+    0
+    (Array.replicate windowSize (0 - 1))
+    (Array.replicate windowSize 0)
+
+-- | What ends the data of a compression a piece at a time: a last
+-- | block, of nothing.
+-- | >>> debug (compressEnd compressor)
+-- | "b[3, 0]"
+compressEnd : Compressor -> Bytes
+compressEnd c = b[3, 0]
+
+-- | The next piece compressed: its DEFLATE data, and the compressor to
+-- | give the piece after.  The data ends at a byte, an empty stored
+-- | block after its blocks (zlib's `Z_SYNC_FLUSH`), so that whoever is
+-- | sent it can read all of the piece at once; five bytes more a piece.
+-- | A piece of no bytes is no data.  The pieces' data one after
+-- | another, then `compressEnd`'s, is the DEFLATE data of the pieces
+-- | one after another.
+-- | >>> debug (fst (compressPiece b["hello, hello, "] compressor))
+-- | "b[202, \"H\", 205, 201, 201, 215, \"Q\", 128, \"R\", 0, 0, 0, 0, 255, 255]"
+-- | >>> decompress (Bytes.concat [fst (compressPiece b["hello, hello, "] compressor), fst (compressPiece b["hello!"] (snd (compressPiece b["hello, hello, "] compressor))), compressEnd compressor])
+-- | Right b["hello, hello, hello!"]
+-- | >>> Bytes.length (fst (compressPiece b["hello, hello, "] (snd (compressPiece b["hello, hello, "] compressor))))
+-- | 8
+-- | >>> Bytes.length (fst (compressPiece b[] compressor))
+-- | 0
+compressPiece : (piece : Bytes) -> Compressor -> (Bytes, Compressor)
+compressPiece piece c =
+  if Bytes.length piece == 0 then (Bytes.empty, c)
+  else case c of
+    MkCompressor history base head prev ->
+      let input = Bytes.append history piece
+      in let size : Int = Bytes.length input
+      in let done =
+        deflated
+          input
+          base
+          (base + Bytes.length history)
+          False
+          head
+          prev
+          { out = "", buffer = 0, count = 0 }
+      in let flushed = put 65535 16 (put 0 16 (padded (put 0 3 done.written)))
+      in let kept : Int = if size > windowSize then windowSize else size
+      in ( Bytes.fromString flushed.out
+         , MkCompressor
+           (Bytes.slice (size - kept) size input)
+           (base + size - kept)
+           done.head
+           done.prev
+         )

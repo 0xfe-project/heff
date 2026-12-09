@@ -51,6 +51,9 @@ module std.http.server
   , httpDate
   , acceptsGzip
   , compressible
+  , encodable
+  , varying
+  , gzipped
   , compressed
   )
 
@@ -505,16 +508,91 @@ compressible contentType =
 compressedFrom : Int
 compressedFrom = 1024
 
+-- | Whether a body under the head may be sent in gzip: of a type worth
+-- | it (`compressible`), and not one that has a `Content-Encoding` or a
+-- | `Content-Range` already, or `Cache-Control: no-transform`, or is of
+-- | a status that has no body or is a part's (`206`).
+-- | >>> List.map (\(headers : List (String, String)) -> encodable { status = 200, headers = headers }) [[("Content-Type", "text/html")], [("Content-Type", "image/png")], [("Content-Type", "text/html"), ("Content-Encoding", "br")], [("Content-Type", "text/html"), ("Cache-Control", "public, no-transform")], []]
+-- | [True, False, False, False, False]
+-- | >>> List.map (\(status : Int) -> encodable { status = status, headers = [("Content-Type", "text/html")] }) [200, 404, 206, 204, 304]
+-- | [True, True, False, False, False]
+encodable : Head -> Bool
+encodable h =
+  not
+    (h.status < 200
+     || h.status == 204
+     || h.status == 206
+     || h.status == 304
+     || has "content-encoding"
+     || has "content-range"
+     || String.contains
+       "no-transform"
+       (String.toLower (maybe "" id (headerIn "cache-control" h.headers)))
+     || not (compressible (maybe "" id (headerIn "content-type" h.headers))))
+  where
+  has : String -> Bool
+  has name = maybe False (\v -> True) (headerIn name h.headers)
+
+-- | The head, saying its body is as the request's `Accept-Encoding` has
+-- | it, for a cache between: `Vary: Accept-Encoding`, after what it
+-- | varies by already.
+-- | >>> List.map (\(headers : List (String, String)) -> (varying { status = 200, headers = headers }).headers) [[], [("Vary", "Origin")], [("vary", "accept-encoding")], [("Vary", "*")]]
+-- | [[MkPair "Vary" "Accept-Encoding"], [MkPair "Vary" "Origin, Accept-Encoding"], [MkPair "vary" "accept-encoding"], [MkPair "Vary" "*"]]
+varying : Head -> Head
+varying h = case headerIn "vary" h.headers of
+  Nothing -> { h | headers = h.headers ++ [("Vary", "Accept-Encoding")] }
+  Just vary ->
+    if named vary then h
+    else { h
+         | headers =
+             List.map
+               (\field ->
+                  if HTTP.sameName (fst field) "Vary"
+                  then (fst field, snd field ^ ", Accept-Encoding")
+                  else field)
+               h.headers
+         }
+  where
+  named : String -> Bool
+  named vary =
+    List.any
+      (\field ->
+         let name = String.toLower (String.trim field)
+         in name == "accept-encoding" || name == "*")
+      (String.split "," vary)
+
+-- | The head of a body sent in gzip: `Content-Encoding: gzip`, `varying`,
+-- | its `ETag` made weak -- the bytes no longer those it named -- and no
+-- | `Content-Length`, which was the body's before.
+-- | >>> (gzipped { status = 200, headers = [("Content-Type", "text/plain"), ("Content-Length", "2100"), ("ETag", "\"v1\"")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "ETag" "W/\"v1\"", MkPair "Vary" "Accept-Encoding", MkPair "Content-Encoding" "gzip"]
+gzipped : Head -> Head
+gzipped h =
+  let varied =
+    varying
+      { h
+      | headers =
+          List.map
+            weakened
+            (List.keepIf
+               (\field -> not (HTTP.sameName (fst field) "Content-Length"))
+               h.headers)
+      }
+  in { varied | headers = varied.headers ++ [("Content-Encoding", "gzip")] }
+  where
+  weakened : (String, String) -> (String, String)
+  weakened field =
+    if HTTP.sameName (fst field) "ETag"
+       && not (String.startsWith "W/" (snd field))
+    then (fst field, "W/" ^ snd field)
+    else field
+
 -- | The response as the request takes it: its body in gzip
 -- | (`Content-Encoding: gzip`) where the request takes gzip
 -- | (`acceptsGzip`), the body is of a type worth it (`compressible`), a
 -- | kibibyte or more, and shorter in gzip; else as it is.  A response
--- | that could go either way says so, `Vary: Accept-Encoding`, for a
--- | cache between; a compressed one's `ETag` is made weak, the bytes no
--- | longer those it named.  Left alone: a response that has a
--- | `Content-Encoding` or a `Content-Range`, or `Cache-Control:
--- | no-transform`, and one of a status that has no body or is a part's
--- | (`206`).
+-- | whose head is `encodable` says it could go either way (`varying`);
+-- | a compressed one's head is `gzipped`.
 -- | >>> (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("ETag", "\"v1\"")] }).headers
 -- | [MkPair "Content-Type" "text/plain", MkPair "ETag" "W/\"v1\"", MkPair "Vary" "Accept-Encoding", MkPair "Content-Encoding" "gzip"]
 -- | >>> Bytes.length (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } (plain 200 (String.repeat 300 "hello, "))).body
@@ -531,51 +609,10 @@ compressedFrom = 1024
 -- | [True, True, True, True, True]
 compressed : Request -> Response -> Response
 compressed r res =
-  if res.status < 200
-     || res.status == 204
-     || res.status == 206
-     || res.status == 304
-     || Bytes.length res.body < compressedFrom
-     || has "content-encoding"
-     || has "content-range"
-     || String.contains
-       "no-transform"
-       (String.toLower (maybe "" id (headerIn "cache-control" res.headers)))
-     || not (compressible (maybe "" id (headerIn "content-type" res.headers)))
-  then res
-  else if not (acceptsGzip r) then { res | headers = varying res.headers }
+  let head : Head = { status = res.status, headers = res.headers }
+  in if Bytes.length res.body < compressedFrom || not (encodable head) then res
+  else if not (acceptsGzip r) then { res | headers = (varying head).headers }
   else let packed = Gzip.compress res.body
        in if Bytes.length packed >= Bytes.length res.body
-       then { res | headers = varying res.headers }
-       else { res
-            | headers =
-                varying (List.map weakened res.headers)
-                ++ [("Content-Encoding", "gzip")]
-            , body = packed
-            }
-  where
-  has : String -> Bool
-  has name = maybe False (\v -> True) (headerIn name res.headers)
-  weakened : (String, String) -> (String, String)
-  weakened h =
-    if HTTP.sameName (fst h) "ETag" && not (String.startsWith "W/" (snd h))
-    then (fst h, "W/" ^ snd h)
-    else h
-  named : String -> Bool
-  named vary =
-    List.any
-      (\field ->
-         let name = String.toLower (String.trim field)
-         in name == "accept-encoding" || name == "*")
-      (String.split "," vary)
-  varying : List (String, String) -> List (String, String)
-  varying headers = case headerIn "vary" headers of
-    Nothing -> headers ++ [("Vary", "Accept-Encoding")]
-    Just vary ->
-      if named vary then headers
-      else List.map
-          (\h ->
-             if HTTP.sameName (fst h) "Vary"
-             then (fst h, snd h ^ ", Accept-Encoding")
-             else h)
-          headers
+       then { res | headers = (varying head).headers }
+       else { res | headers = (gzipped head).headers, body = packed }
