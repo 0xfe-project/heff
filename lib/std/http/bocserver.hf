@@ -614,18 +614,32 @@ type Exchange (e : HFunctor) =
 
 -- (a connection's inbox: whether the connection is closed; whether the
 -- server has stopped; the exchange of the request in hand, where one is;
--- and what a stream's read kept of the next request)
+-- what a stream's read kept of the next request; and when the request
+-- in hand was handed to its handler, by the monotonic clock in
+-- milliseconds, 0 where that is not minded)
 type Inbox (e : HFunctor) =
   { closed : Bool
   , stopping : Bool
   , exchange : Maybe (BOC.Cown (Exchange e))
   , kept : Bytes
+  , asked : Int
   }
 
--- (the server's cown: how each connection open is stopped, by its
--- number; how many are open; and the next number)
+-- (what the server does to a connection open: `stop`, the server
+-- stopped; `late`, at a time, its request answered where its handler has
+-- had it too long; `cut`, closed at once)
+type Watched (e : HFunctor) =
+  { stop : Co e Unit, late : Int -> Co e Unit, cut : Co e Unit }
+
+-- (the server's cown: what is done to each connection open, by its
+-- number; how many are open; the next number; and when the server
+-- stopped, where it has)
 type Served (e : HFunctor) =
-  { open : OrdMap.OrdMap Int (Co e Unit), count : Int, next : Int }
+  { open : OrdMap.OrdMap Int (Watched e)
+  , count : Int
+  , next : Int
+  , stopped : Maybe Int
+  }
 
 -- (what every behaviour of the server knows: the time limits, a
 -- silence's and a head's, the most bytes a connection may have pending,
@@ -640,6 +654,8 @@ type Serving (e : HFunctor) (err : Type) =
   , ping : Int
   , connections : Int
   , body : Int
+  , answerWithin : Int
+  , stopWithin : Int
   , served : BOC.Cown (Served e)
   , handler :
         Server.Request
@@ -1913,6 +1929,7 @@ mutual
   handed cn i r rest run (Just ex) = do
     now <- Time.now
     let date = Server.httpDate now
+    asked <- if cn.server.answerWithin > 0 then millisecondsNow else pure 0
     outcome <-
       attempt
         err
@@ -1921,14 +1938,14 @@ mutual
            (\a ->
               exchanged ex cn.outbox (answering cn ex r rest (dated date a))))
     case outcome of
-      Right u -> pure i
+      Right u -> pure { i | asked = asked }
       Left what -> do
         res <- cn.server.thrown r what
         exchanged
             ex
             cn.outbox
             (answering cn ex r rest (dated date (Whole res)))
-        pure i
+        pure { i | asked = asked }
   handed cn i r rest run Nothing = do
     closer cn
     pure i
@@ -2140,7 +2157,7 @@ mutual
       i :=
         (<- nextOf
           cn
-          { i | exchange = Nothing, kept = Bytes.empty }
+          { i | exchange = Nothing, kept = Bytes.empty, asked = 0 }
           again
           (Bytes.append i.kept rest))
 
@@ -2354,9 +2371,89 @@ stopping cn = do
     if i.closed then pure () else i := (<- stoppedIn cn i i.exchange)
 
 -- (each of the connections open stopped)
-stoppedAll : {e : HFunctor} -> List (Int, Co e Unit) -> Co e Unit
+stoppedAll : {e : HFunctor} -> List (Int, Watched e) -> Co e Unit
 stoppedAll [] = pure ()
-stoppedAll ((n, stop) :: rest) = bind stop (\u -> stoppedAll rest)
+stoppedAll ((n, w) :: rest) = bind w.stop (\u -> stoppedAll rest)
+
+-- (a request its handler has had too long, where it is not answered:
+-- answered `503`, its connection closed after)
+unanswered : {e : HFunctor}
+           -> Co e Unit
+           -> (Exchange e, Outbox e)
+           -> (Exchange e, Outbox e)
+unanswered close (x, o) =
+  if x.answered then (x, o)
+  else ( { x | answered = True }
+       , thenDo
+         close
+         (piece
+            (Wire.responseBytes
+               "close"
+               True
+               (Server.plain 503 "no answer in time\n"))
+            o)
+       )
+
+-- (a connection at `now`: the request in hand answered, where its
+-- handler has had it `answerWithin` milliseconds)
+lateIn : {e : HFunctor}
+       -> {rg err : Type}
+       -> {{bc : BOC.boc <: e}}
+       -> {{nt : Net.net <: e}}
+       -> Connection e rg err
+       -> Int
+       -> Co e Unit
+lateIn cn now = do
+  with i := cn.inbox do
+    if i.closed || i.asked == 0 || now - i.asked < cn.server.answerWithin
+    then pure ()
+    else case i.exchange of
+      Just ex -> exchanged ex cn.outbox (unanswered (closer cn))
+      Nothing -> pure ()
+
+-- (each of the connections open looked at, at `now`)
+lateAll : {e : HFunctor} -> Int -> List (Int, Watched e) -> Co e Unit
+lateAll now [] = pure ()
+lateAll now ((n, w) :: rest) = bind (w.late now) (\u -> lateAll now rest)
+
+-- (each of the connections open closed)
+cutAll : {e : HFunctor} -> List (Int, Watched e) -> Co e Unit
+cutAll [] = pure ()
+cutAll ((n, w) :: rest) = bind w.cut (\u -> cutAll rest)
+
+-- | How often the server looks at its connections, in milliseconds,
+-- | where it is given a handler's time or a stop's: a quarter of a
+-- | second, so either is kept to within that.
+watchEvery : Int
+watchEvery = 250
+
+-- (whether the server stopped `within` milliseconds before `now`, or
+-- longer)
+stoppedFor : Maybe Int -> Int -> Int -> Bool
+stoppedFor Nothing within now = False
+stoppedFor (Just at) within now = now - at >= within
+
+-- (the server's connections looked at, every `watchEvery` milliseconds,
+-- until it is stopped and none is open: a request its handler has had
+-- too long answered; and, the server stopped `stopWithin` milliseconds
+-- ago, those still open closed)
+watching : {e : HFunctor}
+         -> {err : Type}
+         -> {{bc : BOC.boc <: e}}
+         -> {{clock : Time.time <: e}}
+         -> Serving e err
+         -> Co e Unit
+watching sg = do
+  with sv := sg.served
+       _ := BOC.await (Time.sleep (Duration.milliseconds watchEvery)) do
+    now <- millisecondsNow
+    if sg.answerWithin > 0 then lateAll now (OrdMap.toList sv.open)
+    else pure ()
+    if sg.stopWithin > 0 && stoppedFor sv.stopped sg.stopWithin now
+    then cutAll (OrdMap.toList sv.open)
+    else pure ()
+    if stoppedFor sv.stopped 0 now && sv.count == 0 then pure ()
+    else watching sg
 
 -- (the listener's next connection accepted, given its cowns, its writer
 -- waiting and its first request read; then the one after it; where none
@@ -2401,6 +2498,7 @@ accepting sg l = do
                , stopping = False
                , exchange = Nothing
                , kept = Bytes.empty
+               , asked = 0
                } :
                  Inbox e)
           outbox <-
@@ -2422,7 +2520,11 @@ accepting sg l = do
             }
           sv :=
             { sv
-            | open = OrdMap.insert sv.next (stopping cn) sv.open
+            | open =
+                OrdMap.insert
+                  sv.next
+                  { stop = stopping cn, late = lateIn cn, cut = closer cn }
+                  sv.open
             , count = sv.count + 1
             , next = sv.next + 1
             }
@@ -2436,7 +2538,10 @@ accepting sg l = do
           with _ :=
                  BOC.await (Time.sleep (Duration.milliseconds acceptAgain)) do
             accepting sg l
-        else stoppedAll (OrdMap.toList sv.open)
+        else do
+          now <- millisecondsNow
+          sv := { sv | stopped = Just now }
+          stoppedAll (OrdMap.toList sv.open)
 
 -- | What a request whose handler threw is answered, where `serve` is
 -- | given nothing else: `500`, nothing of what was thrown said.
@@ -2470,7 +2575,14 @@ failed r what = pure (Server.plain 500 "internal server error\n")
 -- | `body` bytes (64 MiB, 64 * 1024 * 1024, where none is given) is
 -- | refused `413`, by its `Content-Length` before any of it is read.  A
 -- | request `receiving` takes (`Receiving`) is handed over at its head,
--- | its body a source pulled a piece at a time, of any length.  The
+-- | its body a source pulled a piece at a time, of any length.  A
+-- | request its handler has had `answerWithin` milliseconds and not
+-- | answered is answered `503`, and its connection closed; the
+-- | connections still open `stopWithin` milliseconds after the listener
+-- | is closed are closed, whatever they wait for.  Neither is minded
+-- | where it is 0, as it is unless given: a request waits for its answer,
+-- | and the server for its requests, as long as they take.  Both are
+-- | kept to within a quarter of a second.  The
 -- | handler, of the server's world,
 -- | may throw an `err`: its request is answered by `thrown`'s response,
 -- | given the request and what was thrown, where it may be said, the
@@ -2488,6 +2600,8 @@ serve : {e : HFunctor}
       -> {ping : Int := 30000}
       -> {connections : Int := 0}
       -> {body : Int := 67108864}
+      -> {answerWithin : Int := 0}
+      -> {stopWithin : Int := 0}
       -> (err : Type)
       -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
       Nothing}
@@ -2503,21 +2617,26 @@ serve : {e : HFunctor}
       -> Co e Unit
 serve err l handle = do
   served <-
-    BOC.newCown ({ open = OrdMap.empty, count = 0, next = 0 } : Served e)
-  accepting
-      { idle = idle
-      , headerWithin = headerWithin
-      , most = pending
-      , heartbeat = heartbeat
-      , ping = ping
-      , connections = connections
-      , body = body
-      , served = served
-      , handler = handle
-      , thrown = fromMaybe failed thrown
-      , receiving = receiving
-      }
-      l
+    BOC.newCown
+      ({ open = OrdMap.empty, count = 0, next = 0, stopped = Nothing } :
+         Served e)
+  let sg : Serving e err =
+    { idle = idle
+    , headerWithin = headerWithin
+    , most = pending
+    , heartbeat = heartbeat
+    , ping = ping
+    , connections = connections
+    , body = body
+    , answerWithin = answerWithin
+    , stopWithin = stopWithin
+    , served = served
+    , handler = handle
+    , thrown = fromMaybe failed thrown
+    , receiving = receiving
+    }
+  if answerWithin > 0 || stopWithin > 0 then watching sg else pure ()
+  accepting sg l
 
 -- (the listener served until a signal to end comes, the listener closed
 -- then: the address it listens on)
@@ -2530,6 +2649,8 @@ servedOn : {e : HFunctor}
          -> (ping : Int)
          -> (connections : Int)
          -> (body : Int)
+         -> (answerWithin : Int)
+         -> (stopWithin : Int)
          -> (err : Type)
          -> (thrown : Maybe (Server.Request -> err -> Co e Server.Response))
          -> (receiving : Maybe (Receiving e err))
@@ -2543,7 +2664,7 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin pending heartbeat ping connections body err thrown receiving handle l = do
+servedOn idle headerWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
@@ -2552,6 +2673,8 @@ servedOn idle headerWithin pending heartbeat ping connections body err thrown re
       (ping := ping)
       (connections := connections)
       (body := body)
+      (answerWithin := answerWithin)
+      (stopWithin := stopWithin)
       err
       (thrown := thrown)
       (receiving := receiving)
@@ -2579,6 +2702,8 @@ served : {e : HFunctor}
        -> {ping : Int := 30000}
        -> {connections : Int := 0}
        -> {body : Int := 67108864}
+       -> {answerWithin : Int := 0}
+       -> {stopWithin : Int := 0}
        -> (err : Type)
        -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
        Nothing}
@@ -2606,6 +2731,8 @@ served err address handle = do
          ping
          connections
          body
+         answerWithin
+         stopWithin
          err
          thrown
          receiving
