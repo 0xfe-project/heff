@@ -53,6 +53,10 @@
 - check: `assertThrows ERR c` passes when `c` throws an `ERR` and returns it.
 - std.ordmap, co, bench, parallel, wire, std.progress, std.reactor, std.remote and std.terminal have export lists.
 
+### Compiler and tools
+
+- `heff repl`, a REPL for tools: JSON-RPC on stdin/stdout, framed as `heff lsp`'s. `eval` of `{ "file": FILE, "expr": EXPR }` elaborates EXPR in FILE's scope, its unexposed definitions too, as a watch of it, and evaluates it as a watch is, nothing written into FILE: `{ "value": V, "type": T }`, or `{ "diagnostics": [...] }` placed in EXPR. `type` gives the type alone. FILE is read anew each time; what its scope evaluated is kept while its program is unchanged.
+
 ### Documentation
 
 - `heff doc` renders code as HTML with names linked to their definitions and types on hover; `--pages ROOT` does the same for the site's Markdown pages.

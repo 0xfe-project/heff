@@ -1,0 +1,344 @@
+-- A REPL a tool talks to (`heff repl`): JSON-RPC on stdin/stdout, each
+-- message framed as the language server's are.  An expression is
+-- elaborated in a module's scope, as a watch of that module is, and
+-- evaluated by the interpreter, as a watch is, without being written
+-- into the file.
+--
+-- `eval`, `{ "file": FILE, "expr": EXPR }`: `{ "value": V, "type": T }`,
+-- or `{ "diagnostics": [...] }` where EXPR does not elaborate, each with
+-- its `start` and `end` in EXPR.  `type`: the same, without the value.
+-- `shutdown`, then the notification `exit`, ends it, as does the end of
+-- its input.  FILE is loaded anew at each request, from the cache, and
+-- what its scope has evaluated is kept while none of its program's
+-- sources change.
+
+module heff.lsp.repl
+
+import co
+import heff.build.driver as Driver
+import heff.build.load as Load
+import heff.build.session as Session
+import heff.compile.interp as Interp
+import heff.elab.globals as Globals
+import heff.elab.readback as Readback
+import heff.elab.rename as Rename
+import heff.elab.toplevel as TopLevel
+import heff.lsp.render as Render
+import heff.lsp.rpc as RPC
+import heff.syntax.diagnostic
+import heff.syntax.fixity as Fixity
+import heff.syntax.surface as Surface
+import heff.util.files as Files
+import json
+import std.filesystem
+import std.ordmap as OrdMap
+import std.path as Path
+import string as String
+
+type Scope =
+  { sources : List String
+  , globals : Globals.Globals
+  , fixities : Fixity.Fixities
+  , env : Interp.GlobalEnv
+  , errors : Int
+  }
+
+type St =
+  { lib : Load.Host
+  , scopes : OrdMap.OrdMap String Scope
+  , shutdown : Bool
+  }
+
+isError : Diag -> Bool
+isError d = case d.severity of
+  SError -> True
+  _ -> False
+
+scopeOf : List String -> List Driver.Checked -> Maybe Scope
+scopeOf sources cs = case List.last cs of
+  Just c ->
+    Just
+      { sources = sources
+      , globals = c.top.globals
+      , fixities =
+          Fixity.union
+            (Driver.directFix (List.mapMaybe (Driver.findChecked cs) c.deps))
+            c.fixities
+      , env = OrdMap.empty
+      , errors = List.length (List.keepIf isError c.diags)
+      }
+  Nothing -> Nothing
+
+watchPrefix : String
+watchPrefix = "-- >>> "
+
+watchOf : String -> String
+watchOf expr = watchPrefix ^ String.join "\n  " (String.split "\n" expr) ^ "\n"
+
+-- | >>> inExpr (watchOf "f\n  x") 12
+-- | 3
+-- | >>> inExpr (watchOf "1 + x") 11
+-- | 4
+inExpr : String -> Int -> Int
+inExpr text at =
+  max
+    0
+    (at
+     - String.length watchPrefix
+     - 2 * (List.length (String.split "\n" (String.slice 0 at text)) - 1))
+
+diagJson : String -> Diag -> Json
+diagJson text d =
+  obj
+    [ kv "code" (jstr (Render.codeOf d))
+    , kv "severity" (jstr (Render.severityWord d.severity))
+    , kv
+      "message"
+      (jstr (case d.note of
+       Just n -> d.msg ^ "\n" ^ n
+       Nothing -> d.msg))
+    , kv "start" (num (inExpr text d.span.start))
+    , kv "end" (num (inExpr text d.span.end))
+    ]
+
+nothingToEvaluate : Diag
+nothingToEvaluate =
+  { code = 0
+  , severity = SError
+  , msg = "nothing to evaluate"
+  , span = { start = 0, end = 0 }
+  , note = Nothing
+  }
+
+watchFrom : TopLevel.TopResult -> Either (List Diag) Globals.Entry
+watchFrom t =
+  if List.any isError t.diags then Left (List.keepIf isError t.diags)
+  else case List.head t.watches of
+    Just w -> Right w.entry
+    Nothing -> Left [nothingToEvaluate]
+
+elaborated : Scope -> String -> Either (List Diag) Globals.Entry
+elaborated s text =
+  let r : Surface.Read =
+    Surface.readProgramWith
+      { known = \x -> Driver.knownIn s.globals x
+      , fixities = s.fixities
+      , lenient = False
+      }
+      text
+  in if List.any isError r.diags then Left (List.keepIf isError r.diags)
+  else watchFrom (TopLevel.topWith s.globals r.decls)
+
+-- | the globals the entry reaches that are not evaluated yet, in the
+-- | order they are declared
+unevaluated : Scope -> Globals.Entry -> List (String, Globals.Entry)
+unevaluated s entry =
+  let reached =
+    Interp.reachGlobals
+      s.globals
+      OrdMap.empty
+      (Rename.globalsInEl entry.syntax)
+  in List.foldl
+    (\acc k ->
+       if OrdMap.member k reached && not (OrdMap.member k s.env)
+       then case OrdMap.lookup k s.globals.entries of
+         Just e -> (k, force e) :: acc
+         Nothing -> acc
+       else acc)
+    Nil
+    (s.globals.order ++ force s.globals.before)
+
+typeOf : Scope -> Globals.Entry -> Json
+typeOf s entry =
+  jstr (Driver.showTySx s.globals (Readback.readbackType 0 entry.type_))
+
+type Answer = { result : Json, scope : Scope }
+
+answerOf : Bool -> Scope -> String -> Answer
+answerOf evaluating s expr =
+  let text = watchOf expr
+  in case elaborated s text of
+  Left ds ->
+    { result = obj [kv "diagnostics" (JArray (List.map (diagJson text) ds))]
+    , scope = s
+    }
+  Right entry ->
+    if evaluating
+    then let env = Interp.globalEnvFrom s.env (unevaluated s entry)
+         in { result =
+                obj
+                  [ kv "value" (jstr (Driver.evalWatch env entry))
+                  , kv "type" (typeOf s entry)
+                  ]
+            , scope = { s | env = env }
+            }
+    else { result = obj [kv "type" (typeOf s entry)], scope = s }
+
+message : List (String, Json) -> Json
+message fs = obj (kv "jsonrpc" (jstr "2.0") :: fs)
+
+reply : {e : HFunctor} -> {{wire : RPC.rpc <: e}} -> Json -> Json -> Co e Unit
+reply id result = RPC.send (message [kv "id" id, kv "result" result])
+
+replyError : {e : HFunctor}
+           -> {{wire : RPC.rpc <: e}}
+           -> Json
+           -> Int
+           -> String
+           -> Co e Unit
+replyError id code msg =
+  RPC.send
+    (message
+       [ kv "id" id
+       , kv "error" (obj [kv "code" (num code), kv "message" (jstr msg)])
+       ])
+
+invalidParams : Int
+invalidParams = 0 - 32602
+
+methodNotFound : Int
+methodNotFound = 0 - 32601
+
+invalidRequest : Int
+invalidRequest = 0 - 32600
+
+internalError : Int
+internalError = 0 - 32603
+
+-- | an error of the server's own range, JSON-RPC's -32000 to -32099:
+-- | the file asked for cannot be loaded, or does not check
+notInScope : Int
+notInScope = 0 - 32000
+
+sourcesOf : Load.Loaded -> List String
+sourcesOf l = List.map (\(s : Driver.Source) -> s.source) l.sources
+
+elaboratedScope : {e : HFunctor}
+                -> {{disk : filesystem <: e}}
+                -> String
+                -> Load.Loaded
+                -> Co e (Either String Scope)
+elaboratedScope file l = do
+  cs <- Session.cachedProgram AsImported l
+  pure (case scopeOf (sourcesOf l) cs of
+    Just s ->
+      if s.errors > 0
+      then Left
+          (file
+           ^ " does not check ("
+           ^ debug s.errors
+           ^ " errors): `heff check "
+           ^ file
+           ^ "` says them")
+      else Right s
+    Nothing -> Left ("nothing loaded of " ^ file))
+
+scopeFor : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> St
+         -> String
+         -> Co e (Either String Scope)
+scopeFor st file = do
+  l <- Load.loadProgramWith (\p -> Files.readFile (Path.parse p)) st.lib file
+  if not (List.null l.errors) then pure (Left (String.join "\n" l.errors))
+  else case OrdMap.lookup file st.scopes of
+    Just s ->
+      if s.sources == sourcesOf l then pure (Right s)
+      else elaboratedScope file l
+    Nothing -> elaboratedScope file l
+
+answered : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> {{wire : RPC.rpc <: e}}
+         -> Bool
+         -> St
+         -> Json
+         -> Json
+         -> Co e St
+answered evaluating st id p = case (str ["file"] p, str ["expr"] p) of
+  (Just file, Just expr) -> do
+    found <- scopeFor st file
+    case found of
+      Left why -> do
+        replyError id notInScope why
+        pure st
+      Right s -> do
+        let a = answerOf evaluating s expr
+        reply id a.result
+        pure { st | scopes = OrdMap.insert file a.scope st.scopes }
+  _ -> do
+    replyError id invalidParams "a file and an expr, each a string"
+    pure st
+
+request : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{wire : RPC.rpc <: e}}
+        -> St
+        -> String
+        -> Json
+        -> Json
+        -> Co e St
+request st m id p =
+  if st.shutdown
+  then do
+    replyError id invalidRequest "shut down"
+    pure st
+  else if m == "eval" then answered True st id p
+  else if m == "type" then answered False st id p
+  else if m == "shutdown"
+  then do
+    reply id JNull
+    pure { st | shutdown = True }
+  else do
+    replyError id methodNotFound ("no method " ^ m)
+    pure st
+
+handle : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{wire : RPC.rpc <: e}}
+       -> St
+       -> Json
+       -> Co e St
+handle st msg = case (str ["method"] msg, field "id" msg) of
+  (Just m, Just id) -> request st m id (fromMaybe JNull (field "params" msg))
+  (Just "exit", Nothing) -> RPC.quit (if st.shutdown then 0 else 1)
+  _ -> pure st
+
+handled : {e : HFunctor}
+        -> {{wire : RPC.rpc <: e}}
+        -> St
+        -> Json
+        -> Either String St
+        -> Co e St
+handled st msg (Right st2) = pure st2
+handled st msg (Left why) = do
+  case field "id" msg of
+    Just id ->
+      replyError id internalError ("heff failed answering (" ^ why ^ ")")
+    Nothing -> pure MkUnit
+  pure st
+
+serveFrom : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> {{wire : RPC.rpc <: e}}
+          -> St
+          -> Co e Unit
+serveFrom st = do
+  ev <- RPC.await Nothing
+  case ev of
+    Message msg -> do
+      r <- RPC.attempt (\u -> handle st msg)
+      st2 <- handled st msg r
+      serveFrom st2
+    Timeout -> serveFrom st
+    Closed -> RPC.quit 0
+
+serve : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> {{wire : RPC.rpc <: e}}
+      -> Load.Host
+      -> Co e Unit
+serve h0 = do
+  lib <- RPC.absPath h0.lib
+  serveFrom
+      { lib = { h0 | lib = lib }, scopes = OrdMap.empty, shutdown = False }
