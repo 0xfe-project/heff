@@ -5,7 +5,8 @@ Highlighting for `.hf` files, an outline (signatures, `data`, `type`,
 diagnostics as you type, hover, go to definition, completion, formatting
 (on save too, as Zed formats by the server by default), code actions,
 references, renaming and symbols across the project.  Each doc test and
-watch shows, as you type, whether it passes: an error where it fails,
+watch shows, as you type, whether it passes: an error on its
+expectation where it fails,
 and an inlay hint at the end of its `>>>` line (Zed shows inlay hints
 once `inlay_hints.enabled` is set, below); a code action writes its
 value as its expectation, applied as soon as it is chosen from the code

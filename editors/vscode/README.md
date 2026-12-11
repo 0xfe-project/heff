@@ -7,7 +7,7 @@ code action), the module claim (a quick fix; and a new, empty `.hf`
 file gets `module <name>` written in it), and references, renaming and
 symbols across the project.  Each doc test and watch shows, as you
 type, whether it passes (an inlay hint at the end of its `>>>` line,
-and an error where it fails); a quick fix writes its value as its
+and an error on its expectation where it fails); a quick fix writes its value as its
 expectation, once you confirm it in a dialog showing the expectation
 before and after.
 

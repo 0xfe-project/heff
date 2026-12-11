@@ -163,8 +163,9 @@ len (x :: xs1) = 0
 ```
 
 Each doc test and watch is evaluated as you type, as `heff test`
-evaluates it. One that fails is an error on its `>>>` line, saying what
-was expected and what it got; an inlay hint at the end of that line
+evaluates it. One that fails is an error on its expectation (on its
+expression, where it has none), saying what was expected and what it
+got; an inlay hint at the end of its `>>>` line
 says `✓ passes`, `✗ got` and the value, or, for a watch with no
 expectation, `=` and its value. A quick fix (of the kind
 `quickfix.expectation`) on a test that fails or expects nothing, on
