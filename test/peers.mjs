@@ -513,9 +513,10 @@ if (mode === "tls") {
     q.on("error", (e) => ok({ status: 0, error: e.code ?? e.message, headers: {}, body: Buffer.alloc(0) }));
     q.end(body ?? undefined);
   });
-  const hello = await ask("/hello", { options: { ALPNProtocols: ["h2", "http/1.1"] } });
+  const offered = { ALPNProtocols: ["h2", "http/1.1"] };
+  const hello = await ask("/hello", { options: offered });
   console.log(`hello: ${hello.status} ${JSON.stringify(hello.body.toString())} ${hello.protocol} ${hello.alpn} authorized: ${hello.authorized}`);
-  const again = await ask("/hello");
+  const again = await ask("/hello", { options: offered });
   console.log(`again, on the same connection: ${again.status} ${again.socket === hello.socket}`);
   const sent = Buffer.from(Array.from({ length: 300000 }, (_, k) => (k * 7) % 251));
   const echo = await ask("/echo", { method: "POST", headers: { "Content-Length": sent.length }, body: sent });
