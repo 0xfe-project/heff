@@ -4,7 +4,12 @@ Highlighting for `.hf` files, an outline (signatures, `data`, `type`,
 `theory`), and a client for heff's language server (`heff lsp`):
 diagnostics as you type, hover, go to definition, completion, formatting
 (on save too, as Zed formats by the server by default), code actions,
-references, renaming and symbols across the project.  Unlike VS Code's, a
+references, renaming and symbols across the project.  Each doc test and
+watch shows, as you type, whether it passes: an error where it fails,
+and an inlay hint at the end of its `>>>` line (Zed shows inlay hints
+once `inlay_hints.enabled` is set, below); a code action writes its
+value as its expectation, applied as soon as it is chosen from the code
+actions menu, its title naming the value.  Unlike VS Code's, a
 new, empty `.hf` file gets no `module <name>` written in it; the quick fix
 writes it.
 
@@ -31,6 +36,7 @@ In Zed's `settings.json`:
 
 ```json
 {
+  "inlay_hints": { "enabled": true },
   "lsp": {
     "heff": {
       "binary": { "path": "/path/to/heff", "arguments": ["lsp", "--stdio"] }

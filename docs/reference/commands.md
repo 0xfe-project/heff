@@ -162,6 +162,15 @@ len [] = 0
 len (x :: xs1) = 0
 ```
 
+Each doc test and watch is evaluated as you type, as `heff test`
+evaluates it. One that fails is an error on its `>>>` line, saying what
+was expected and what it got; an inlay hint at the end of that line
+says `✓ passes`, `✗ got` and the value, or, for a watch with no
+expectation, `=` and its value. A quick fix (of the kind
+`quickfix.expectation`) on a test that fails or expects nothing, on
+its `>>>` line or its expectation, writes its value as its expectation,
+as `heff promote` does for every test of a file.
+
 A quick fix writes a file's module claim where it is missing (E0156) or
 names the module otherwise (E0157): `module` and the name the file's
 path gives it. An editor asks for that name by `heff/moduleName`, whose

@@ -3,7 +3,8 @@
 -- a file as deep as the command line goes), files changed on disk, hover
 -- and go to definition (across modules, past non-ASCII text),
 -- completion, an outline, references and renaming across the project,
--- doc tests (their errors, shown in a hover), splitting a variable into
+-- doc tests (their errors, shown in a hover) and watches (whether they
+-- pass, and accepting their values), splitting a variable into
 -- cases, the module claim's quick fix and name, formatting, shutdown;
 -- and a file heff once stopped elaborating, the server answering on.
 -- The heff run is the one that runs the tests (`HEFF`), a server for
@@ -737,6 +738,7 @@ initialized rootUri =
             m
           && truthyAt ["result", "capabilities", "documentSymbolProvider"] m
           && truthyAt ["result", "capabilities", "workspaceSymbolProvider"] m
+          && truthyAt ["result", "capabilities", "inlayHintProvider"] m
           && List.any
             (\k -> JSON.stringify k == "\"refactor.rewrite\"")
             (itemsAt
@@ -1822,6 +1824,142 @@ expectationSteps root disk =
      , Close deadU
      ]
 
+tested : String
+tested =
+  String.join
+    "\n"
+    [ "module test.surface.lsp-tests"
+    , ""
+    , "-- | >>> double 2"
+    , "-- | 4"
+    , "-- | >>> double 1"
+    , "-- | 3"
+    , "double : Int -> Int"
+    , "double n = n * 2"
+    , ""
+    , "-- >>> double 3"
+    , "-- 6"
+    , ""
+    , "-- >>> double 4"
+    , "-- 7"
+    , ""
+    , "-- >>> double 5"
+    ]
+
+testHints : String -> Step
+testHints u =
+  Ask
+    "textDocument/inlayHint"
+    (JSON.obj
+       [ JSON.kv "textDocument" (document u)
+       , JSON.kv
+         "range"
+         (JSON.obj
+            [ JSON.kv "start" (posJson (at 0 0))
+            , JSON.kv "end" (posJson (at 16 0))
+            ])
+       ])
+    (check1
+       "inlay hints: whether each test passes, and a watch's value"
+       (\m ->
+          List.map
+            (\h ->
+               debug (intAt ["position", "line"] h)
+               ^ ":"
+               ^ debug (intAt ["position", "character"] h)
+               ^ " "
+               ^ textAt ["label"] h)
+            (results m)
+          == [ "2:17 ✓ passes"
+             , "4:17 ✗ got 2"
+             , "9:15 ✓ passes"
+             , "12:15 ✗ got 8"
+             , "15:15 = 10"
+             ]))
+
+actionsAt : String -> Pos -> List Check -> Step
+actionsAt u p checks =
+  Ask
+    "textDocument/codeAction"
+    (JSON.obj
+       [ JSON.kv "textDocument" (document u)
+       , JSON.kv
+         "range"
+         (JSON.obj [JSON.kv "start" (posJson p), JSON.kv "end" (posJson p)])
+       , JSON.kv "context" (JSON.obj [JSON.kv "diagnostics" (JArray Nil)])
+       ])
+    checks
+
+acceptedAs : String -> Pos -> Pos -> String -> JSON.Json -> Bool
+acceptedAs u from to text m =
+  List.length (results m) == 1
+  && holdsOfSome
+    (\act ->
+       textAt ["kind"] act == "quickfix.expectation"
+       && List.length (itemsAt ["edit", "changes", u] act) == 1
+       && holdsOfSome
+         (\e ->
+            samePos (startOf e) from
+            && samePos (endOf e) to
+            && textAt ["newText"] e == text)
+         (List.head (itemsAt ["edit", "changes", u] act)))
+    (List.head (results m))
+
+failsOn : Int -> String -> JSON.Json -> Bool
+failsOn line says m =
+  holdsOfSome
+    (\d -> intAt ["severity"] d == 1 && textAt ["message"] d == says)
+    (onLine line m)
+
+-- | doc tests and watches: one that fails, an error on its line saying
+-- | what was expected and what it is; an inlay hint at the end of each
+-- | saying whether it passes, or a watch's value; a quick fix on one
+-- | that fails or expects nothing, writing its value as its expectation
+-- | (after a last line with no newline, on a line of its own); none on
+-- | one that passes
+testSteps : String -> List Step
+testSteps root =
+  let u = uriIn root "test/surface/lsp-tests.hf"
+  in [ Open u tested
+     , Diagnostics
+       u
+       (check1
+          "diagnostics of the tests that fail"
+          (\m ->
+             List.length (diagnostics m) == 2
+             && failsOn
+               4
+               "this doc test fails\nexpected 3\nbut got  2"
+               m
+             && failsOn 12 "this watch fails\nexpected 7\nbut got  8" m))
+     , testHints u
+     , actionsAt
+       u
+       (at 4 3)
+       (check1
+          "accepting a doc test's value"
+          (acceptedAs u (at 5 0) (at 6 0) "-- | 2\n"))
+     , actionsAt
+       u
+       (at 13 2)
+       (check1
+          "accepting a watch's value, on its expectation"
+          (acceptedAs u (at 13 0) (at 14 0) "-- 8\n"))
+     , actionsAt
+       u
+       (at 15 15)
+       (check1
+          "accepting the value of a watch with no expectation"
+          (acceptedAs u (at 15 15) (at 15 15) "\n-- 10\n"))
+     , actionsAt
+       u
+       (at 2 3)
+       (check1
+          "nothing to accept of a test that passes"
+          (\m -> List.null (results m)))
+     , Close u
+     ]
+
 splitSrc : String
 splitSrc =
   String.join
@@ -2419,6 +2557,7 @@ unsaved name = withinTime 300000 $ integration name $ do
          , backtickSteps root
          , completionSteps root (textIn texts)
          , expectationSteps root (textIn texts)
+         , testSteps root
          , splitSteps root
          , claimSteps root
          , shutDown

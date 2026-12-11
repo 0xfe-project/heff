@@ -31,7 +31,11 @@ import string as String
 
 type Doc = { uri : String, text : String }
 
-type Elaborated = { text : String, program : List Driver.Checked }
+type Elaborated =
+  { text : String
+  , program : List Driver.Checked
+  , watches : List Driver.WatchInfo
+  }
 
 type Project =
   { root : String
@@ -87,8 +91,12 @@ withWatch w s = { s | watch = w }
 mkDoc : String -> String -> Doc
 mkDoc uri text = { uri = uri, text = text }
 
-mkElaborated : String -> List Driver.Checked -> Elaborated
-mkElaborated text program = { text = text, program = program }
+mkElaborated : String
+             -> List Driver.Checked
+             -> List Driver.WatchInfo
+             -> Elaborated
+mkElaborated text program watches =
+  { text = text, program = program, watches = watches }
 
 mkProject : String
           -> Maybe (List String)
@@ -313,18 +321,49 @@ keptOf program = case List.last program of
     List.append (List.map Driver.lean (allButLast program)) [Driver.traceless c]
   Nothing -> Nil
 
-type Analysed = { program : List Driver.Checked, diags : List Json }
+type Analysed =
+  { program : List Driver.Checked
+  , diags : List Json
+  , watches : List Driver.WatchInfo
+  }
 
-mkAnalysed : List Driver.Checked -> List Json -> Analysed
-mkAnalysed program diags = { program = program, diags = diags }
+mkAnalysed : List Driver.Checked
+           -> List Json
+           -> List Driver.WatchInfo
+           -> Analysed
+mkAnalysed program diags watches =
+  { program = program, diags = diags, watches = watches }
+
+testName : Driver.WatchInfo -> String
+testName w = if w.doc then "doc test" else "watch"
+
+failureOf : Driver.WatchInfo -> String
+failureOf w@{ expected = Just e } =
+  "this " ^ testName w ^ " fails\nexpected " ^ e ^ "\nbut got  " ^ w.value
+failureOf w@{ expected = Nothing } =
+  "this " ^ testName w ^ " fails\ngot " ^ w.value
+
+failedTest : Driver.WatchInfo -> Maybe Diag
+failedTest w =
+  if w.holds then Nothing
+  else Just (mkDiag SError (Query.mkSpan w.from w.to) (failureOf w))
+
+watchesOfLast : List Driver.Checked -> List Driver.WatchInfo
+watchesOfLast program = case List.last program of
+  Just c -> Driver.watches c
+  Nothing -> Nil
 
 analysisFrom : Doc -> Load.Loaded -> List Driver.Checked -> Analysed
 analysisFrom d l full =
-  mkAnalysed
+  let watches = watchesOfLast full
+  in mkAnalysed
     (keptOf full)
     (List.map
        (\x -> diagnostic d.text x)
-       (diagsOf d.text (keptOf full) l.errors))
+       (List.append
+          (diagsOf d.text (keptOf full) l.errors)
+          (List.mapMaybe failedTest watches)))
+    watches
 
 analysed : {e : HFunctor}
          -> {{disk : filesystem <: e}}
@@ -512,6 +551,7 @@ stoppedAnalysis src why s =
   mkAnalysed
     s.analysis.program
     (List.append s.analysis.diags [stopDiag src why s.at])
+    s.analysis.watches
 
 stoppedFrom : {e : HFunctor}
             -> {{disk : filesystem <: e}}
@@ -524,7 +564,7 @@ stoppedFrom : {e : HFunctor}
             -> Either String Analysed
             -> Co e Analysed
 stoppedFrom st f d why ds (Left _) =
-  pure (mkAnalysed Nil [stopDiag d.text why Nothing])
+  pure (mkAnalysed Nil [stopDiag d.text why Nothing] Nil)
 stoppedFrom st f d why ds (Right a) = do
   s <- stoppedBetween st f d ds 0 (List.length ds) a
   pure (stoppedAnalysis d.text why s)
@@ -567,7 +607,10 @@ check st f = case OrdMap.lookup f st.docs of
     publish d.uri a.diags
     pure
         (withChecked
-           (OrdMap.insert f (mkElaborated d.text a.program) st.checked)
+           (OrdMap.insert
+              f
+              (mkElaborated d.text a.program a.watches)
+              st.checked)
            st)
 
 checkAll : {e : HFunctor}
@@ -772,6 +815,7 @@ capabilities =
          , kv "renameProvider" (obj [kv "prepareProvider" (JBool True)])
          , kv "documentSymbolProvider" (JBool True)
          , kv "workspaceSymbolProvider" (JBool True)
+         , kv "inlayHintProvider" (JBool True)
          , kv
            "codeActionProvider"
            (obj
@@ -796,16 +840,23 @@ uriOf st p = case OrdMap.lookup p st.docs of
   Just d -> pure d.uri
   Nothing -> RPC.pathUri p
 
-type Asked = { st : St, text : String, program : List Driver.Checked }
+type Asked =
+  { st : St
+  , text : String
+  , program : List Driver.Checked
+  , watches : List Driver.WatchInfo
+  }
 
-mkAsked : St -> String -> List Driver.Checked -> Asked
-mkAsked st text program = { st = st, text = text, program = program }
+mkAsked : St -> String -> List Driver.Checked -> List Driver.WatchInfo -> Asked
+mkAsked st text program watches =
+  { st = st, text = text, program = program, watches = watches }
 
 asked : St -> String -> String -> Asked
 asked st f text = case OrdMap.lookup f st.checked of
   Just c ->
-    if c.text == text then mkAsked st text c.program else mkAsked st text Nil
-  Nothing -> mkAsked st text Nil
+    if c.text == text then mkAsked st text c.program c.watches
+    else mkAsked st text Nil Nil
+  Nothing -> mkAsked st text Nil Nil
 
 withProgram : {e : HFunctor}
             -> {{disk : filesystem <: e}}
@@ -816,9 +867,9 @@ withProgram : {e : HFunctor}
 withProgram st p = do
   mf <- docPath p
   case mf of
-    Nothing -> pure (mkAsked st "" Nil)
+    Nothing -> pure (mkAsked st "" Nil Nil)
     Just f -> case OrdMap.lookup f st.docs of
-      Nothing -> pure (mkAsked st "" Nil)
+      Nothing -> pure (mkAsked st "" Nil Nil)
       Just d -> case OrdMap.lookup f st.checked of
         Just c ->
           if c.text == d.text then pure (asked st f d.text)
@@ -1437,13 +1488,13 @@ splitIn st f uri program c off = case Split.spotAt c off of
         Nothing -> Nil
       Nothing -> Nil)
 
-rewriteKind : Json -> Bool
-rewriteKind (JString k) = String.startsWith k "refactor.rewrite"
-rewriteKind _ = False
+coversKind : String -> Json -> Bool
+coversKind kind (JString k) = String.startsWith k kind
+coversKind kind _ = False
 
-wantsRewrite : Json -> Bool
-wantsRewrite p = case arr ["context", "only"] p of
-  Just ks -> List.any rewriteKind ks
+wantsKind : String -> Json -> Bool
+wantsKind kind p = case arr ["context", "only"] p of
+  Just ks -> List.any (coversKind kind) ks
   Nothing -> True
 
 codeActions : {e : HFunctor}
@@ -1457,7 +1508,7 @@ codeActions a p = do
   case mf of
     Just f -> case List.last a.program of
       Just c ->
-        if wantsRewrite p && c.source == a.text
+        if wantsKind "refactor.rewrite" p && c.source == a.text
         then splitIn
             a.st
             f
@@ -1521,15 +1572,6 @@ claimDiags p =
     (\d -> claimCode (str ["code"] d))
     (fromMaybe Nil (arr ["context", "diagnostics"] p))
 
-quickfixKind : Json -> Bool
-quickfixKind (JString k) = String.startsWith k "quickfix"
-quickfixKind _ = False
-
-wantsQuickfix : Json -> Bool
-wantsQuickfix p = case arr ["context", "only"] p of
-  Just ks -> List.any quickfixKind ks
-  Nothing -> True
-
 claimAction : String
             -> String
             -> String
@@ -1577,13 +1619,89 @@ claimFixes st p = do
   case mf of
     Just f -> case OrdMap.lookup f st.docs of
       Just d ->
-        if wantsQuickfix p && not (List.null (claimDiags p))
+        if wantsKind "quickfix" p && not (List.null (claimDiags p))
         then do
           mn <- claimOf st f
           pure (claimFix d (claimDiags p) mn)
         else pure Nil
       Nothing -> pure Nil
     Nothing -> pure Nil
+
+oneLine : String -> String
+oneLine v = String.join " " (List.map String.trim (String.split "\n" v))
+
+testState : Driver.WatchInfo -> String
+testState w@{ holds = False } = "✗ got " ^ oneLine w.value
+testState w@{ expected = Just _ } = "✓ passes"
+testState w@{ expected = Nothing } = "= " ^ oneLine w.value
+
+testHint : String -> Driver.WatchInfo -> Json
+testHint src w =
+  obj
+    [ kv "position" (position src w.to)
+    , kv "label" (jstr (testState w))
+    , kv "paddingLeft" (JBool True)
+    ]
+
+acceptable : Driver.WatchInfo -> Bool
+acceptable { holds = False } = True
+acceptable { expected = Nothing } = True
+acceptable _ = False
+
+touches : Int -> Int -> Driver.WatchInfo -> Bool
+touches start end w = start <= max w.to (w.expectTo - 1) && end >= w.from
+
+acceptKind : String
+acceptKind = "quickfix.expectation"
+
+acceptAction : String -> String -> Driver.WatchInfo -> Json
+acceptAction uri src w =
+  obj
+    [ kv
+      "title"
+      (jstr ("Accept the value `" ^ oneLine w.value ^ "` as the expectation"))
+    , kv "kind" (jstr acceptKind)
+    , kv
+      "edit"
+      (obj
+         [ kv
+           "changes"
+           (JObject
+              [ ( uri
+                , (JArray
+                     [ obj
+                       [ kv
+                         "range"
+                         (range src (Query.mkSpan w.expectFrom w.expectTo))
+                       , kv "newText" (jstr (Driver.promotedExpectation w src))
+                       ]
+                     ])
+                )
+              ])
+         ])
+    ]
+
+rangeOffset : String -> String -> Json -> Int
+rangeOffset text end p =
+  offsetOf
+    text
+    (fromMaybe 0 (int ["range", end, "line"] p))
+    (fromMaybe 0 (int ["range", end, "character"] p))
+
+acceptActions : Asked -> Json -> List Json
+acceptActions a p =
+  if wantsKind acceptKind p
+  then List.map
+      (acceptAction (fromMaybe "" (str ["textDocument", "uri"] p)) a.text)
+      (List.keepIf
+         (\w ->
+            acceptable w
+            && touches
+              (rangeOffset a.text "start" p)
+              (rangeOffset a.text "end" p)
+              w)
+         a.watches)
+  else Nil
 
 moduleNamed : {e : HFunctor}
             -> {{disk : filesystem <: e}}
@@ -1708,7 +1826,12 @@ request st m id p =
     a <- withProgram st p
     js <- codeActions a p
     fixes <- claimFixes a.st p
-    reply id (JArray (List.append fixes js))
+    reply id (JArray (List.concat [fixes, acceptActions a p, js]))
+    pure a.st
+  else if m == "textDocument/inlayHint"
+  then do
+    a <- withProgram st p
+    reply id (JArray (List.map (testHint a.text) a.watches))
     pure a.st
   else if m == "heff/moduleName"
   then do

@@ -30,7 +30,9 @@ definition. The lines under it, up to a blank `-- |` line or the next
   value.
 - A doc test that is not right above a definition is checked where it
   is, as a watch, with a warning.
-- The language server shows doc tests when you hover the definition.
+- The language server shows doc tests when you hover the definition,
+  and whether each passes as you type; a quick fix writes one's value
+  as its expected value.
 
 ## Watches
 

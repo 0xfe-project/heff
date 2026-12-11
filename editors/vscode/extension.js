@@ -22,14 +22,10 @@ function runnable(file) {
   }
 }
 
-// the heff home's bin/, where `heff install` puts programs: HEFF_HOME/bin,
-// else ~/.heff/bin
 function homeBin() {
   return path.join(process.env.HEFF_HOME || path.join(os.homedir(), ".heff"), "bin");
 }
 
-// the setting's path: `~` is the home directory, and a relative path is from
-// the workspace's first folder (none without one)
 function configuredPath(configured) {
   if (/^~($|[\\/])/.test(configured)) return path.join(os.homedir(), configured.slice(1));
   if (path.isAbsolute(configured)) return configured;
@@ -37,9 +33,6 @@ function configuredPath(configured) {
   return folder ? path.join(folder.uri.fsPath, configured) : null;
 }
 
-// the heff to run, else where it was looked for: the setting, else (run from
-// the repository, F5) the repository's, else `heff` on the PATH, else the one
-// in the heff home's bin/
 function findHeff(context) {
   const configured = vscode.workspace.getConfiguration("heff").get("serverPath");
   if (configured) {
@@ -59,6 +52,41 @@ function findHeff(context) {
   return { missing: `no heff on the PATH or in ${bin}; put a release's bin/heff (or the build's .heff/out/heff) on the PATH, or set heff.serverPath to it` };
 }
 
+const acceptKind = vscode.CodeActionKind.QuickFix.append("expectation");
+
+function isAcceptance(action) {
+  return action instanceof vscode.CodeAction && action.kind && acceptKind.contains(action.kind) && action.edit && action.edit.size === 1;
+}
+
+function confirmingAction(document, action) {
+  const [[uri, [change]]] = action.edit.entries();
+  const confirming = new vscode.CodeAction(action.title, action.kind);
+  confirming.diagnostics = action.diagnostics;
+  confirming.command = {
+    title: action.title,
+    command: "heff.acceptExpectation",
+    arguments: [uri, change.range, document.getText(change.range), change.newText],
+  };
+  return confirming;
+}
+
+async function confirmingAcceptance(document, range, context, token, next) {
+  const actions = await next(document, range, context, token);
+  return (actions || []).map((action) => (isAcceptance(action) ? confirmingAction(document, action) : action));
+}
+
+async function acceptExpectation(uri, range, expected, accepted) {
+  const choice = await vscode.window.showWarningMessage(
+    "Accept the value as the expectation?",
+    { modal: true, detail: `Expected now:\n${expected.trim() || "nothing"}\n\nExpected after:\n${accepted.trim()}` },
+    "Accept"
+  );
+  if (choice !== "Accept") return;
+  const edit = new vscode.WorkspaceEdit();
+  edit.replace(uri, range, accepted);
+  await vscode.workspace.applyEdit(edit);
+}
+
 async function start(context) {
   if (!languageclient) {
     vscode.window.showErrorMessage(`heff: vscode-languageclient is not installed; run \`npm install\` in ${context.extensionPath}`);
@@ -74,24 +102,20 @@ async function start(context) {
   const run = { command: heff, args: ["lsp"], transport: TransportKind.stdio };
   client = new LanguageClient("heff", "heff language server", { run, debug: run }, {
     documentSelector: [{ scheme: "file", language: "heff" }],
+    middleware: { provideCodeActions: confirmingAcceptance },
   });
   client.info(`${heff} lsp --stdio`, undefined, false);
   await client.start();
 }
 
-// A manifest is read as a literal, not a module: it has no module claim.
 function isManifest(file) {
   return ["package.hf", "build.hf"].includes(path.basename(file));
 }
 
-// (a heff file on disk, empty: one just made)
 function isNew(doc) {
   return doc.languageId === "heff" && doc.uri.scheme === "file" && !isManifest(doc.uri.fsPath) && doc.getText() === "";
 }
 
-// A file just made gets its module claim, `module <name>`: the server
-// says the name (`heff/moduleName`, the one E0156 asks for), or none
-// where no claim can say it; a file not empty by then is left as it is.
 async function writeClaim(doc) {
   if (!client || !isNew(doc)) return;
   let name;
@@ -107,6 +131,7 @@ async function writeClaim(doc) {
 }
 
 async function activate(context) {
+  context.subscriptions.push(vscode.commands.registerCommand("heff.acceptExpectation", acceptExpectation));
   // (a file made in the editor is opened in it too)
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(writeClaim));
   context.subscriptions.push(
