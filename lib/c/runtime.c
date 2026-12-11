@@ -49,6 +49,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
 extern char **environ;
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
 #define HEFF_KQUEUE 1
@@ -199,8 +202,14 @@ static inline uint64_t heff_le64(const uint8_t *p) {
   return w;
 }
 
+#ifdef HEFF_PART
+extern uint64_t heff_hash_seed;
+#else
+uint64_t heff_hash_seed;
+#endif
+
 static inline uint64_t heff_hash_bytes(const uint8_t *p, int64_t n) {
-  uint64_t h = (uint64_t)n;
+  uint64_t h = heff_hash_seed ^ (uint64_t)n;
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) h = heff_fx_step(h, heff_le64(p + i));
   if (i < n) {
@@ -3533,12 +3542,6 @@ HEFF_FN V heff_strFind_lent(V needle, V s, V i, int give) {
 }
 HEFF_FN V heff_strFind(V needle, V s, V i) { return heff_strFind_lent(needle, s, i, 3); }
 
-// Hashes: a string's is FxHash's step over its bytes 8 at a time,
-// little-endian, the last word filled with zeros, from its length, then
-// murmur3's finish; an integer's that finish of its low 64 bits -- the
-// same numbers as JavaScript's and the interpreter's, so that a map's
-// order is one everywhere -- each shifted right by 2, a word's integer,
-// never negative.
 HEFF_FAST V heff_strHash_lent(V a, int give) {
   Str *x = (Str *)a;
   V r = MK_INT((int64_t)(heff_hash_bytes(x->p, x->len) >> 2));
@@ -9971,8 +9974,13 @@ static DWORD WINAPI heff_win_thread(LPVOID u) {
   return 0;
 }
 
+int __cdecl rand_s(unsigned int *r);
+
 int main(int argc, char **argv) {
   heff_argc = argc; heff_argv = argv;
+  unsigned int lo = 0, hi = 0;
+  if (rand_s(&lo) != 0 || rand_s(&hi) != 0) heff_fail("cannot start: the system gave no randomness");
+  heff_hash_seed = (uint64_t)hi << 32 | lo;
   heff_tls_begin();
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
@@ -9989,6 +9997,7 @@ int main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
   heff_argc = argc; heff_argv = argv;
+  if (getentropy(&heff_hash_seed, sizeof heff_hash_seed) != 0) heff_fail("cannot start: the system gave no randomness");
   heff_tls_begin();
   pthread_attr_t attr;
   pthread_attr_init(&attr);
