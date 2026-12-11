@@ -399,6 +399,50 @@ static int heff_free_at(const char *to, FsWhy *w) {
   return there == 0;
 }
 
+static int heff_fd_sync(int fd) {
+#ifdef _WIN32
+  return _commit(fd);
+#else
+#ifdef F_FULLFSYNC
+  if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+  return fsync(fd);
+#endif
+}
+
+#ifdef _WIN32
+static int heff_replace(const char *path, const char *to, FsWhy *w) {
+  int fd = _open(path, _O_RDWR | _O_BINARY);
+  if (fd < 0) return fs_fail2(w, path, to, 0);
+  int synced = heff_fd_sync(fd) == 0, e = errno;
+  _close(fd);
+  if (!synced) return fs_fail2(w, path, to, e);
+  if (MoveFileExA(path, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) return fs_fail2(w, path, to, 0);
+  return 1;
+}
+#else
+static int heff_synced_at(const char *p) {
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  int synced = heff_fd_sync(fd) == 0, e = errno;
+  close(fd);
+  errno = e;
+  return synced;
+}
+
+static int heff_replace(const char *path, const char *to, FsWhy *w) {
+  if (!heff_synced_at(path) || rename(path, to) != 0) return fs_fail2(w, path, to, 0);
+  const char *slash = strrchr(to, '/');
+  size_t n = !slash ? 0 : slash == to ? 1 : (size_t)(slash - to);
+  char *dir = heff_alloc(n + 2);
+  memcpy(dir, n ? to : ".", n ? n : 1);
+  dir[n ? n : 1] = 0;
+  int ok = heff_synced_at(dir) || errno == EINVAL || fs_fail(w, dir);
+  free(dir);
+  return ok;
+}
+#endif
+
 // (an operation of whole files and paths: answered by an `Either
 // FileError a`)
 static V heff_fs_whole(V p, V k) {
@@ -450,15 +494,8 @@ static V heff_fs_whole(V p, V k) {
       }
       break;
     case TAG_Replace:
-      // (rename(2) puts a file in place of another at once; Windows' does
-      // not over one there, MoveFileEx does)
       errno = 0;
-#ifdef _WIN32
-      if (MoveFileExA(path, to, MOVEFILE_REPLACE_EXISTING) != 0) r = fs_done();
-#else
-      if (rename(path, to) == 0) r = fs_done();
-#endif
-      else fs_fail2(&why, path, to, 0);
+      if (heff_replace(path, to, &why)) r = fs_done();
       break;
     default:
       heff_fail("not an operation of filesystem");
@@ -1683,6 +1720,11 @@ static V heff_provider_filesystem(V p, V k) {
     if (h->fd < 0) return fs_answered(p, 1, fs_left_file(h, EBADF), k);
     struct stat st;
     V r = fstat(h->fd, &st) == 0 ? fs_status(&st) : fs_left_file(h, errno);
+    return fs_answered(p, 1, r, k);
+  }
+  case TAG_SyncFile: {
+    FsFile *h = fs_file(heff_field(p, 0));
+    V r = h->fd < 0 ? fs_left_file(h, EBADF) : heff_fd_sync(h->fd) == 0 ? fs_done() : fs_left_file(h, errno);
     return fs_answered(p, 1, r, k);
   }
   case TAG_CloseFile: {
