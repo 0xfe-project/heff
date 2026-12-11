@@ -727,10 +727,11 @@ writeParts : {e : HFunctor}
            -> {{sys : process <: e}}
            -> {{disk : filesystem <: e}}
            -> String
+           -> (String -> Co e Unit)
            -> (Written -> Co e Unit)
            -> Pair (List (Pair EmitC.PartPlan (Unit -> String))) (List String)
            -> Co e Unit
-writeParts dir done (MkPair parts errors) = do
+writeParts dir failed done (MkPair parts errors) = do
   emitErrs errors
   if List.null errors
   then do
@@ -749,8 +750,8 @@ writeParts dir done (MkPair parts errors) = do
       Just w -> done w
       Nothing -> do
         printErr ("cannot write " ^ dir)
-        exit 1
-  else exit 1
+        failed ("cannot write " ^ dir)
+  else failed ("not compiled: " ^ String.join "; " errors)
 
 -- | `shown`: the program's computation's value shown as it ends, as
 -- | `heff repl` runs one
@@ -940,12 +941,14 @@ keptWritten : {e : HFunctor}
             -> String
             -> List (Pair String String)
             -> OrdMap.OrdMap String BackCache.Back
+            -> (String -> Co e Unit)
             -> Co e Unit
             -> EmitC.PartsKept
             -> Co e Unit
-keptWritten bi store dir id program texts backs done out =
+keptWritten bi store dir id program texts backs failed done out =
   writeParts
     dir
+    failed
     (\w ->
        if id == "" then done
        else do
@@ -987,6 +990,7 @@ keptWith : {e : HFunctor}
          -> Store.Store
          -> String
          -> RuntimeC
+         -> (String -> Co e Unit)
          -> Co e Unit
          -> Driver.Checked
          -> List Emit.Provider
@@ -997,7 +1001,7 @@ keptWith : {e : HFunctor}
          -> OrdMap.OrdMap String BackCache.Back
          -> OrdMap.OrdMap String EmitC.PartMemo
          -> Co e Unit
-keptWith bi store dir rt done c available r id program texts backs memos =
+keptWith bi store dir rt failed done c available r id program texts backs memos =
   keptWritten
     bi
     store
@@ -1006,6 +1010,7 @@ keptWith bi store dir rt done c available r id program texts backs memos =
     program
     texts
     backs
+    failed
     done
     (EmitC.compileProgramPartsKept
        bi.fuel
@@ -1061,12 +1066,13 @@ keptParts : {e : HFunctor}
           -> BackIn
           -> String
           -> RuntimeC
+          -> (String -> Co e Unit)
           -> Co e Unit
           -> Driver.Checked
           -> List Emit.Provider
           -> Driver.Runnable
           -> Co e Unit
-keptParts bi dir rt done c available r = do
+keptParts bi dir rt failed done c available r = do
   id <- Identity.compilerIdentity
   let store = bi.store
   stamp <- stampOf store id dir
@@ -1094,6 +1100,7 @@ keptParts bi dir rt done c available r = do
         store
         dir
         rt
+        failed
         done
         c
         available
@@ -1426,6 +1433,7 @@ compileFoundC bi file name outPath rt failed done c available = case Driver.find
         bi
         (String.slice 0 (String.length outPath - 1) outPath)
         rt
+        failed
         done
         c
         available
@@ -1442,38 +1450,45 @@ compileFoundC bi file name outPath rt failed done c available = case Driver.find
            r.effect)
 
 readRuntimeFile : {e : HFunctor}
-                -> {{io : stdio <: e}}
                 -> {{sys : process <: e}}
                 -> {{disk : filesystem <: e}}
                 -> String
-                -> Co e String
+                -> Co e (Either String String)
 readRuntimeFile name = do
   lib <- libDir
   st <- styleNow
   text <- Files.readFile (HostPath.join st (HostPath.join st lib "c") name)
-  case text of
-    Nothing -> do
-      printErr
-          ("heff: no C runtime at "
-           ^ HostPath.join st (HostPath.join st lib "c") name)
-      exit 1
-      pure ""
-    Just t -> pure t
+  pure (case text of
+    Nothing ->
+      Left
+        ("heff: no C runtime at "
+         ^ HostPath.join st (HostPath.join st lib "c") name)
+    Just t -> Right t)
 
 -- the runtime carries float functions of its own where zig's
 -- compiler_rt would give its own
+runtimeFrom : Either String String
+            -> Either String String
+            -> Either String String
+            -> Either String String
+            -> Either String RuntimeC
+runtimeFrom (Right r) (Right f) (Right u) (Right c) =
+  Right { c = r ^ "\n" ^ f, fuel = u, custody = c }
+runtimeFrom (Left why) f u c = Left why
+runtimeFrom r (Left why) u c = Left why
+runtimeFrom r f (Left why) c = Left why
+runtimeFrom r f u (Left why) = Left why
+
 readRuntimeC : {e : HFunctor}
-             -> {{io : stdio <: e}}
              -> {{sys : process <: e}}
              -> {{disk : filesystem <: e}}
-             -> Co e RuntimeC
+             -> Co e (Either String RuntimeC)
 readRuntimeC = do
   rest <- readRuntimeFile "runtime.c"
   floats <- readRuntimeFile "fdlibm.c"
-  c <- pure (rest ^ "\n" ^ floats)
   fuel <- readRuntimeFile "fuel.c"
   custody <- readRuntimeFile "custody.c"
-  pure { c = c, fuel = fuel, custody = custody }
+  pure (runtimeFrom rest floats fuel custody)
 
 pkgConfigFlags : {e : HFunctor}
                -> {{sys : process <: e}}
@@ -1533,18 +1548,19 @@ linkWritten : {e : HFunctor}
             -> {{disk : filesystem <: e}}
             -> String
             -> List String
+            -> (String -> Co e Unit)
             -> Co e Unit
             -> Co e Unit
-linkWritten outPath [] done = do
+linkWritten outPath [] failed done = do
   _ <- Files.remove (linkOf outPath)
   done
-linkWritten outPath flags done = do
+linkWritten outPath flags failed done = do
   was <- Files.readFile (linkOf outPath)
   ok <- writeChanged (linkOf outPath) (String.join "\n" flags ^ "\n") was
   if ok then done
   else do
     printErr ("cannot write " ^ linkOf outPath)
-    exit 1
+    failed ("cannot write " ^ linkOf outPath)
 
 compileLastC : {e : HFunctor}
              -> {{self : Identity.identity <: e}}
@@ -1571,47 +1587,51 @@ compileLastC bi sources file name outPath failed done cs = case Driver.lastCheck
         sources
         (List.unique
            (List.map (\k -> Effect.moduleOfKey k) (Driver.candidateLeaves c)))
-    rt <- readRuntimeC
-    case name of
-      Nothing ->
-        compileJsOut
-          outPath
-          False
-          (EmitC.compileCheckC
-             rt.c
-             c.top.globals
-             (List.map
-                (\(o : Driver.Own) -> MkPair o.name o.key)
-                (Driver.listedOwn c)))
-      Just _ -> case Glue.gluesOf
-          c.top.globals
-          (providesLeafC found)
-          (Driver.candidateLeaves c) of
-        Left why -> do
-          printErr ("heff: " ^ file ^ ": " ^ why)
-          failed ("heff: " ^ file ^ ": " ^ why)
-        Right glues -> case Glue.linksIn c.top.globals of
+    runtime <- readRuntimeC
+    case runtime of
+      Left why -> do
+        printErr why
+        failed why
+      Right rt -> case name of
+        Nothing ->
+          compileJsOut
+            outPath
+            False
+            (EmitC.compileCheckC
+               rt.c
+               c.top.globals
+               (List.map
+                  (\(o : Driver.Own) -> MkPair o.name o.key)
+                  (Driver.listedOwn c)))
+        Just _ -> case Glue.gluesOf
+            c.top.globals
+            (providesLeafC found)
+            (Driver.candidateLeaves c) of
           Left why -> do
             printErr ("heff: " ^ file ^ ": " ^ why)
             failed ("heff: " ^ file ^ ": " ^ why)
-          Right links -> do
-            os <- platform
-            flags <- linkFlags os links
-            case flags of
-              Left why -> do
-                printErr ("heff: " ^ file ^ ": " ^ why)
-                failed ("heff: " ^ file ^ ": " ^ why)
-              Right fs ->
-                compileFoundC
-                  bi
-                  file
-                  name
-                  outPath
-                  rt
-                  failed
-                  (linkWritten outPath fs done)
-                  c
-                  (List.append found (List.map EmitC.glueProvider glues))
+          Right glues -> case Glue.linksIn c.top.globals of
+            Left why -> do
+              printErr ("heff: " ^ file ^ ": " ^ why)
+              failed ("heff: " ^ file ^ ": " ^ why)
+            Right links -> do
+              os <- platform
+              flags <- linkFlags os links
+              case flags of
+                Left why -> do
+                  printErr ("heff: " ^ file ^ ": " ^ why)
+                  failed ("heff: " ^ file ^ ": " ^ why)
+                Right fs ->
+                  compileFoundC
+                    bi
+                    file
+                    name
+                    outPath
+                    rt
+                    failed
+                    (linkWritten outPath fs failed done)
+                    c
+                    (List.append found (List.map EmitC.glueProvider glues))
 
 cLoadedOr : {e : HFunctor}
           -> {{self : Identity.identity <: e}}
