@@ -302,10 +302,16 @@ performed w n =
        (EPrimCall CustodyIn [EVar (entryName "c" n 12)])
        (handedOn w n))
 
+-- | what the program's computation comes to, at its end: `MkUnit`, or,
+-- | `shown`, its value, for the runtime to show
+entryEnd : Bool -> Int -> IR.Expr
+entryEnd True n = ELam [entryName "x" n 10] (EVar (entryName "x" n 10))
+entryEnd False n = ELam [entryName "x" n 10] (ETag "MkUnit" Nil Nil)
+
 -- | the continuation monad's `ret`, `bind` and algebra, and the program's
 -- | computation run: given its handler, what follows it, and its end
-entryCps : Maybe Effect.Effect -> String -> Int -> IR.Expr
-entryCps w key n =
+entryCps : Bool -> Maybe Effect.Effect -> String -> Int -> IR.Expr
+entryCps shown w key n =
   EApp
     (EGlobal key)
     [ ERecord
@@ -332,12 +338,12 @@ entryCps w key n =
     , ELam
       [entryName "x" n 8, entryName "k" n 9]
       (EApp (EVar (entryName "k" n 9)) [EVar (entryName "x" n 8)])
-    , ELam [entryName "x" n 10] (ETag "MkUnit" Nil Nil)
+    , entryEnd shown n
     ]
 
 -- | ... the monad reading the custodian current, `c$`: `Nothing` at first
-entryReading : Maybe Effect.Effect -> String -> Int -> IR.Expr
-entryReading w key n =
+entryReading : Bool -> Maybe Effect.Effect -> String -> Int -> IR.Expr
+entryReading shown w key n =
   EApp
     (EGlobal key)
     [ ERecord
@@ -377,12 +383,17 @@ entryReading w key n =
       [entryName "x" n 8, entryName "c" n 15, entryName "k" n 9]
       (EApp (EVar (entryName "k" n 9)) [EVar (entryName "x" n 8)])
     , ETag "Nothing" Nil Nil
-    , ELam [entryName "x" n 10] (ETag "MkUnit" Nil Nil)
+    , entryEnd shown n
     ]
 
-entryBody : EntryCustody -> Maybe Effect.Effect -> String -> Int -> IR.Expr
-entryBody Reading w key n = entryReading w key n
-entryBody NoCustody w key n = entryCps w key n
+entryBody : EntryCustody
+          -> Bool
+          -> Maybe Effect.Effect
+          -> String
+          -> Int
+          -> IR.Expr
+entryBody Reading shown w key n = entryReading shown w key n
+entryBody NoCustody shown w key n = entryCps shown w key n
 
 -- | what each function is lent: not a copy's cell, which it is given
 -- | (heff.compile.tokens)
@@ -651,17 +662,29 @@ entryPrefix : EntryCustody -> String
 entryPrefix NoCustody = "entry/"
 entryPrefix Reading = "entry-due/"
 
+shownSaid : Bool -> String
+shownSaid True = "shown/"
+shownSaid False = ""
+
 entryVer : EntryCustody
+         -> Bool
          -> Maybe Effect.Effect
          -> OrdMap.OrdMap String String
          -> String
          -> String
-entryVer due w vers key = case OrdMap.lookup key vers of
-  Just v -> if v == "" then "" else entryPrefix due ^ worldSaid w ^ v
+entryVer due shown w vers key = case OrdMap.lookup key vers of
+  Just v ->
+    if v == "" then ""
+    else entryPrefix due ^ shownSaid shown ^ worldSaid w ^ v
   Nothing -> ""
 
-entryKept : EntryCustody -> Maybe Effect.Effect -> String -> KeptUnit -> Piece
-entryKept due w key u =
+entryKept : EntryCustody
+          -> Bool
+          -> Maybe Effect.Effect
+          -> String
+          -> KeptUnit
+          -> Piece
+entryKept due shown w key u =
   { owner = entryKey
   , key = u.def.key
   , name = u.def.name
@@ -669,21 +692,27 @@ entryKept due w key u =
       Kept
         u.def
         (\m ->
-           (Just (IR.mkDef entryKey entryKey (entryBody due w key m)), m + 16))
+           ( Just (IR.mkDef entryKey entryKey (entryBody due shown w key m))
+           , m + 16
+           ))
   , refs = u.refs
   }
 
 entryPieces : EntryCustody
+            -> Bool
             -> Maybe Effect.Effect
             -> OrdMap.OrdMap String String
             -> Keeps
             -> String
             -> Int
             -> List Piece
-entryPieces due w vers ks key n = case keptFor vers ks entryKey of
-  Just us -> List.map (entryKept due w key) us
+entryPieces due shown w vers ks key n = case keptFor vers ks entryKey of
+  Just us -> List.map (entryKept due shown w key) us
   Nothing ->
-    [freshPiece entryKey (IR.mkDef entryKey entryKey (entryBody due w key n))]
+    [ freshPiece
+      entryKey
+      (IR.mkDef entryKey entryKey (entryBody due shown w key n))
+    ]
 
 -- | first of all, so that every definition simplified after is simplified
 -- | knowing them
@@ -782,23 +811,24 @@ simplifyPieces errors vers ks n ps =
 -- | what it reaches, simplified -- each definition of the core the cache keeps at its version (`vers`)
 -- | taken as it keeps it -- and what the cache is to keep of it
 lowerProgramKept : EntryCustody
+                 -> Bool
                  -> Maybe Effect.Effect
                  -> Globals.Globals
                  -> String
                  -> OrdMap.OrdMap String String
                  -> Keeps
                  -> SimplifiedKept
-lowerProgramKept due w g key vers ks =
+lowerProgramKept due shown w g key vers ks =
   let acc : PieceAcc =
     List.foldl
       (pieceStep g vers ks)
       { pieces = Nil, errors = Nil, supply = 0 }
       (Globals.globalsList g)
-  in let entryVers = OrdMap.insert entryKey (entryVer due w vers key) vers
+  in let entryVers = OrdMap.insert entryKey (entryVer due shown w vers key) vers
   in let pieces =
     dispatchPieces w
     ++ List.reverse
-      (List.reverse (entryPieces due w entryVers ks key acc.supply)
+      (List.reverse (entryPieces due shown w entryVers ks key acc.supply)
        ++ acc.pieces)
   in let refs =
     List.foldl

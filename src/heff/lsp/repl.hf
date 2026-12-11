@@ -1,73 +1,132 @@
 -- A REPL a tool talks to (`heff repl`): JSON-RPC on stdin/stdout, each
 -- message framed as the language server's are.  An expression is
--- elaborated in a module's scope, as a watch of that module is, and
+-- elaborated in a file's scope, as a watch of that file is, and
 -- evaluated by the interpreter, as a watch is, without being written
 -- into the file.
 --
 -- `eval`, `{ "file": FILE, "expr": EXPR }`: `{ "value": V, "type": T }`,
--- or `{ "diagnostics": [...] }` where EXPR does not elaborate, each with
--- its `start` and `end` in EXPR.  `type`: the same, without the value.
+-- or `{ "diagnostics": [...] }` where EXPR does not elaborate.  An EXPR
+-- that is a computation, `Co w a`, is run as `heff run` runs `main`,
+-- compiled through C into `.heff/repl/` and built by zig, its value shown
+-- as it ends: `{ "value": V, "type": T, "stdout": OUT, "stderr": ERR }`
+-- and how it ended, `"exited": N`, `"signalled": N`, `"timedOut": true`
+-- (past `"timeout"`, milliseconds, else `runLimit`), or `"notRun": WHY`;
+-- no value where it did not come to one.  `type`: the type alone.  `define`, `{ "file": FILE, "text":
+-- TEXT }`: TEXT's declarations added to FILE's scope, a later one of a
+-- name hiding an earlier: `{ "defined": [NAME...] }`, or its
+-- diagnostics.  `reset`, `{ "file": FILE }`: what was defined in FILE's
+-- scope forgotten.  A diagnostic's `start` and `end` are UTF-16 code
+-- units into EXPR or TEXT.
+--
+-- The notification `open`, `{ "file": FILE, "text": TEXT }`, has FILE
+-- read as TEXT, for itself and for what imports it, until `close`,
+-- `{ "file": FILE }`.  FILE is loaded anew at each request, from the
+-- cache; its scope is kept while none of its program's texts change,
+-- what was evaluated in it and what was defined in it with it, the
+-- definitions elaborated again where a text changes.  Of the scopes kept,
+-- the one used longest ago is let go past `scopesKept`, and a file's at
+-- its `close`.
+--
 -- `shutdown`, then the notification `exit`, ends it, as does the end of
--- its input.  FILE is loaded anew at each request, from the cache, and
--- what its scope has evaluated is kept while none of its program's
--- sources change.
+-- its input.
 
 module heff.lsp.repl
 
 import co
+import heff.build.commands as Commands
 import heff.build.driver as Driver
+import heff.build.identity as Identity
 import heff.build.load as Load
 import heff.build.session as Session
+import heff.build.store as Store
+import heff.compile.emit as Emit
+import heff.compile.emitc as EmitC
+import heff.compile.glue as Glue
 import heff.compile.interp as Interp
+import heff.elab.effect as Effect
 import heff.elab.globals as Globals
 import heff.elab.readback as Readback
 import heff.elab.rename as Rename
 import heff.elab.toplevel as TopLevel
+import heff.lsp.lsp as LSP
 import heff.lsp.render as Render
 import heff.lsp.rpc as RPC
 import heff.syntax.diagnostic
 import heff.syntax.fixity as Fixity
 import heff.syntax.surface as Surface
 import heff.util.files as Files
+import heff.util.hostpath as HostPath
 import json
 import std.filesystem
+import std.io
 import std.ordmap as OrdMap
 import std.path as Path
+import std.process
+import std.progress as Progress
 import string as String
 
 type Scope =
   { sources : List String
+  , loaded : Load.Loaded
+  , checked : Driver.Checked
+  , back : Commands.BackIn
   , globals : Globals.Globals
   , fixities : Fixity.Fixities
   , env : Interp.GlobalEnv
-  , errors : Int
+  , defined : Int
+  , used : Int
   }
 
 type St =
   { lib : Load.Host
+  , texts : OrdMap.OrdMap String String
   , scopes : OrdMap.OrdMap String Scope
+  , definitions : OrdMap.OrdMap String (List String)
+  , clock : Int
   , shutdown : Bool
   }
+
+-- | how many files' scopes are kept at once
+scopesKept : Int
+scopesKept = 8
+
+-- | how long a computation is let run, in milliseconds, where the
+-- | request does not say: ten seconds
+runLimit : Int
+runLimit = 10 * 1000
 
 isError : Diag -> Bool
 isError d = case d.severity of
   SError -> True
   _ -> False
 
-scopeOf : List String -> List Driver.Checked -> Maybe Scope
-scopeOf sources cs = case List.last cs of
-  Just c ->
-    Just
-      { sources = sources
-      , globals = c.top.globals
-      , fixities =
-          Fixity.union
-            (Driver.directFix (List.mapMaybe (Driver.findChecked cs) c.deps))
-            c.fixities
-      , env = OrdMap.empty
-      , errors = List.length (List.keepIf isError c.diags)
-      }
-  Nothing -> Nothing
+errorsOf : List Diag -> List Diag
+errorsOf ds = List.keepIf isError ds
+
+-- | where a diagnostic is said to be, in UTF-16 code units into what was
+-- | asked, from where it is in the text elaborated
+type Placing = Int -> Int
+
+diagJson : Placing -> Diag -> Json
+diagJson at d =
+  obj
+    [ kv "code" (jstr (Render.codeOf d))
+    , kv "severity" (jstr (Render.severityWord d.severity))
+    , kv
+      "message"
+      (jstr (case d.note of
+       Just n -> d.msg ^ "\n" ^ n
+       Nothing -> d.msg))
+    , kv "start" (num (at d.span.start))
+    , kv "end" (num (at d.span.end))
+    ]
+
+diagnosed : Placing -> List Diag -> Json
+diagnosed at ds = obj [kv "diagnostics" (JArray (List.map (diagJson at) ds))]
+
+units16Before : String -> Int -> Int
+units16Before text at =
+  LSP.units16Between text 0 (max 0 (min at (String.length text))) 0
 
 watchPrefix : String
 watchPrefix = "-- >>> "
@@ -87,19 +146,19 @@ inExpr text at =
      - String.length watchPrefix
      - 2 * (List.length (String.split "\n" (String.slice 0 at text)) - 1))
 
-diagJson : String -> Diag -> Json
-diagJson text d =
-  obj
-    [ kv "code" (jstr (Render.codeOf d))
-    , kv "severity" (jstr (Render.severityWord d.severity))
-    , kv
-      "message"
-      (jstr (case d.note of
-       Just n -> d.msg ^ "\n" ^ n
-       Nothing -> d.msg))
-    , kv "start" (num (inExpr text d.span.start))
-    , kv "end" (num (inExpr text d.span.end))
-    ]
+-- | >>> exprPlacing "😀 + x" (String.length (watchOf "😀 + x") - 2)
+-- | 5
+exprPlacing : String -> Placing
+exprPlacing expr at = units16Before expr (inExpr (watchOf expr) at)
+
+readIn : Scope -> String -> Surface.Read
+readIn s text =
+  Surface.readProgramWith
+    { known = \x -> Driver.knownIn s.globals x
+    , fixities = s.fixities
+    , lenient = False
+    }
+    text
 
 nothingToEvaluate : Diag
 nothingToEvaluate =
@@ -112,22 +171,48 @@ nothingToEvaluate =
 
 watchFrom : TopLevel.TopResult -> Either (List Diag) Globals.Entry
 watchFrom t =
-  if List.any isError t.diags then Left (List.keepIf isError t.diags)
+  if List.any isError t.diags then Left (errorsOf t.diags)
   else case List.head t.watches of
     Just w -> Right w.entry
     Nothing -> Left [nothingToEvaluate]
 
 elaborated : Scope -> String -> Either (List Diag) Globals.Entry
 elaborated s text =
-  let r : Surface.Read =
-    Surface.readProgramWith
-      { known = \x -> Driver.knownIn s.globals x
-      , fixities = s.fixities
-      , lenient = False
-      }
-      text
-  in if List.any isError r.diags then Left (List.keepIf isError r.diags)
+  let r = readIn s text
+  in if List.any isError r.diags then Left (errorsOf r.diags)
   else watchFrom (TopLevel.topWith s.globals r.decls)
+
+-- | `repl-N.x`, the Nth text defined in a scope: a key no source names
+definedModule : Int -> String
+definedModule n = "repl-" ^ debug n
+
+nameOf : Int -> String -> String
+nameOf n key =
+  String.slice (String.length (definedModule n) + 1) (String.length key) key
+
+-- | the text's declarations added to the scope, else what is wrong
+definedIn : Scope -> String -> Either (List Diag) (Scope, List String)
+definedIn s text =
+  let r = readIn s text
+  in if List.any isError r.diags then Left (errorsOf r.diags)
+  else let t = TopLevel.topModule (definedModule s.defined) s.globals r.decls
+       in if List.any isError t.diags then Left (errorsOf t.diags)
+       else Right
+           ( { s
+             | globals = t.globals
+             , fixities = Fixity.union s.fixities r.fixities
+             , defined = s.defined + 1
+             }
+           , List.map (nameOf s.defined) t.keys
+           )
+
+-- | the definitions made in a scope before its file's texts changed,
+-- | elaborated again; one that no longer elaborates is left out
+definedAgain : Scope -> List String -> Scope
+definedAgain s [] = s
+definedAgain s (text :: rest) = case definedIn s text of
+  Right (s2, names) -> definedAgain s2 rest
+  Left ds -> definedAgain { s | defined = s.defined + 1 } rest
 
 -- | the globals the entry reaches that are not evaluated yet, in the
 -- | order they are declared
@@ -150,18 +235,16 @@ unevaluated s entry =
 
 typeOf : Scope -> Globals.Entry -> Json
 typeOf s entry =
-  jstr (Driver.showTySx s.globals (Readback.readbackType 0 entry.type_))
+  jstr
+    (Driver.showTySx
+       s.globals
+       (Readback.readbackTypeShown OrdMap.empty 0 entry.type_))
 
 type Answer = { result : Json, scope : Scope }
 
 answerOf : Bool -> Scope -> String -> Answer
-answerOf evaluating s expr =
-  let text = watchOf expr
-  in case elaborated s text of
-  Left ds ->
-    { result = obj [kv "diagnostics" (JArray (List.map (diagJson text) ds))]
-    , scope = s
-    }
+answerOf evaluating s expr = case elaborated s (watchOf expr) of
+  Left ds -> { result = diagnosed (exprPlacing expr) ds, scope = s }
   Right entry ->
     if evaluating
     then let env = Interp.globalEnvFrom s.env (unevaluated s entry)
@@ -213,65 +296,378 @@ notInScope = 0 - 32000
 sourcesOf : Load.Loaded -> List String
 sourcesOf l = List.map (\(s : Driver.Source) -> s.source) l.sources
 
+older : Maybe (String, Scope) -> (String, Scope) -> Maybe (String, Scope)
+older (Just (f, s)) (g, t) =
+  if t.used < s.used then Just (g, t) else Just (f, s)
+older Nothing p = Just p
+
+-- | the scope used longest ago let go, while more are kept than
+-- | `scopesKept`
+trimmed : OrdMap.OrdMap String Scope -> OrdMap.OrdMap String Scope
+trimmed scopes =
+  if OrdMap.size scopes <= scopesKept then scopes
+  else case List.foldl older Nothing (OrdMap.toList scopes) of
+    Just (f, s) -> trimmed (OrdMap.delete f scopes)
+    Nothing -> scopes
+
+kept : St -> String -> Scope -> St
+kept st file s =
+  { st
+  | scopes = trimmed (OrdMap.insert file { s | used = st.clock } st.scopes)
+  , clock = st.clock + 1
+  }
+
+definitionsOf : St -> String -> List String
+definitionsOf st file = fromMaybe Nil (OrdMap.lookup file st.definitions)
+
+textOf : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{wire : RPC.rpc <: e}}
+       -> St
+       -> String
+       -> Co e (Maybe String)
+textOf st p = do
+  a <- RPC.absPath p
+  case OrdMap.lookup a st.texts of
+    Just text -> pure (Just text)
+    Nothing -> Files.readFile (Path.parse p)
+
+-- | >>> counted 1 "error"
+-- | "1 error"
+-- | >>> counted 2 "error"
+-- | "2 errors"
+counted : Int -> String -> String
+counted 1 what = "1 " ^ what
+counted n what = debug n ^ " " ^ what ^ "s"
+
+scopeOf : St
+        -> String
+        -> String
+        -> Load.Loaded
+        -> Commands.BackIn
+        -> List Driver.Checked
+        -> Either String Scope
+scopeOf st asked file l back cs = case List.last cs of
+  Just c ->
+    if List.any isError c.diags
+    then Left
+        (asked
+         ^ " does not check ("
+         ^ counted (List.length (errorsOf c.diags)) "error"
+         ^ "): `heff check "
+         ^ asked
+         ^ "` says them")
+    else Right
+        (definedAgain
+           { sources = sourcesOf l
+           , loaded = l
+           , checked = c
+           , back = back
+           , globals = c.top.globals
+           , fixities =
+               Fixity.union
+                 (Driver.directFix
+                    (List.mapMaybe (Driver.findChecked cs) c.deps))
+                 c.fixities
+           , env = OrdMap.empty
+           , defined = 0
+           , used = st.clock
+           }
+           (definitionsOf st file))
+  Nothing -> Left ("nothing loaded of " ^ asked)
+
 elaboratedScope : {e : HFunctor}
                 -> {{disk : filesystem <: e}}
+                -> St
+                -> String
                 -> String
                 -> Load.Loaded
                 -> Co e (Either String Scope)
-elaboratedScope file l = do
-  cs <- Session.cachedProgram AsImported l
-  pure (case scopeOf (sourcesOf l) cs of
-    Just s ->
-      if s.errors > 0
-      then Left
-          (file
-           ^ " does not check ("
-           ^ debug s.errors
-           ^ " errors): `heff check "
-           ^ file
-           ^ "` says them")
-      else Right s
-    Nothing -> Left ("nothing loaded of " ^ file))
+elaboratedScope st asked file l = do
+  store <- Store.open (Session.storeDir l.paths)
+  cached <- Session.cachedAcc AsImported store l
+  pure
+      (scopeOf
+         st
+         asked
+         file
+         l
+         { Commands.backInOf False l cached | shown = True }
+         cached.acc.done)
 
 scopeFor : {e : HFunctor}
          -> {{disk : filesystem <: e}}
+         -> {{wire : RPC.rpc <: e}}
          -> St
          -> String
+         -> String
          -> Co e (Either String Scope)
-scopeFor st file = do
-  l <- Load.loadProgramWith (\p -> Files.readFile (Path.parse p)) st.lib file
+scopeFor st asked file = do
+  l <- Load.loadProgramWith (\p -> textOf st p) st.lib file
   if not (List.null l.errors) then pure (Left (String.join "\n" l.errors))
   else case OrdMap.lookup file st.scopes of
     Just s ->
       if s.sources == sourcesOf l then pure (Right s)
-      else elaboratedScope file l
-    Nothing -> elaboratedScope file l
+      else elaboratedScope st asked file l
+    Nothing -> elaboratedScope st asked file l
+
+-- | the file a request names, as a path from the root: the same file
+-- | however it is named, as the loader names the files it imports
+fileOf : {e : HFunctor}
+       -> {{wire : RPC.rpc <: e}}
+       -> Json
+       -> Co e (Maybe String)
+fileOf p = case str ["file"] p of
+  Just f -> do
+    a <- RPC.absPath f
+    pure (Just a)
+  Nothing -> pure Nothing
+
+inScope : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{wire : RPC.rpc <: e}}
+        -> St
+        -> Json
+        -> Json
+        -> String
+        -> (String -> String -> Scope -> Co e St)
+        -> Co e St
+inScope st id p wanted k = do
+  mf <- fileOf p
+  case (mf, str ["file"] p, str [wanted] p) of
+    (Just file, Just asked, Just arg) -> do
+      found <- scopeFor st asked file
+      case found of
+        Left why -> do
+          replyError id notInScope why
+          pure st
+        Right s -> k file arg s
+    _ -> do
+      replyError id invalidParams ("a file and " ^ wanted ^ ", each a string")
+      pure st
+
+-- | the key the computation run is given, beside the scope's: one no
+-- | source names
+ranKey : String
+ranKey = "repl-run.it"
+
+ranDir : Scope -> String -> String
+ranDir s file =
+  Load.under
+    s.back.paths
+    (Load.under s.back.paths s.back.paths.root ".heff/repl")
+    (String.join "_" (HostPath.components s.back.paths.style file))
+
+endedJson : Ended -> (String, Json)
+endedJson (Exited n) = kv "exited" (num n)
+endedJson (Signalled n) = kv "signalled" (num n)
+endedJson TimedOut = kv "timedOut" (JBool True)
+endedJson (NotRun why) = kv "notRun" (jstr (show why))
+
+ranJson : Scope -> Globals.Entry -> Ran -> Maybe String -> Json
+ranJson s entry r shown =
+  obj
+    (List.append
+       (case shown of
+        Just v -> [kv "value" (jstr v)]
+        Nothing -> Nil)
+       [ kv "type" (typeOf s entry)
+       , kv "stdout" (jstr r.out)
+       , kv "stderr" (jstr r.err)
+       , endedJson r.ended
+       ])
+
+-- | an error of the server's own range: the computation asked for could
+-- | not be built
+notBuilt : Int
+notBuilt = 0 - 32001
+
+ranProgram : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{wire : RPC.rpc <: e}}
+           -> Json
+           -> Scope
+           -> Globals.Entry
+           -> String
+           -> Int
+           -> Co e Unit
+ranProgram id s entry exe limit = do
+  let shownAt = exe ^ ".shown"
+  gone <- Files.remove (Path.parse shownAt)
+  r <-
+    run
+      { command = exe
+      , env = [("HEFF_SHOWN", shownAt)]
+      , timeout = limit
+      }
+  shown <- Files.readFile (Path.parse shownAt)
+  reply id (ranJson s entry r shown)
+
+missingIn : List Emit.Provider -> Effect.Effect -> List String
+missingIn available eff =
+  List.keepIf
+    (\k -> not (Commands.providesLeafC available k))
+    (Effect.leaves eff)
+
+-- | the computation compiled through C, as `heff run` compiles `main`,
+-- | built, and run, its value shown as it ends
+ranInC : {e : HFunctor}
+       -> {{self : Identity.identity <: e}}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> {{prog : Progress.progress <: e}}
+       -> {{wire : RPC.rpc <: e}}
+       -> Json
+       -> String
+       -> Scope
+       -> Globals.Entry
+       -> Effect.Effect
+       -> Int
+       -> Co e Unit
+ranInC id file s entry eff limit = do
+  let g = Globals.addEntry ranKey entry s.globals
+  let top = s.checked.top
+  let c = { s.checked | top = { top | globals = g } }
+  let dir = ranDir s file
+  let exe =
+    HostPath.join
+      s.back.paths.style
+      dir
+      (Commands.programFile s.back.paths.style "main")
+  found <-
+    Commands.readProvidersC
+      s.loaded.sources
+      (List.unique (List.map (\k -> Effect.moduleOfKey k) (Effect.leaves eff)))
+  rt <- Commands.readRuntimeC
+  case Glue.gluesOf g (Commands.providesLeafC found) (Effect.leaves eff) of
+    Left why -> replyError id notBuilt why
+    Right glues ->
+      let available = List.append found (List.map EmitC.glueProvider glues)
+      in case missingIn available eff of
+      (m :: ms) ->
+        replyError
+          id
+          notBuilt
+          ("the effect "
+           ^ String.join ", " (m :: ms)
+           ^ " is not provided here (a module M provides its effect in M.provider.c beside M.hf)")
+      [] -> case Glue.linksIn g of
+        Left why -> replyError id notBuilt why
+        Right links -> do
+          os <- platform
+          flags <- Commands.linkFlags os links
+          case flags of
+            Left why -> replyError id notBuilt why
+            Right fs -> do
+              p <- Progress.start Progress.root "heff repl" 1
+              Commands.keptParts
+                  s.back
+                  dir
+                  rt
+                  (Commands.linkWritten
+                     (dir ^ "/")
+                     fs
+                     (Commands.zigBuildOr
+                        (\why -> do
+                         Progress.end p
+                         replyError id notBuilt why)
+                        "heff repl"
+                        s.back.paths.style
+                        "-O1"
+                        p
+                        dir
+                        exe (do
+                          Progress.end p
+                          ranProgram id s entry exe limit)))
+                  c
+                  available
+                  { key = ranKey, effect = eff }
 
 answered : {e : HFunctor}
+         -> {{self : Identity.identity <: e}}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
          -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
          -> {{wire : RPC.rpc <: e}}
          -> Bool
          -> St
          -> Json
          -> Json
          -> Co e St
-answered evaluating st id p = case (str ["file"] p, str ["expr"] p) of
-  (Just file, Just expr) -> do
-    found <- scopeFor st file
-    case found of
-      Left why -> do
-        replyError id notInScope why
-        pure st
-      Right s -> do
+answered evaluating st id p =
+  inScope st id p "expr" (\file expr s -> case elaborated s (watchOf expr) of
+    Right entry -> case ( evaluating
+                        , Effect.computationEffect
+                          s.globals
+                          (Readback.readbackType 0 entry.type_)
+                        ) of
+      (True, Just eff) -> do
+        ranInC id file s entry eff (fromMaybe runLimit (int ["timeout"] p))
+        pure (kept st file s)
+      _ -> do
         let a = answerOf evaluating s expr
         reply id a.result
-        pure { st | scopes = OrdMap.insert file a.scope st.scopes }
-  _ -> do
-    replyError id invalidParams "a file and an expr, each a string"
-    pure st
+        pure (kept st file a.scope)
+    Left ds -> do
+      let a = answerOf evaluating s expr
+      reply id a.result
+      pure (kept st file a.scope))
+
+defined : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{wire : RPC.rpc <: e}}
+        -> St
+        -> Json
+        -> Json
+        -> Co e St
+defined st id p =
+  inScope st id p "text" (\file text s -> case definedIn s text of
+    Left ds -> do
+      reply id (diagnosed (units16Before text) ds)
+      pure (kept st file s)
+    Right (s2, names) -> do
+      reply id (obj [kv "defined" (JArray (List.map jstr names))])
+      pure
+          (kept
+             { st
+             | definitions =
+                 OrdMap.insert
+                   file
+                   (List.append (definitionsOf st file) [text])
+                   st.definitions
+             }
+             file
+             s2))
+
+forgotten : {e : HFunctor}
+          -> {{wire : RPC.rpc <: e}}
+          -> St
+          -> Json
+          -> Json
+          -> Co e St
+forgotten st id p = do
+  mf <- fileOf p
+  case mf of
+    Just file -> do
+      reply id JNull
+      pure
+          { st
+          | definitions = OrdMap.delete file st.definitions
+          , scopes = OrdMap.delete file st.scopes
+          }
+    Nothing -> do
+      replyError id invalidParams "a file, a string"
+      pure st
 
 request : {e : HFunctor}
+        -> {{self : Identity.identity <: e}}
+        -> {{io : stdio <: e}}
+        -> {{sys : process <: e}}
         -> {{disk : filesystem <: e}}
+        -> {{prog : Progress.progress <: e}}
         -> {{wire : RPC.rpc <: e}}
         -> St
         -> String
@@ -285,6 +681,8 @@ request st m id p =
     pure st
   else if m == "eval" then answered True st id p
   else if m == "type" then answered False st id p
+  else if m == "define" then defined st id p
+  else if m == "reset" then forgotten st id p
   else if m == "shutdown"
   then do
     reply id JNull
@@ -293,15 +691,39 @@ request st m id p =
     replyError id methodNotFound ("no method " ^ m)
     pure st
 
+notification : {e : HFunctor}
+             -> {{wire : RPC.rpc <: e}}
+             -> St
+             -> String
+             -> Json
+             -> Co e St
+notification st m p = do
+  mf <- fileOf p
+  case (m, mf, str ["text"] p) of
+    ("open", Just file, Just text) ->
+      pure { st | texts = OrdMap.insert file text st.texts }
+    ("close", Just file, _) ->
+      pure
+        { st
+        | texts = OrdMap.delete file st.texts
+        , scopes = OrdMap.delete file st.scopes
+        }
+    ("exit", _, _) -> RPC.quit (if st.shutdown then 0 else 1)
+    _ -> pure st
+
 handle : {e : HFunctor}
+       -> {{self : Identity.identity <: e}}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
        -> {{disk : filesystem <: e}}
+       -> {{prog : Progress.progress <: e}}
        -> {{wire : RPC.rpc <: e}}
        -> St
        -> Json
        -> Co e St
 handle st msg = case (str ["method"] msg, field "id" msg) of
   (Just m, Just id) -> request st m id (fromMaybe JNull (field "params" msg))
-  (Just "exit", Nothing) -> RPC.quit (if st.shutdown then 0 else 1)
+  (Just m, Nothing) -> notification st m (fromMaybe JNull (field "params" msg))
   _ -> pure st
 
 handled : {e : HFunctor}
@@ -319,7 +741,11 @@ handled st msg (Left why) = do
   pure st
 
 serveFrom : {e : HFunctor}
+          -> {{self : Identity.identity <: e}}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
           -> {{disk : filesystem <: e}}
+          -> {{prog : Progress.progress <: e}}
           -> {{wire : RPC.rpc <: e}}
           -> St
           -> Co e Unit
@@ -334,11 +760,21 @@ serveFrom st = do
     Closed -> RPC.quit 0
 
 serve : {e : HFunctor}
+      -> {{self : Identity.identity <: e}}
+      -> {{io : stdio <: e}}
+      -> {{sys : process <: e}}
       -> {{disk : filesystem <: e}}
+      -> {{prog : Progress.progress <: e}}
       -> {{wire : RPC.rpc <: e}}
       -> Load.Host
       -> Co e Unit
 serve h0 = do
   lib <- RPC.absPath h0.lib
   serveFrom
-      { lib = { h0 | lib = lib }, scopes = OrdMap.empty, shutdown = False }
+      { lib = { h0 | lib = lib }
+      , texts = OrdMap.empty
+      , scopes = OrdMap.empty
+      , definitions = OrdMap.empty
+      , clock = 0
+      , shutdown = False
+      }

@@ -9892,12 +9892,35 @@ static void *heff_thread(void *u) {
 #else
 static V heff_entry(void);
 
+#ifdef HEFF_SHOWN
+static void heff_shown_init(void);
+
+// (`heff repl`'s: the value the program's computation came to, shown, into
+// the file HEFF_SHOWN names)
+static void heff_shown(V v) {
+  const char *path = getenv("HEFF_SHOWN");
+  if (!path) return;
+  heff_shown_init();
+  Buf b = {0};
+  heff_show(&b, v, 0);
+  FILE *f = fopen(path, "wb");
+  if (f) {
+    if (b.n) fwrite(b.s, 1, b.n, f);
+    fclose(f);
+  }
+  free(b.s);
+}
+#endif
 
 static void *heff_thread(void *u) {
   (void)u;
   heff_tls_enter();
   heff_watch_stack();
+#ifdef HEFF_SHOWN
+  heff_shown(heff_tr(heff_entry()));
+#else
   heff_tr(heff_entry());
+#endif
   if (heff_returned && heff_returned() && heff_status == 0) heff_status = 1;
   return NULL;
 }
