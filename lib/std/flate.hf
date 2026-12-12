@@ -15,7 +15,7 @@
 --
 -- -- | >>> greeting
 -- -- | Right "hello, hello, hello!"
--- greeting : Either Flate.CorruptInput String
+-- greeting : Either Flate.DecompressError String
 -- greeting = case Flate.decompress b[203, "H", 205, 201, 201, 215, "Q", 200, "@", 162, 20, 1] of
 --   Right out -> Right (show out)
 --   Left e -> Left e
@@ -32,6 +32,8 @@
 
 module std.flate
   ( CorruptInput
+  , DecompressError(..)
+  , decompressedMost
   , decompress
   , decompressAt
   , compress
@@ -52,6 +54,14 @@ import uint8 as UInt8
 -- | counted from the start of the input, and what is wrong.
 type CorruptInput = { offset : Int, message : String }
 
+-- | Why bytes were not decompressed: they are not what they are read as,
+-- | or what they hold is longer than the most it may be, `most`.
+data DecompressError = Corrupt CorruptInput | TooLarge
+
+-- | The most bytes decompressed, where no other `most` is given: 64 MiB.
+decompressedMost : Int
+decompressedMost = 67108864
+
 type Code = { table : Array Int, mask : Int }
 
 type Progress = { at : Int, out : String }
@@ -60,10 +70,16 @@ type Progress = { at : Int, out : String }
 -- | below): the bytes it holds, and the byte after its last block, its
 -- | last bits padded to a byte -- where what holds it, a zlib stream's
 -- | checksum or a gzip member's trailer, goes on.  Where it is wrong, the
--- | offset is counted from the start of all the bytes.
+-- | offset is counted from the start of all the bytes; where it holds
+-- | more than `most` bytes, `TooLarge`, as soon as it is known.
 -- | >>> decompressAt b[0, 0, 1, 12, 0, 243, 255, "hello, world", "trailer"] (from := 2)
 -- | Right (MkPair b["hello, world"] 19)
-decompressAt : Bytes -> (from : Int) -> Either CorruptInput (Bytes, Int)
+-- | >>> decompressAt (most := 11) b[0, 0, 1, 12, 0, 243, 255, "hello, world", "trailer"] (from := 2)
+-- | Left TooLarge
+decompressAt : {most : Int := decompressedMost}
+             -> Bytes
+             -> (from : Int)
+             -> Either DecompressError (Bytes, Int)
 decompressAt input from = blocksFrom (8 * max 0 from) ""
   where
   lengthCodes : Array Int
@@ -187,18 +203,21 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
   bitsAt at k = and (window at) (shiftL 1 k - 1)
   beyond : Int -> Bool
   beyond at = at > 8 * Bytes.length input
-  failure : {a : Type} -> Int -> String -> Either CorruptInput a
-  failure at message = Left { offset = shiftR at 3, message = message }
-  ended : {a : Type} -> Either CorruptInput a
+  failure : {a : Type} -> Int -> String -> Either DecompressError a
+  failure at message =
+    Left (Corrupt { offset = shiftR at 3, message = message })
+  ended : {a : Type} -> Either DecompressError a
   ended =
-    Left { offset = Bytes.length input, message = "unexpected end of input" }
+    Left
+      (Corrupt
+         { offset = Bytes.length input, message = "unexpected end of input" })
   codesFrom : Code
             -> Code
             -> Int
             -> Int
             -> Int
             -> String
-            -> Either CorruptInput Progress
+            -> Either DecompressError Progress
   codesFrom literals distances pos buffer count out =
     if count < 48 && pos < Bytes.length input
     then codesFrom
@@ -216,13 +235,14 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
          else if used == 0
          then failure (8 * pos - count) "invalid literal/length code"
          else if symbol < 256
-         then codesFrom
-             literals
-             distances
-             pos
-             (shiftR buffer used)
-             (count - used)
-             (out ^ String.fromByte (UInt8.fromInt symbol))
+         then (if String.length out >= most then Left TooLarge
+               else codesFrom
+                   literals
+                   distances
+                   pos
+                   (shiftR buffer used)
+                   (count - used)
+                   (out ^ String.fromByte (UInt8.fromInt symbol)))
          else if symbol == 256
          then Right { at = 8 * pos - count + used, out = out }
          else if symbol > 285
@@ -265,6 +285,7 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
                    then failure
                        (8 * pos - count + used + extra)
                        "distance too far back"
+                   else if String.length out + copies > most then Left TooLarge
                    else codesFrom
                        literals
                        distances
@@ -288,7 +309,7 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
                (out ^ String.slice from (from + chunk) out)
                (from + chunk)
                (k - chunk)
-  codesAt : Code -> Code -> Int -> String -> Either CorruptInput Progress
+  codesAt : Code -> Code -> Int -> String -> Either DecompressError Progress
   codesAt literals distances at out =
     if and at 7 == 0 then codesFrom literals distances (shiftR at 3) 0 0 out
     else codesFrom
@@ -298,7 +319,7 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
         (shiftR (byteOf (shiftR at 3)) (and at 7))
         (8 - and at 7)
         out
-  stored : Int -> String -> Either CorruptInput Progress
+  stored : Int -> String -> Either DecompressError Progress
   stored at out =
     let i : Int = shiftR (at + 7) 3
     in if i + 4 > Bytes.length input then ended
@@ -309,12 +330,13 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
              (8 * i)
              "stored block length does not match its complement"
          else if i + 4 + size > Bytes.length input then ended
+         else if String.length out + size > most then Left TooLarge
          else Right
              { at = 8 * (i + 4 + size)
              , out =
                  out ^ Bytes.asString (Bytes.slice (i + 4) (i + 4 + size) input)
              }
-  dynamic : Int -> String -> Either CorruptInput Progress
+  dynamic : Int -> String -> Either DecompressError Progress
   dynamic at out =
     let literalCount : Int = bitsAt at 5 + 257
     in let distanceCount : Int = bitsAt (at + 5) 5 + 1
@@ -356,7 +378,7 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
                 -> Int
                 -> Int
                 -> Array Int
-                -> Either CorruptInput Progress
+                -> Either DecompressError Progress
     lengthsFrom code literalCount distanceCount start i at lengths =
       if i >= literalCount + distanceCount
       then (let literalShape : String = shapeOf lengths 0 literalCount
@@ -412,13 +434,13 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
       repeated j end value lengths =
         if j >= end then lengths
         else repeated (j + 1) end value (Unsafe.set j value lengths)
-  block : Int -> Int -> String -> Either CorruptInput Progress
+  block : Int -> Int -> String -> Either DecompressError Progress
   block kind at out =
     if kind == 0 then stored at out
     else if kind == 1 then codesAt fixedLiterals fixedDistances at out
     else if kind == 2 then dynamic at out
     else failure (at - 3) "invalid block type 3"
-  blocksFrom : Int -> String -> Either CorruptInput (Bytes, Int)
+  blocksFrom : Int -> String -> Either DecompressError (Bytes, Int)
   blocksFrom at out =
     let header : Int = bitsAt at 3
     in if beyond (at + 3) then ended
@@ -447,6 +469,12 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
 -- | >>> decompress b[3, 0]
 -- | Right b[]
 -- |
+-- | (no more than `most` bytes: 100 zeros, of a most of 99 and of 100)
+-- | >>> decompress (most := 99) b["c`", 160, "=", 0, 0]
+-- | Left TooLarge
+-- | >>> either (\e -> 0) Bytes.length (decompress (most := 100) b["c`", 160, "=", 0, 0])
+-- | 100
+-- |
 -- | (where it is not DEFLATE data: a block of type 3; a stored block's
 -- | length and its complement not agreeing; too few bytes; more codes than
 -- | there are; lengths with more codes, or fewer, than their code has room
@@ -454,41 +482,43 @@ decompressAt input from = blocksFrom (8 * max 0 from) ""
 -- | block; a literal/length or distance code of no symbol; a distance
 -- | further back than the bytes written)
 -- | >>> decompress b[7]
--- | Left { offset = 0, message = "invalid block type 3" }
+-- | Left (Corrupt { offset = 0, message = "invalid block type 3" })
 -- | >>> decompress b[1, 12, 0, 0, 0, "hello, world"]
--- | Left { offset = 1, message = "stored block length does not match its complement" }
+-- | Left (Corrupt { offset = 1, message = "stored block length does not match its complement" })
 -- | >>> decompress b[1, 12, 0, 243, 255, "hel"]
--- | Left { offset = 8, message = "unexpected end of input" }
+-- | Left (Corrupt { offset = 8, message = "unexpected end of input" })
 -- | >>> decompress b[245, 0, 0, 0]
--- | Left { offset = 0, message = "more than 286 literal/length codes" }
+-- | Left (Corrupt { offset = 0, message = "more than 286 literal/length codes" })
 -- | >>> decompress b[5, 30, 0, 0]
--- | Left { offset = 0, message = "more than 30 distance codes" }
+-- | Left (Corrupt { offset = 0, message = "more than 30 distance codes" })
 -- | >>> decompress b[5, 0, 146, 4]
--- | Left { offset = 2, message = "over-subscribed code length code" }
+-- | Left (Corrupt { offset = 2, message = "over-subscribed code length code" })
 -- | >>> decompress b[5, 0, 4, 0]
--- | Left { offset = 2, message = "incomplete code length code" }
+-- | Left (Corrupt { offset = 2, message = "incomplete code length code" })
 -- | >>> decompress b[5, 0, 2, "$"]
--- | Left { offset = 3, message = "a length repeated before any" }
+-- | Left (Corrupt { offset = 3, message = "a length repeated before any" })
 -- | >>> decompress b[5, 192, 183, "m", 24, 0, 0, 192, "0", 242, 255, 167, "I"]
--- | Left { offset = 8, message = "over-subscribed literal/length code" }
+-- | Left (Corrupt { offset = 8, message = "over-subscribed literal/length code" })
 -- | >>> decompress b[5, 192, 183, "m", 24, 0, 0, 192, "0", 242, 255, 171, 9]
--- | Left { offset = 8, message = "no code for the end of a block" }
+-- | Left (Corrupt { offset = 8, message = "no code for the end of a block" })
 -- | >>> decompress b[5, 192, 183, "m", 24, 0, 0, 192, 176, 252, 127, "u", 8]
--- | Left { offset = 8, message = "incomplete literal/length code" }
+-- | Left (Corrupt { offset = 8, message = "incomplete literal/length code" })
 -- | >>> decompress b[5, 193, 183, "m", 24, 0, 0, 192, "0", 254, 127, "5", 13]
--- | Left { offset = 8, message = "incomplete distance code" }
+-- | Left (Corrupt { offset = 8, message = "incomplete distance code" })
 -- | >>> decompress b[27, 3]
--- | Left { offset = 0, message = "invalid literal/length symbol 286" }
+-- | Left (Corrupt { offset = 0, message = "invalid literal/length symbol 286" })
 -- | >>> decompress b["K", 4, ">"]
--- | Left { offset = 2, message = "invalid distance symbol 30" }
+-- | Left (Corrupt { offset = 2, message = "invalid distance symbol 30" })
 -- | >>> decompress b["K", 4, "B", 0]
--- | Left { offset = 2, message = "distance too far back" }
+-- | Left (Corrupt { offset = 2, message = "distance too far back" })
 -- | >>> decompress b[203, "H", 205, 201]
--- | Left { offset = 4, message = "unexpected end of input" }
+-- | Left (Corrupt { offset = 4, message = "unexpected end of input" })
 -- | >>> decompress b[]
--- | Left { offset = 0, message = "unexpected end of input" }
-decompress : Bytes -> Either CorruptInput Bytes
-decompress input = case decompressAt input 0 of
+-- | Left (Corrupt { offset = 0, message = "unexpected end of input" })
+decompress : {most : Int := decompressedMost}
+           -> Bytes
+           -> Either DecompressError Bytes
+decompress input = case decompressAt (most := most) input 0 of
   Left e -> Left e
   Right (out, end) -> Right out
 
