@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.file: `with f := File.replacing path do ...` writes a file in place of `path`: made beside it, put on the disk and moved there at once as the block ends, removed instead where the block is left by a throw. Breaking: `writeFile` does the same, so a reader never sees half a file; it replaces a link at `path` with the file, and cannot write to a device or a pipe.
 - In C, every descriptor the program makes (pipes, sockets, accepted connections, files) is closed in a program it runs from the moment it is made, so one `run` no longer holds another's pipes open and makes it wait for, or time out on, a command not its own.
 - std.filesystem, in C: `remove` goes into a directory by what it opened, so a link put in place of one as it is removed is removed, not followed; `copy` makes each file itself, never through a link, readable by its owner alone until it is written; `move` checks that nothing is at `to` and moves in one step on Linux and macOS.
