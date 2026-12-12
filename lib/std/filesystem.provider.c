@@ -227,19 +227,6 @@ static int heff_read_file(const char *path, V *out, FsWhy *w) {
   return *out != 0;
 }
 
-static int heff_write_file(const char *path, V s, FsWhy *w) {
-  errno = 0;
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0666);
-  FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
-  if (!f) {
-    int e = errno;
-    if (fd >= 0) close(fd);
-    return fs_fail2(w, path, NULL, e);
-  }
-  heff_put(f, s);
-  return fclose(f) == 0 || fs_fail(w, path);
-}
-
 // (a directory is at `path`, links followed)
 static int heff_is_dir(const char *path) {
   struct stat st;
@@ -564,7 +551,7 @@ static int heff_replace(const char *path, const char *to, FsWhy *w) {
 static V heff_fs_whole(V p, V k) {
   int tag = heff_tag_of(p);
   int two = tag == TAG_Copy || tag == TAG_Move || tag == TAG_Replace;
-  V f = heff_dup(heff_field(p, tag == TAG_WriteFile || two ? 2 : 1));
+  V f = heff_dup(heff_field(p, two ? 2 : 1));
   FsPath ps[2] = { { NULL, NULL }, { NULL, NULL } };
   FsWhy why = { 0, NULL, NULL };
   V r = 0;
@@ -576,9 +563,6 @@ static V heff_fs_whole(V p, V k) {
     switch (tag) {
     case TAG_ReadFile:
       if (heff_read_file(path, &got, &why)) r = fs_right(got);
-      break;
-    case TAG_WriteFile:
-      if (heff_write_file(path, heff_field(p, 1), &why)) r = fs_done();
       break;
     case TAG_MakeDirectory:
       if (heff_mkdir_p(path, &why)) r = fs_done();

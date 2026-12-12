@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.file: `with f := File.replacing path do ...` writes a file in place of `path`: made beside it, put on the disk and moved there at once as the block ends, removed instead where the block is left by a throw. Breaking: `writeFile` does the same, so a reader never sees half a file; it replaces a link at `path` with the file, and cannot write to a device or a pipe.
 - In C, every descriptor the program makes (pipes, sockets, accepted connections, files) is closed in a program it runs from the moment it is made, so one `run` no longer holds another's pipes open and makes it wait for, or time out on, a command not its own.
 - std.filesystem, in C: `remove` goes into a directory by what it opened, so a link put in place of one as it is removed is removed, not followed; `copy` makes each file itself, never through a link, readable by its owner alone until it is written; `move` checks that nothing is at `to` and moves in one step on Linux and macOS.
 - Breaking: std.http.bocserver's `serve` and `served` have limits unless given: 1024 `connections` at once, 60 seconds for a handler to answer (`answerWithin`, `503`), and 60 seconds for a body the server reads (`bodyWithin`, `408`, counted from its first read). `0` is still no limit.

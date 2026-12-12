@@ -58,6 +58,8 @@ module std.filesystem
   , readBytes
   , readLines
   , writeFile
+  , madeBeside
+  , putInPlace
   , writeFileBytes
   , appendFile
   , makeDirectory
@@ -128,7 +130,6 @@ type Status = { kind : Kind, size : Int, modified : Int, mode : Int }
 
 data FilesystemF (m : Type -> Type) x
   = ReadFile String (Either FileError String -> x)
-  | WriteFile String String (Either FileError Unit -> x)
   | MakeDirectory String (Either FileError Unit -> x)
   | ReadDirectory String (Either FileError (List String) -> x)
   | Remove String (Either FileError Unit -> x)
@@ -164,7 +165,6 @@ filesystem =
   { f = FilesystemF
   , hfmap = \m g p -> case p of
       ReadFile path k -> ReadFile path (\t -> g (k t))
-      WriteFile path str k -> WriteFile path str (\ok -> g (k ok))
       MakeDirectory path k -> MakeDirectory path (\ok -> g (k ok))
       ReadDirectory path k -> ReadDirectory path (\ns -> g (k ns))
       Remove path k -> Remove path (\ok -> g (k ok))
@@ -192,7 +192,6 @@ filesystem =
       CloseFile h k -> CloseFile h (\r -> g (k r))
   , hmap = \m n nt p -> case p of
       ReadFile path k -> ReadFile path k
-      WriteFile path str k -> WriteFile path str k
       MakeDirectory path k -> MakeDirectory path k
       ReadDirectory path k -> ReadDirectory path k
       Remove path k -> Remove path k
@@ -250,7 +249,123 @@ readBytes : {e : HFunctor}
           -> Co e Bytes
 readBytes path = bind (readFile path) (\text -> pure (Bytes.fromString text))
 
--- | Write a file (a new one, or over what it had).
+-- (the `n`th name a file written in place of `path` may have beside it)
+besideName : String -> Int -> String
+besideName path n = path ^ "." ^ debug n ^ ".new"
+
+mutual
+  -- (a file made beside `path` from its `n`th name on, the next tried
+  -- where one is there, a hundred in all)
+  madeFrom : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> String
+           -> Int
+           -> Co e (Either FileError (String, File))
+  madeFrom path n =
+    bind
+      (op
+         (ev
+            (OpenPath (besideName path n) 1 True False True 0o666 (\r -> r)))
+         val)
+      (madeAt path n)
+
+  -- (what making the `n`th came to)
+  madeAt : {e : HFunctor}
+         -> {{ev : filesystem <: e}}
+         -> String
+         -> Int
+         -> Either FileError File
+         -> Co e (Either FileError (String, File))
+  madeAt path n (Right f) = pure (Right (besideName path n, f))
+  madeAt path n (Left err) =
+    if err.name == "EEXIST" && n < 99 then madeFrom path (n + 1)
+    else pure (Left err)
+
+-- | A new file beside `path`, in its directory, made there and nothing
+-- | before it (never through a link), to be put in its place by
+-- | `putInPlace`: its path and it, open to write; or why not.
+madeBeside : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> Path
+           -> Co e (Either FileError (String, File))
+madeBeside path = madeFrom (render path) 0
+
+-- (the file at `temp` removed where what put it in place failed)
+keptOr : {e : HFunctor}
+       -> {{ev : filesystem <: e}}
+       -> String
+       -> Either FileError Unit
+       -> Co e (Either FileError Unit)
+keptOr temp (Right u) = pure (Right u)
+keptOr temp (Left err) =
+  bind (op (ev (Remove temp (\r -> r))) val) (\gone -> pure (Left err))
+
+-- (`temp` given the mode of the file there before it, where there is one)
+modedLike : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> String
+          -> Either FileError Status
+          -> Co e (Either FileError Unit)
+modedLike temp (Right st) = op (ev (SetMode temp st.mode (\r -> r))) val
+modedLike temp (Left err) = pure (Right MkUnit)
+
+-- (`temp` moved onto `path`, where what came before did not fail)
+movedOnto : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> String
+          -> String
+          -> Either FileError Unit
+          -> Co e (Either FileError Unit)
+movedOnto path temp (Left err) = pure (Left err)
+movedOnto path temp (Right u) = op (ev (Replace temp path (\r -> r))) val
+
+-- (`temp` moded and moved onto `path`, where it was written and closed)
+inPlace : {e : HFunctor}
+        -> {{ev : filesystem <: e}}
+        -> String
+        -> String
+        -> Either FileError Status
+        -> Either FileError Unit
+        -> Co e (Either FileError Unit)
+inPlace path temp st (Left err) = pure (Left err)
+inPlace path temp st (Right u) = bind (modedLike temp st) (movedOnto path temp)
+
+-- | The file `madeBeside path` made, at `temp`, open as `f`, put in
+-- | place of `path`, where `written` says what was written to it went
+-- | well: closed, given the mode of the file at `path` where there is
+-- | one, on the disk itself, and moved there at once (`replace`).  Where
+-- | the write or any of that failed, it is removed, `path` left as it
+-- | was: why.
+putInPlace : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> Path
+           -> String
+           -> File
+           -> Either FileError Unit
+           -> Co e (Either FileError Unit)
+putInPlace path temp f written = do
+  closed <- op (ev (CloseFile f (\r -> r))) val
+  st <- op (ev (PathStatus (render path) True (\r -> r))) val
+  r <- inPlace (render path) temp st (either Left (\u -> closed) written)
+  keptOr temp r
+
+-- (the string written to the file made beside `path`, and that put in
+-- its place)
+writtenBeside : {e : HFunctor}
+              -> {{ev : filesystem <: e}}
+              -> Path
+              -> String
+              -> Either FileError (String, File)
+              -> Co e (Either FileError Unit)
+writtenBeside path str (Left err) = pure (Left err)
+writtenBeside path str (Right (temp, f)) =
+  bind (op (ev (WriteString f str (\r -> r))) val) (putInPlace path temp f)
+
+-- | Write a file, a new one or in place of what is there: written beside
+-- | it, then moved there at once, on the disk itself first, the mode of
+-- | the file there kept (`putInPlace`).  What reads the path meanwhile
+-- | reads the old file or the new one, whole; where the write fails, the
+-- | old one is left.
 writeFile : {e : HFunctor}
           -> {{ev : filesystem <: e}}
           -> {{ex : exception FileError <: e}}
@@ -258,7 +373,7 @@ writeFile : {e : HFunctor}
           -> String
           -> Co e Unit
 writeFile path str =
-  bind (op (ev (WriteFile (render path) str (\r -> r))) val) answered
+  bind (bind (madeBeside path) (writtenBeside path str)) answered
 
 -- (`text` without the `\n` it ends with, if it ends with one)
 withoutLastNewline : String -> String
