@@ -44,13 +44,23 @@
 #ifdef HEFF_URING
 #include <sys/uio.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #ifdef _WIN32
 // (no links on Windows as stat sees them, and mkdir takes no mode)
 #define lstat stat
 #define S_ISLNK(m) 0
 #define heff_mkdir(p) mkdir(p)
 #define heff_is_sep(c) ((c) == '/' || (c) == '\\')
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#define O_NOFOLLOW 0
 #else
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 #include <limits.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
@@ -303,6 +313,7 @@ static int heff_chmod_all(const char *p, int writable, FsWhy *w) {
   return chmod(p, mode) == 0 || fs_fail(w, p);
 }
 
+#ifdef _WIN32
 // (a file, or a directory and all it holds; nothing there is no failure)
 static int heff_remove_all(const char *p, FsWhy *w) {
   struct stat st;
@@ -321,40 +332,105 @@ static int heff_remove_all(const char *p, FsWhy *w) {
   closedir(d);
   return ok && (rmdir(p) == 0 || fs_fail(w, p));
 }
+#else
+static int heff_remove_in(int dir, const char *name, const char *p, FsWhy *w);
 
-// (a file's bytes copied to `q`, which is given `mode`)
-static int heff_copy_file(const char *p, const char *q, mode_t mode, FsWhy *w) {
-  FILE *f = fopen(p, "rb");
-  if (!f) return fs_fail(w, p);
-  FILE *g = fopen(q, "wb");
-  if (!g) {
+// (what the directory open at `fd`, `p`, holds removed, the directory
+// made writable first; `fd` closed)
+static int heff_remove_held(int fd, const char *p, FsWhy *w) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || ((st.st_mode & 0700) != 0700 && fchmod(fd, (st.st_mode | 0700) & 07777) != 0)) {
     int e = errno;
-    fclose(f);
+    close(fd);
+    return fs_fail2(w, p, NULL, e);
+  }
+  DIR *d = fdopendir(fd);
+  if (!d) {
+    int e = errno;
+    close(fd);
+    return fs_fail2(w, p, NULL, e);
+  }
+  struct dirent *e;
+  int ok = 1;
+  while (ok && (e = readdir(d))) {
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+    char *q = heff_join(p, e->d_name);
+    ok = heff_remove_in(dirfd(d), e->d_name, q, w);
+    free(q);
+  }
+  closedir(d);
+  return ok;
+}
+
+// (`name` in the directory open at `dir`, `p`, removed, and all it holds
+// where it is a directory: a link is removed, never gone into, whatever
+// is put in its place meanwhile; nothing there is no failure)
+static int heff_remove_in(int dir, const char *name, const char *p, FsWhy *w) {
+  struct stat st;
+  if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT || fs_fail(w, p);
+  if (S_ISDIR(st.st_mode)) {
+    int fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) return heff_remove_held(fd, p, w) && (unlinkat(dir, name, AT_REMOVEDIR) == 0 || fs_fail(w, p));
+    if (errno != ENOTDIR && errno != ELOOP) return fs_fail(w, p);
+  }
+  return unlinkat(dir, name, 0) == 0 || errno == ENOENT || fs_fail(w, p);
+}
+
+static int heff_remove_all(const char *p, FsWhy *w) { return heff_remove_in(AT_FDCWD, p, p, w); }
+#endif
+
+// (a file's bytes copied to `q`, made there and nothing before, which
+// is given `mode` once they are all written)
+static int heff_copy_file(const char *p, const char *q, mode_t mode, FsWhy *w) {
+  int f = open(p, O_RDONLY | O_CLOEXEC | O_BINARY);
+  if (f < 0) return fs_fail(w, p);
+  int g = open(q, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_BINARY, 0600);
+  if (g < 0) {
+    int e = errno;
+    close(f);
     return fs_fail2(w, q, NULL, e);
   }
   char *chunk = heff_alloc(65536);
-  size_t got;
   const char *bad = NULL;
   int e = 0;
-  while (!bad && (got = fread(chunk, 1, 65536, f)) > 0)
-    if (fwrite(chunk, 1, got, g) != got) {
+  while (!bad) {
+    ssize_t got = read(f, chunk, 65536);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) {
       e = errno;
-      bad = q;
+      bad = p;
     }
-  if (!bad && ferror(f)) {
-    e = errno;
-    bad = p;
+    if (got <= 0) break;
+    for (ssize_t at = 0; !bad && at < got;) {
+      ssize_t put = write(g, chunk + at, (size_t)(got - at));
+      if (put < 0 && errno == EINTR) continue;
+      if (put < 0) {
+        e = errno;
+        bad = q;
+      } else at += put;
+    }
   }
   free(chunk);
-  fclose(f);
-  if (fclose(g) != 0 && !bad) {
+  close(f);
+#ifdef _WIN32
+  int moded = 1;
+#else
+  int moded = bad || fchmod(g, mode) == 0;
+#endif
+  if (!moded) {
     e = errno;
     bad = q;
   }
+  if (close(g) != 0 && !bad) {
+    e = errno;
+    bad = q;
+  }
+#ifdef _WIN32
   if (!bad && chmod(q, mode) != 0) {
     e = errno;
     bad = q;
   }
+#endif
   return bad ? fs_fail2(w, bad, NULL, e) : 1;
 }
 
@@ -365,7 +441,11 @@ static int heff_copy_all(const char *p, const char *q, FsWhy *w) {
   if (stat(p, &st) != 0) return fs_fail(w, p);
   mode_t mode = st.st_mode & 07777;
   if (!S_ISDIR(st.st_mode)) return heff_copy_file(p, q, mode, w);
+#ifdef _WIN32
   if (heff_mkdir(q) != 0) return fs_fail(w, q);
+#else
+  if (mkdir(q, 0700) != 0) return fs_fail(w, q);
+#endif
   DIR *d = opendir(p);
   if (!d) return fs_fail(w, p);
   struct dirent *e;
@@ -392,11 +472,37 @@ static int heff_something_at(const char *p, FsWhy *w) {
   return -1;
 }
 
-// (a move or a rename's: `to` free, why not in `w`)
+// (a copy's: `to` free, why not in `w`)
 static int heff_free_at(const char *to, FsWhy *w) {
   int there = heff_something_at(to, w);
   if (there > 0) fs_fail2(w, to, NULL, EEXIST);
   return there == 0;
+}
+
+#if defined(__linux__) && defined(SYS_renameat2) && !defined(RENAME_NOREPLACE)
+#define RENAME_NOREPLACE 1
+#endif
+
+// (`path` moved to `to`, where nothing is: what is there kept, the
+// check and the move one step where the system has it)
+static int heff_moved(const char *path, const char *to, FsWhy *w) {
+  errno = 0;
+#if defined(__APPLE__)
+  if (renamex_np(path, to, RENAME_EXCL) == 0) return 1;
+  int unsupported = errno == ENOTSUP;
+#elif defined(__linux__) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, AT_FDCWD, path, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 1;
+  int unsupported = errno == EINVAL || errno == ENOSYS;
+#else
+  int unsupported = 1;
+#endif
+  if (unsupported) {
+    if (!heff_free_at(to, w)) return 0;
+    errno = 0;
+    if (rename(path, to) == 0) return 1;
+  }
+  if (errno == EEXIST) return fs_fail2(w, to, NULL, EEXIST);
+  return fs_fail2(w, path, to, 0);
 }
 
 static int heff_fd_sync(int fd) {
@@ -472,7 +578,11 @@ static V heff_fs_whole(V p, V k) {
       break;
     case TAG_Remove:
       errno = 0;
+#ifdef _WIN32
       if (heff_chmod_all(path, 1, &why) != 0 && heff_remove_all(path, &why)) r = fs_done();
+#else
+      if (heff_remove_all(path, &why)) r = fs_done();
+#endif
       break;
     case TAG_ReadOnly:
     case TAG_Writable: {
@@ -487,11 +597,7 @@ static V heff_fs_whole(V p, V k) {
       if (heff_free_at(to, &why) && heff_copy_all(path, to, &why)) r = fs_done();
       break;
     case TAG_Move:
-      if (heff_free_at(to, &why)) {
-        errno = 0;
-        if (rename(path, to) == 0) r = fs_done();
-        else fs_fail2(&why, path, to, 0);
-      }
+      if (heff_moved(path, to, &why)) r = fs_done();
       break;
     case TAG_Replace:
       errno = 0;
@@ -521,13 +627,6 @@ static V heff_fs_whole(V p, V k) {
 #ifndef POLLIN
 #define POLLIN 1
 #define POLLOUT 4
-#endif
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0
-#endif
-#else
-#ifndef O_BINARY
-#define O_BINARY 0
 #endif
 #endif
 

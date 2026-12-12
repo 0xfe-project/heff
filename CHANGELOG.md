@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.filesystem, in C: `remove` goes into a directory by what it opened, so a link put in place of one as it is removed is removed, not followed; `copy` makes each file itself, never through a link, readable by its owner alone until it is written; `move` checks that nothing is at `to` and moves in one step on Linux and macOS.
 - Breaking: std.http.bocserver's `serve` and `served` have limits unless given: 1024 `connections` at once, 60 seconds for a handler to answer (`answerWithin`, `503`), and 60 seconds for a body the server reads (`bodyWithin`, `408`, counted from its first read). `0` is still no limit.
 - std.http.bocserver: `serve` and `served` take `hosts`: where it names any, a request of another `Host` is answered `421`, not handled; and `origins`, passed to `WebSocket.handshake (origins := ...)`, which refuses a handshake of another `Origin` `403`. std.remote's `respond` answers `415` to a `POST` that is not `application/x-heff-wire`, as a page of another site may send one without asking.
 - Breaking: std.reference exports `Reference` without `MkReference`: a cell is had only of `newReference`, and C's provider fails a read or write of one it did not make. `modifyReference r f` changes a cell by `f` as one step, no other thread's write between.
