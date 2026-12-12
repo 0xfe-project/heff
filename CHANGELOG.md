@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- C's string hash is SipHash-1-3 by a key of 128 bits each process draws, so that keys chosen by someone else cannot be made to hash alike; a big integer's hash, in every backend, is of all its limbs and its sign, where it was of its lowest 64 bits. JavaScript's and the interpreter's hashes are of no key, and only C's suit such keys.
 - Breaking: std.flate, std.gzip and std.zlib decompress no more than `most` bytes, 64 MiB unless given (`decompress (most := n) input`), gzip's members counted together; past it, `Left TooLarge`. Their error is `Flate.DecompressError`, `Corrupt input` or `TooLarge`, where it was `CorruptInput`.
 - regex: a pattern whose program, its repetitions written out, is longer than `programMost` (100,000 steps) is an error, `a pattern too large`, where `((a{1000}){1000}){1000}` was compiled for ever; a match marks the steps it has seen in one array, not one for each place.
 - bytes: `constantTimeEq a b` says whether they are the same bytes by looking at every byte, in C, JavaScript and the interpreter alike; std.hmac: `verify hash blockSize key message tag` checks a tag by it.

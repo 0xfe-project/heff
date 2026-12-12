@@ -203,21 +203,43 @@ static inline uint64_t heff_le64(const uint8_t *p) {
 }
 
 #ifdef HEFF_PART
-extern uint64_t heff_hash_seed;
+extern uint64_t heff_hash_key[2];
 #else
-uint64_t heff_hash_seed;
+uint64_t heff_hash_key[2];
 #endif
 
+#define HEFF_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define HEFF_SIPROUND \
+  do { \
+    v0 += v1; v1 = HEFF_ROTL(v1, 13); v1 ^= v0; v0 = HEFF_ROTL(v0, 32); \
+    v2 += v3; v3 = HEFF_ROTL(v3, 16); v3 ^= v2; \
+    v0 += v3; v3 = HEFF_ROTL(v3, 21); v3 ^= v0; \
+    v2 += v1; v1 = HEFF_ROTL(v1, 17); v1 ^= v2; v2 = HEFF_ROTL(v2, 32); \
+  } while (0)
+
 static inline uint64_t heff_hash_bytes(const uint8_t *p, int64_t n) {
-  uint64_t h = heff_hash_seed ^ (uint64_t)n;
+  uint64_t v0 = 0x736f6d6570736575ULL ^ heff_hash_key[0];
+  uint64_t v1 = 0x646f72616e646f6dULL ^ heff_hash_key[1];
+  uint64_t v2 = 0x6c7967656e657261ULL ^ heff_hash_key[0];
+  uint64_t v3 = 0x7465646279746573ULL ^ heff_hash_key[1];
   int64_t i = 0;
-  for (; i + 8 <= n; i += 8) h = heff_fx_step(h, heff_le64(p + i));
-  if (i < n) {
-    uint8_t last[8] = {0};
-    memcpy(last, p + i, (size_t)(n - i));
-    h = heff_fx_step(h, heff_le64(last));
+  for (; i + 8 <= n; i += 8) {
+    uint64_t m = heff_le64(p + i);
+    v3 ^= m;
+    HEFF_SIPROUND;
+    v0 ^= m;
   }
-  return heff_fmix64(h);
+  uint8_t last[8] = {0};
+  if (i < n) memcpy(last, p + i, (size_t)(n - i));
+  uint64_t b = heff_le64(last) | (uint64_t)n << 56;
+  v3 ^= b;
+  HEFF_SIPROUND;
+  v0 ^= b;
+  v2 ^= 0xff;
+  HEFF_SIPROUND;
+  HEFF_SIPROUND;
+  HEFF_SIPROUND;
+  return v0 ^ v1 ^ v2 ^ v3;
 }
 
 static inline int heff_u8_decode(const uint8_t *p, int64_t n, uint32_t *out) {
@@ -2653,7 +2675,9 @@ HEFF_FAST V heff_int(int64_t i) {
 static inline uint64_t heff_int_hash(V a) {
   if (IS_INT(a)) return heff_fmix64((uint64_t)INT_OF(a));
   const Big *b = (const Big *)a;
-  return heff_fmix64(b->neg ? (uint64_t)0 - b->d[0] : b->d[0]);
+  uint64_t h = b->neg ? ~(uint64_t)b->n : (uint64_t)b->n;
+  for (int i = 0; i < b->n; i++) h = heff_fx_step(h, b->d[i]);
+  return heff_fmix64(h);
 }
 
 HEFF_FN int heff_mag_cmp(const uint64_t *a, int an, const uint64_t *b, int bn) {
@@ -9992,9 +10016,11 @@ int __cdecl rand_s(unsigned int *r);
 
 int main(int argc, char **argv) {
   heff_argc = argc; heff_argv = argv;
-  unsigned int lo = 0, hi = 0;
-  if (rand_s(&lo) != 0 || rand_s(&hi) != 0) heff_fail("cannot start: the system gave no randomness");
-  heff_hash_seed = (uint64_t)hi << 32 | lo;
+  for (int k = 0; k < 2; k++) {
+    unsigned int lo = 0, hi = 0;
+    if (rand_s(&lo) != 0 || rand_s(&hi) != 0) heff_fail("cannot start: the system gave no randomness");
+    heff_hash_key[k] = (uint64_t)hi << 32 | lo;
+  }
   heff_tls_begin();
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
@@ -10011,7 +10037,7 @@ int main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
   heff_argc = argc; heff_argv = argv;
-  if (getentropy(&heff_hash_seed, sizeof heff_hash_seed) != 0) heff_fail("cannot start: the system gave no randomness");
+  if (getentropy(heff_hash_key, sizeof heff_hash_key) != 0) heff_fail("cannot start: the system gave no randomness");
   heff_tls_begin();
   pthread_attr_t attr;
   pthread_attr_init(&attr);
