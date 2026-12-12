@@ -12,9 +12,10 @@
 -- length; `streamedHead` the head of one whose body comes in pieces,
 -- each a `chunk` to HTTP/1.1; and `takeoverHead` the head after which
 -- the connection is no longer HTTP's, `101 Switching Protocols`.  A
--- header whose name or value has a CR or LF in it is not written, so
--- none of a handler's (a `redirect`'s location, a `setCookie`'s cookie)
--- can start a header or a response of its own.
+-- response with a header that cannot be written as it is (`headersFit`)
+-- is written as `unwritable`, a `500`, so none of a handler's headers (a
+-- `redirect`'s location, a `setCookie`'s cookie) can start a header or a
+-- response of its own.
 --
 -- A request is refused, as `requestIn` reads it: in chunks and with a
 -- `Content-Length` too, or in chunks to HTTP/1.0, `400`, as either may
@@ -48,6 +49,8 @@ module std.http.wire
   , requestIn
   , reason
   , bodiless
+  , headersFit
+  , unwritable
   , responseBytes
   , chunk
   , streamedHead
@@ -640,12 +643,43 @@ ownHeader (n, v) =
   || HTTP.sameName n "Transfer-Encoding"
   || HTTP.sameName n "Connection"
 
-breaksLine : String -> Bool
-breaksLine s = String.contains "\r" s || String.contains "\n" s
+nameByte : Int -> Bool
+nameByte c =
+  (c >= 48 && c <= 57)
+  || (c >= 65 && c <= 90)
+  || (c >= 97 && c <= 122)
+  || List.any
+    (\p -> p == c)
+    [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+valueByte : Int -> Bool
+valueByte c = not (c == 0 || c == 10 || c == 13)
+
+everyByte : (Int -> Bool) -> String -> Bool
+everyByte p s =
+  Bytes.foldl (\ok c -> ok && p (UInt8.toInt c)) True (Bytes.fromString s)
+
+headerFits : (String, String) -> Bool
+headerFits (n, v) =
+  String.length n > 0 && everyByte nameByte n && everyByte valueByte v
+
+-- | Whether headers can be written as they are: each name a token, as
+-- | RFC 9110 says (letters, digits and ``!#$%&'*+-.^_`|~``), and each
+-- | value without a NUL, a CR or an LF.
+-- | >>> headersFit [("Content-Type", "text/plain"), ("X-Empty", ""), ("x!#$%&'*+-.^_`|~9", "a\tb")]
+-- | True
+-- | >>> List.map (\h -> headersFit [("X-A", "1"), h]) [("", "1"), ("X A", "1"), ("X:A", "1"), ("X-\xc3\xa9", "1"), ("X-A\n", "1"), ("X-A", "1\r\nX-B: 2"), ("X-A", "1\n"), ("X-A", "1\r"), ("X-A", "1\x00")]
+-- | [False, False, False, False, False, False, False, False, False]
+headersFit : List (String, String) -> Bool
+headersFit hs = List.all headerFits hs
+
+-- | What a response is written as where a header of it cannot be
+-- | (`headersFit`): `500`, nothing of the response said.
+unwritable : Server.Response
+unwritable = Server.plain 500 "internal server error\n"
 
 headerText : String -> (String, String) -> String
-headerText acc (n, v) =
-  if breaksLine n || breaksLine v then acc else acc ^ n ^ ": " ^ v ^ "\r\n"
+headerText acc (n, v) = acc ^ n ^ ": " ^ v ^ "\r\n"
 
 -- (a status line)
 statusLine : Int -> String
@@ -660,6 +694,11 @@ headWith status headers own =
   ^ own
   ^ "\r\n"
 
+unwritableHead : Bytes
+unwritableHead =
+  Bytes.fromString
+    (headWith 500 Nil "Content-Length: 0\r\nConnection: close\r\n")
+
 -- (`Connection: connection`, where that is not empty)
 connectionLine : String -> String
 connectionLine "" = ""
@@ -668,21 +707,26 @@ connectionLine connection = "Connection: " ^ connection ^ "\r\n"
 -- | A response as it is written: its status line, its headers but its
 -- | own length and connection, its length (`Content-Length`, where its
 -- | status has a body), `Connection: connection` where that is not
--- | empty, and its body where `withBody` (not for a `HEAD`).
+-- | empty, and its body where `withBody` (not for a `HEAD`); where a
+-- | header of it cannot be written (`headersFit`), `unwritable`.
 -- | >>> debug (responseBytes "close" True (Server.plain 200 "hi"))
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 2\", 13, 10, \"Connection: close\", 13, 10, 13, 10, \"hi\"]"
 -- | >>> debug (responseBytes "" False { status = 204, headers = [("Content-Length", "9")], body = b["x"] })
 -- | "b[\"HTTP/1.1 204 No Content\", 13, 10, 13, 10]"
--- | >>> debug (responseBytes "" False { status = 200, headers = [("X-A", "1\r\nSet-Cookie: x=1"), ("X-B\n", "2"), ("X-C\r", "3"), ("X-D", "4")], body = Bytes.empty })
--- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"X-D: 4\", 13, 10, \"Content-Length: 0\", 13, 10, 13, 10]"
+-- | >>> debug (responseBytes "" True { status = 200, headers = [("X-A", "1\r\nSet-Cookie: x=1"), ("X-D", "4")], body = b["hi"] })
+-- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 22\", 13, 10, 13, 10, \"internal server error\", 10]"
+-- | >>> List.map (\h -> Bytes.asString (Bytes.slice 0 12 (responseBytes "" False { status = 200, headers = [h], body = Bytes.empty }))) [("X-B\n", "2"), ("X-C\r", "3"), ("X-D", "\x00"), ("X D", "4"), ("X-E", "5")]
+-- | ["HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 200"]
 -- | >>> debug (responseBytes "" False (Server.setCookie (Server.cookieOf "sid" "a\r\nX: 1") (Server.redirect "/a\nX: 1")))
--- | "b[\"HTTP/1.1 303 See Other\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 12\", 13, 10, 13, 10]"
+-- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 22\", 13, 10, 13, 10]"
 responseBytes : (connection : String)
               -> (withBody : Bool)
               -> Server.Response
               -> Bytes
-responseBytes connection withBody res =
-  let none = bodiless res.status
+responseBytes connection withBody given =
+  let res : Server.Response =
+    if headersFit given.headers then given else unwritable
+  in let none = bodiless res.status
   in let head =
     headWith
       res.status
@@ -716,50 +760,59 @@ chunk b =
 -- | A streamed reply's head as it is written: its status line, its
 -- | headers but its own length and connection, `Transfer-Encoding:
 -- | chunked` where `chunked`, and `Connection: connection` where that is
--- | not empty.
+-- | not empty.  Where a header of it cannot be written (`headersFit`),
+-- | the head of a `500` of no body, its connection closed: nothing is to
+-- | be written after it.
 -- | >>> debug (streamedHead "" True { status = 200, headers = [("Content-Type", "text/event-stream"), ("Content-Length", "3")] })
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Type: text/event-stream\", 13, 10, \"Transfer-Encoding: chunked\", 13, 10, 13, 10]"
 -- | >>> debug (streamedHead "close" False { status = 200, headers = Nil })
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
 streamedHead : (connection : String) -> (chunked : Bool) -> Server.Head -> Bytes
 streamedHead connection chunked head =
-  Bytes.fromString
-    (headWith
-       head.status
-       head.headers
-       ((if chunked then "Transfer-Encoding: chunked\r\n" else "")
-        ^ connectionLine connection))
+  if not (headersFit head.headers) then unwritableHead
+  else Bytes.fromString
+      (headWith
+         head.status
+         head.headers
+         ((if chunked then "Transfer-Encoding: chunked\r\n" else "")
+          ^ connectionLine connection))
 
 -- | A reply's head as it is written where its body is sent after it, of
 -- | the length it says: its status line, its headers, its
 -- | `Content-Length` too, but its own connection and `Transfer-Encoding`,
--- | and `Connection: connection` where that is not empty.
+-- | and `Connection: connection` where that is not empty.  Where a
+-- | header of it cannot be written, as `streamedHead`.
 -- | >>> debug (sizedHead "" { status = 200, headers = [("Content-Length", "3"), ("Transfer-Encoding", "chunked")] })
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Length: 3\", 13, 10, 13, 10]"
+-- | >>> debug (sizedHead "" { status = 200, headers = [("Content-Length", "3\r\nX: 1")] })
+-- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Length: 0\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
 sizedHead : (connection : String) -> Server.Head -> Bytes
 sizedHead connection head =
-  Bytes.fromString
-    (statusLine head.status
-     ^ List.foldl
-       headerText
-       ""
-       (List.keepIf
-          (\h -> not (ownHeader h) || HTTP.sameName (fst h) "Content-Length")
-          head.headers)
-     ^ connectionLine connection
-     ^ "\r\n")
+  if not (headersFit head.headers) then unwritableHead
+  else Bytes.fromString
+      (statusLine head.status
+       ^ List.foldl
+         headerText
+         ""
+         (List.keepIf
+            (\h -> not (ownHeader h) || HTTP.sameName (fst h) "Content-Length")
+            head.headers)
+       ^ connectionLine connection
+       ^ "\r\n")
 
 -- | The head written before a connection is taken over: its status line
 -- | and its headers, all as they are given, `Connection` too -- no
--- | length, nothing of the server's.
+-- | length, nothing of the server's.  Where a header of it cannot be
+-- | written, as `streamedHead`.
 -- | >>> debug (takeoverHead { status = 101, headers = [("Connection", "Upgrade"), ("Upgrade", "websocket")] })
 -- | "b[\"HTTP/1.1 101 Switching Protocols\", 13, 10, \"Connection: Upgrade\", 13, 10, \"Upgrade: websocket\", 13, 10, 13, 10]"
 -- | >>> debug (takeoverHead { status = 101, headers = [("Upgrade", "websocket\r\nX: 1")] })
--- | "b[\"HTTP/1.1 101 Switching Protocols\", 13, 10, 13, 10]"
+-- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Length: 0\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
 takeoverHead : Server.Head -> Bytes
 takeoverHead head =
-  Bytes.fromString
-    (statusLine head.status ^ List.foldl headerText "" head.headers ^ "\r\n")
+  if not (headersFit head.headers) then unwritableHead
+  else Bytes.fromString
+      (statusLine head.status ^ List.foldl headerText "" head.headers ^ "\r\n")
 
 -- | Whether a `Connection` header of these has the token, its case not
 -- | minded.

@@ -661,6 +661,12 @@ if (mode === "streams") {
     g.s.write("HEAD /changed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     await Promise.race([g.ended, wait(5000)]);
     said("an answer's head changed", JSON.stringify(g.text()));
+    for (const [path, what] of [["stream", "a stream"], ["pulled", "a body pulled"]]) {
+      const u = await opened();
+      u.s.write(`GET /unwritable-${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+      await Promise.race([u.ended, wait(5000)]);
+      said(`${what} with a header unwritable`, JSON.stringify(u.text()));
+    }
     const packed = async (accept) => {
       const p = await opened();
       p.s.write(`GET /packed HTTP/1.1\r\nHost: x\r\n${accept}Connection: close\r\n\r\n`);
