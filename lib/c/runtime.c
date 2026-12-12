@@ -6086,6 +6086,20 @@ HEFF_FN V heff_bytesConcat(V l) {
 HEFF_FAST V heff_bytesEq_lent(V a, V b, int give) { return heff_strEq_lent(a, b, give); }
 HEFF_FN V heff_bytesEq(V a, V b) { return heff_strEq(a, b); }
 
+HEFF_FN V heff_bytesConstantTimeEq_lent(V a, V b, int give) {
+  Str *x = (Str *)a, *y = (Str *)b;
+  int same = 0;
+  if (x->len == y->len) {
+    uint8_t d = 0;
+    for (int64_t i = 0; i < x->len; i++) d |= x->p[i] ^ y->p[i];
+    same = d == 0;
+  }
+  HEFF_GIVEN(give, 0, a);
+  HEFF_GIVEN(give, 1, b);
+  return heff_bool(same);
+}
+HEFF_FN V heff_bytesConstantTimeEq(V a, V b) { return heff_bytesConstantTimeEq_lent(a, b, 3); }
+
 HEFF_FN V heff_bytesFromList(V l) {
   int64_t n = 0;
   for (V c = l; heff_tag_of(c) == TAG_Cons; c = heff_field(c, 1)) n++;
