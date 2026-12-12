@@ -20,6 +20,13 @@ static pthread_mutex_t heff_cells_mu = PTHREAD_MUTEX_INITIALIZER;
 #define HEFF_CELLS_UNLOCK() ((void)0)
 #endif
 
+static int64_t heff_cell_at(V r) {
+  V n = heff_field(r, 0);
+  int64_t i = IS_INT(n) ? INT_OF(n) : -1;
+  if (i < 0 || i >= heff_ncells) heff_fail("not a reference");
+  return i;
+}
+
 static V heff_provider_reference(V p, V k) {
   switch (heff_tag_of(p)) {
   case TAG_NewReference: {
@@ -41,25 +48,55 @@ static V heff_provider_reference(V p, V k) {
     return heff_tail(k, 1, &x);
   }
   case TAG_ReadReference: {
-    int64_t i = INT_OF(heff_field(heff_field(p, 0), 0));
+    V r = heff_dup(heff_field(p, 0));
     V f = heff_dup(heff_field(p, 1));
     heff_drop(p);
     HEFF_CELLS_LOCK();
-    V v = heff_dup(heff_cells[i]);
+    V v = heff_dup(heff_cells[heff_cell_at(r)]);
     HEFF_CELLS_UNLOCK();
+    heff_drop(r);
     V x = heff_tr(heff_app1(f, v));
     return heff_tail(k, 1, &x);
   }
   case TAG_WriteReference: {
-    int64_t i = INT_OF(heff_field(heff_field(p, 0), 0));
+    V r = heff_dup(heff_field(p, 0));
     V v = heff_share(heff_dup(heff_field(p, 1)));
     V x = heff_dup(heff_field(p, 2));
     heff_drop(p);
     HEFF_CELLS_LOCK();
+    int64_t i = heff_cell_at(r);
     V old = heff_cells[i];
     heff_cells[i] = v;
     HEFF_CELLS_UNLOCK();
     heff_drop(old);
+    heff_drop(r);
+    return heff_tail(k, 1, &x);
+  }
+  case TAG_ModifyReference: {
+    V r = heff_dup(heff_field(p, 0));
+    V g = heff_dup(heff_field(p, 1));
+    V x = heff_dup(heff_field(p, 2));
+    heff_drop(p);
+    for (;;) {
+      HEFF_CELLS_LOCK();
+      int64_t i = heff_cell_at(r);
+      V old = heff_dup(heff_cells[i]);
+      HEFF_CELLS_UNLOCK();
+      V v = heff_share(heff_tr(heff_app1(heff_dup(g), heff_dup(old))));
+      HEFF_CELLS_LOCK();
+      int same = heff_cells[i] == old;
+      if (same) heff_cells[i] = v;
+      HEFF_CELLS_UNLOCK();
+      if (same) {
+        heff_drop(old);
+        heff_drop(old);
+        break;
+      }
+      heff_drop(v);
+      heff_drop(old);
+    }
+    heff_drop(g);
+    heff_drop(r);
     return heff_tail(k, 1, &x);
   }
   default:

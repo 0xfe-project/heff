@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- Breaking: std.reference exports `Reference` without `MkReference`: a cell is had only of `newReference`, and C's provider fails a read or write of one it did not make. `modifyReference r f` changes a cell by `f` as one step, no other thread's write between.
 - std.url: `parse` gives `Nothing` for an authority with a backslash or a space in it, `http://evil.com\@good.com/`, which other readers of URLs take for another host.
 - std.http.wire refuses a request, `400`, whose head has a CR or LF that does not end a line, more than one `Content-Length`, or one that is not all digits (`-0`, `+1`, `2, 2`).
 - C's string hash is SipHash-1-3 by a key of 128 bits each process draws, so that keys chosen by someone else cannot be made to hash alike; a big integer's hash, in every backend, is of all its limbs and its sign, where it was of its lowest 64 bits. JavaScript's and the interpreter's hashes are of no key, and only C's suit such keys.
