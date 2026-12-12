@@ -6607,26 +6607,95 @@ HEFF_FN int heff_working_dir_set(char *dir) {
 }
 
 #ifndef _WIN32
+// (each descriptor the program makes is closed in a program it runs,
+// marked so as it is made: by the call making it, where the system has
+// one (Linux), else under this lock, which a fork takes alone, so that
+// no fork comes between a descriptor made and marked)
+#ifdef HEFF_PART
+extern pthread_rwlock_t heff_fds_lock;
+#else
+pthread_rwlock_t heff_fds_lock = PTHREAD_RWLOCK_INITIALIZER;
+#endif
+
+#ifdef __linux__
+int pipe2(int fds[2], int flags);
+#endif
+
+// (descriptors to be made and marked by `heff_fds_let`: no fork
+// meanwhile)
+HEFF_FN void heff_fds_hold(void) {
+#ifndef __linux__
+  pthread_rwlock_rdlock(&heff_fds_lock);
+#endif
+}
+
+HEFF_FN void heff_fds_let(void) {
+#ifndef __linux__
+  int e = errno;
+  pthread_rwlock_unlock(&heff_fds_lock);
+  errno = e;
+#endif
+}
+
+// (`fd`, where it is one, closed in a program run)
+HEFF_FN int heff_fd_cloexec(int fd) {
+  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+
+// (a pipe, both ends closed in a program run: 0, or -1 with errno)
+HEFF_FN int heff_pipe_cloexec(int p[2]) {
+#ifdef __linux__
+  return pipe2(p, O_CLOEXEC);
+#else
+  heff_fds_hold();
+  int r = pipe(p);
+  if (r == 0) {
+    heff_fd_cloexec(p[0]);
+    heff_fd_cloexec(p[1]);
+  }
+  heff_fds_let();
+  return r;
+#endif
+}
+
+// (a fork, no descriptor of the program's in it unmarked: the child's
+// pid, 0 in the child, or -1 with errno)
+HEFF_FN pid_t heff_fork(void) {
+#ifdef __linux__
+  return fork();
+#else
+  pthread_rwlock_wrlock(&heff_fds_lock);
+  pid_t pid = fork();
+  if (pid != 0) {
+    int e = errno;
+    pthread_rwlock_unlock(&heff_fds_lock);
+    errno = e;
+  }
+  return pid;
+#endif
+}
+
 // (the command `as` -- its name found on the PATH -- forked and exec'd
 // in this thread's directory, its standard streams `in`, `out` and
 // `err` where each is not -1, the descriptors `closed` closed in it,
-// its environment `env` where not NULL: its pid, or -1 where it could
-// not be run -- not found, not a program, the directory gone -- `errno`
-// why, as the child says through a pipe its exec closes)
-HEFF_FN pid_t heff_exec_in_dir(char **as, char **env, int in, int out, int err, const int *closed, int nclosed) {
+// `kept` given to it where not -1, its environment `env` where not
+// NULL: its pid, or -1 where it could not be run -- not found, not a
+// program, the directory gone -- `errno` why, as the child says through
+// a pipe its exec closes)
+HEFF_FN pid_t heff_exec_in_dir(char **as, char **env, int in, int out, int err, const int *closed, int nclosed, int kept) {
   int px[2];
-  if (pipe(px) != 0) return -1;
-  fcntl(px[0], F_SETFD, FD_CLOEXEC);
-  fcntl(px[1], F_SETFD, FD_CLOEXEC);
+  if (heff_pipe_cloexec(px) != 0) return -1;
   const char *dir = heff_working_dir();
   fflush(stdout);
   fflush(stderr);
-  pid_t pid = fork();
+  pid_t pid = heff_fork();
   if (pid == 0) {
     // (the child: nothing but what is safe after a fork)
     int e;
     if ((in >= 0 && dup2(in, 0) < 0) || (out >= 0 && dup2(out, 1) < 0) || (err >= 0 && dup2(err, 2) < 0)) goto failed;
     for (int i = 0; i < nclosed; i++) close(closed[i]);
+    if (kept >= 0 && fcntl(kept, F_SETFD, 0) < 0) goto failed;
     if (chdir(dir) != 0) goto failed;
     if (env) environ = env;
     execvp(as[0], as);
@@ -8495,7 +8564,7 @@ HEFF_FN void heff_reactor_run(int64_t g, V k, V x) {
 // for it, tried again every 10 ms as others are closed, for 10 s)
 HEFF_FN int heff_wake_pipe(void) {
   for (int tries = 0; tries < 1000; tries++) {
-    if (pipe(heff_wake_fds) == 0) return 0;
+    if (heff_pipe_cloexec(heff_wake_fds) == 0) return 0;
     if (errno != EMFILE && errno != ENFILE) return -1;
     struct timespec t = { 0, 10 * 1000 * 1000 };
     nanosleep(&t, 0);
@@ -8509,10 +8578,8 @@ HEFF_FN void heff_waker_add(int64_t g) {
 #ifndef _WIN32
   if (!heff_wake_made) {
     if (heff_wake_pipe() != 0) heff_fail("the reactor's pipe could not be made");
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 2; i++)
       fcntl(heff_wake_fds[i], F_SETFL, fcntl(heff_wake_fds[i], F_GETFL) | O_NONBLOCK);
-      fcntl(heff_wake_fds[i], F_SETFD, FD_CLOEXEC);
-    }
     heff_wake_made = 1;
 #ifdef HEFF_EVQ
     heff_evq_open();
@@ -9667,9 +9734,9 @@ HEFF_FN int64_t heff_capture(char **as, Buf *bo, Buf *be) {
   }
 #else
   int po[2], pe[2];
-  if (pipe(po) == 0 && pipe(pe) == 0) {
+  if (heff_pipe_cloexec(po) == 0 && heff_pipe_cloexec(pe) == 0) {
     int closed[2] = { po[0], pe[0] };
-    pid_t pid = heff_exec_in_dir(as, NULL, -1, po[1], pe[1], closed, 2);
+    pid_t pid = heff_exec_in_dir(as, NULL, -1, po[1], pe[1], closed, 2, -1);
     int ok = pid > 0;
     close(po[1]);
     close(pe[1]);

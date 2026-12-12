@@ -99,13 +99,54 @@ static NetSock *net_sock(V v) {
   return s;
 }
 
-// (a descriptor made non-blocking, not to be given to a program run;
-// 0, or -1 with errno)
+#ifdef __linux__
+int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags);
+#endif
+
+// (a socket, closed in a program run: -1 with errno, or it)
+static int net_socket_made(int domain, int type, int protocol) {
+#ifdef SOCK_CLOEXEC
+  return socket(domain, type | SOCK_CLOEXEC, protocol);
+#else
+  heff_fds_hold();
+  int fd = heff_fd_cloexec(socket(domain, type, protocol));
+  heff_fds_let();
+  return fd;
+#endif
+}
+
+// (a pair of sockets, closed in a program run: 0, or -1 with errno)
+static int net_pair_made(int ends[2]) {
+#ifdef SOCK_CLOEXEC
+  return socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends);
+#else
+  heff_fds_hold();
+  int r = socketpair(AF_UNIX, SOCK_STREAM, 0, ends);
+  if (r == 0) {
+    heff_fd_cloexec(ends[0]);
+    heff_fd_cloexec(ends[1]);
+  }
+  heff_fds_let();
+  return r;
+#endif
+}
+
+// (a connection accepted, closed in a program run: -1 with errno, or it)
+static int net_accept_made(int fd) {
+#ifdef __linux__
+  return accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+#else
+  heff_fds_hold();
+  int c = heff_fd_cloexec(accept(fd, NULL, NULL));
+  heff_fds_let();
+  return c;
+#endif
+}
+
+// (a descriptor made non-blocking: 0, or -1 with errno)
 static int net_ready_fd(int fd) {
   int fl = fcntl(fd, F_GETFL);
   if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
-  int fd_fl = fcntl(fd, F_GETFD);
-  if (fd_fl < 0 || fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC) < 0) return -1;
   int one = 1;
 #ifdef SO_NOSIGPIPE
   // (a write to a connection closed an error, EPIPE, not a signal)
@@ -289,7 +330,7 @@ static int net_resolve(NetOp *o, V host, int64_t port, int passive, int numeric)
 
 // (a new socket of the address `ai`'s, ready: -1 with errno, or it)
 static int net_socket(struct addrinfo *ai) {
-  int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+  int fd = net_socket_made(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
   if (fd < 0) return -1;
   if (net_ready_fd(fd) < 0) {
     int e = errno;
@@ -364,7 +405,7 @@ static int net_took(NetOp *o, int32_t *res) {
 static int net_accept_step(HeffWait *w) {
   NetOp *o = (NetOp *)w;
   for (;;) {
-    int c = accept(w->fd, NULL, NULL);
+    int c = net_accept_made(w->fd);
     if (c >= 0) {
       if (net_ready_fd(c) < 0) {
         o->err = errno;
@@ -523,7 +564,7 @@ static int net_lookup(NetOp *o, V host, int64_t port, int passive) {
   snprintf(l->service, sizeof l->service, "%d", (int)port);
   l->passive = passive;
   l->refs = 2;
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, l->ends) < 0) {
+  if (net_pair_made(l->ends) < 0) {
     free(l->host);
     free(l);
     return -1;

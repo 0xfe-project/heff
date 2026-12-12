@@ -210,8 +210,13 @@ static V fs_failed(FsWhy *w, const FsPath *ps, int n) {
 // (a file's text, at `*out`)
 static int heff_read_file(const char *path, V *out, FsWhy *w) {
   errno = 0;
-  FILE *f = fopen(path, "rb");
-  if (!f) return fs_fail(w, path);
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+  FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
+  if (!f) {
+    int e = errno;
+    if (fd >= 0) close(fd);
+    return fs_fail2(w, path, NULL, e);
+  }
   // (a regular file read straight into the string, as long as it says)
   struct stat st;
   int64_t size =
@@ -224,8 +229,13 @@ static int heff_read_file(const char *path, V *out, FsWhy *w) {
 
 static int heff_write_file(const char *path, V s, FsWhy *w) {
   errno = 0;
-  FILE *f = fopen(path, "wb");
-  if (!f) return fs_fail(w, path);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0666);
+  FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+  if (!f) {
+    int e = errno;
+    if (fd >= 0) close(fd);
+    return fs_fail2(w, path, NULL, e);
+  }
   heff_put(f, s);
   return fclose(f) == 0 || fs_fail(w, path);
 }
@@ -1727,7 +1737,11 @@ static V heff_provider_filesystem(V p, V k) {
     int64_t i = INT_OF(heff_field(p, 0));
     if (i < 0 || i > 2) heff_fail("std.filesystem: no such standard stream");
     if (!fs_standard[i]) fs_standard[i] = fs_new((int)i, (int)i, heff_strdup(names[i]));
+#ifdef _WIN32
     int fd = dup((int)i);
+#else
+    int fd = fcntl((int)i, F_DUPFD_CLOEXEC, 0);
+#endif
     if (fd < 0) heff_fail("std.filesystem: a standard stream not duplicated");
     FsFile *s = fs_standard[i];
     // (what the stream is, as its own file found once: no `fstat` again)

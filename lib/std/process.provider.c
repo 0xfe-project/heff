@@ -603,19 +603,7 @@ static pthread_mutex_t heff_subs_mu = PTHREAD_MUTEX_INITIALIZER;
 #define HEFF_SUBS_LOCK() pthread_mutex_lock(&heff_subs_mu)
 #define HEFF_SUBS_UNLOCK() pthread_mutex_unlock(&heff_subs_mu)
 
-// (a descriptor not given to the commands run: those of another
-// command's pipes, run at once by another thread, would keep them open)
-static int heff_cloexec(int fd) {
-  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
-  return fd;
-}
-
-static int heff_pipe(int p[2]) {
-  if (pipe(p) != 0) return 0;
-  heff_cloexec(p[0]);
-  heff_cloexec(p[1]);
-  return 1;
-}
+static int heff_pipe(int p[2]) { return heff_pipe_cloexec(p) == 0; }
 
 static void heff_close(int *fd) {
   if (*fd >= 0) close(*fd);
@@ -736,12 +724,12 @@ static int heff_sub_exit_fd(HeffSub *s) {
   if (kq >= 0) {
     struct kevent ev;
     EV_SET(&ev, (uintptr_t)s->pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) s->exitfd = heff_cloexec(kq);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) s->exitfd = kq;
     else close(kq);
   }
 #elif defined(__linux__) && defined(SYS_pidfd_open)
   int fd = (int)syscall(SYS_pidfd_open, s->pid, 0);
-  if (fd >= 0) s->exitfd = heff_cloexec(fd);
+  if (fd >= 0) s->exitfd = fd;
 #endif
   return s->exitfd;
 }
@@ -851,12 +839,12 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   if (ok && v->out_mode != HEFF_OUT_INHERITED) ok = heff_pipe(po);
   if (ok && v->err_mode != HEFF_OUT_INHERITED) ok = heff_pipe(pe);
   if (ok && (v->in_mode == HEFF_IN_GIVEN || v->in_mode == HEFF_IN_PIPED)) ok = heff_pipe(pi);
-  else if (ok && v->in_mode == HEFF_IN_NONE) ok = (pi[0] = heff_cloexec(open("/dev/null", O_RDONLY))) >= 0;
+  else if (ok && v->in_mode == HEFF_IN_NONE) ok = (pi[0] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;
   pid_t pid = -1;
   if (ok) {
     fflush(stdout);
     fflush(stderr);
-    pid = fork();
+    pid = heff_fork();
     if (pid == 0) {
       // (the child: nothing but what is safe after a fork; why it failed
       // said, its errno and whether its directory's)

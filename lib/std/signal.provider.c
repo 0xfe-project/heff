@@ -105,9 +105,8 @@ static void *sg_run(void *a) {
 // made and the thread started; under the lock)
 static void sg_catch(unsigned want) {
   if (sg_pipe[0] < 0) {
-    if (pipe(sg_pipe) != 0) heff_fail("std.signal: the signals' pipe could not be made");
+    if (heff_pipe_cloexec(sg_pipe) != 0) heff_fail("std.signal: the signals' pipe could not be made");
     sg_pid = getpid();
-    for (int i = 0; i < 2; i++) fcntl(sg_pipe[i], F_SETFD, FD_CLOEXEC);
     fcntl(sg_pipe[1], F_SETFL, fcntl(sg_pipe[1], F_GETFL) | O_NONBLOCK);
     pthread_t t;
     pthread_attr_t at;
@@ -182,14 +181,11 @@ static V heff_provider_signals(V p, V k) {
       }
     SgWait *s = heff_alloc(sizeof *s);
     memset(s, 0, sizeof *s);
-    if (pipe(s->fds) != 0) {
+    if (heff_pipe_cloexec(s->fds) != 0) {
       pthread_mutex_unlock(&sg_mu);
       heff_fail("std.signal: a wait's pipe could not be made");
     }
-    for (int i = 0; i < 2; i++) {
-      fcntl(s->fds[i], F_SETFD, FD_CLOEXEC);
-      fcntl(s->fds[i], F_SETFL, fcntl(s->fds[i], F_GETFL) | O_NONBLOCK);
-    }
+    for (int i = 0; i < 2; i++) fcntl(s->fds[i], F_SETFL, fcntl(s->fds[i], F_GETFL) | O_NONBLOCK);
     s->want = want;
     s->w.fd = s->fds[0];
     s->w.events = POLLIN;

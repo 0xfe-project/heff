@@ -354,9 +354,9 @@ extern char **environ;
 static int heff_st_capture(char **as, Buf *bo, Buf *be, V f, int64_t *code) {
   int po[2], pe[2], pp[2] = { -1, -1 };
   *code = EINVAL;
-  if (pipe(po) != 0) { *code = errno; return 3; }
-  if (pipe(pe) != 0) { *code = errno; close(po[0]); close(po[1]); return 3; }
-  if (f && pipe(pp) != 0) { *code = errno; close(po[0]); close(po[1]); close(pe[0]); close(pe[1]); return 3; }
+  if (heff_pipe_cloexec(po) != 0) { *code = errno; return 3; }
+  if (heff_pipe_cloexec(pe) != 0) { *code = errno; close(po[0]); close(po[1]); return 3; }
+  if (f && heff_pipe_cloexec(pp) != 0) { *code = errno; close(po[0]); close(po[1]); close(pe[0]); close(pe[1]); return 3; }
   // (the environment, its ZIG_PROGRESS the pipe's end)
   int ne = 0;
   while (environ[ne]) ne++;
@@ -368,9 +368,9 @@ static int heff_st_capture(char **as, Buf *bo, Buf *be, V f, int64_t *code) {
   snprintf(zp, sizeof zp, "ZIG_PROGRESS=%d", pp[1]);
   if (f) env[k++] = zp;
   env[k] = NULL;
-  int null = open("/dev/null", O_RDONLY);
+  int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
   int closed[4] = { po[0], pe[0], null, pp[0] };
-  pid_t pid = heff_exec_in_dir(as, env, null, po[1], pe[1], closed, f ? 4 : 3);
+  pid_t pid = heff_exec_in_dir(as, env, null, po[1], pe[1], closed, f ? 4 : 3, f ? pp[1] : -1);
   int ok = pid > 0;
   if (!ok) *code = errno ? errno : ENOENT;
   if (null >= 0) close(null);
