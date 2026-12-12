@@ -180,10 +180,14 @@ requestOf peer [m, t, v] (Just hs) =
       }
 requestOf peer _ _ = Nothing
 
+breaksLine : String -> Bool
+breaksLine l = String.contains "\n" l || String.contains "\r" l
+
 headOfLines : Net.Address -> List String -> Maybe Server.Request
 headOfLines peer [] = Nothing
 headOfLines peer (l :: rest) =
-  requestOf peer (String.split " " l) (headerLines rest)
+  if List.any breaksLine (l :: rest) then Nothing
+  else requestOf peer (String.split " " l) (headerLines rest)
 
 -- | A request's head, its lines without the blank one after them: its
 -- | method, target, version and headers, its body to come; none where
@@ -207,9 +211,24 @@ sized most Nothing = Refuse 400
 sized most (Just n) =
   if n < 0 then Refuse 400 else if n > most then Refuse 413 else Length n
 
-lengthOf : Int -> Maybe String -> BodyIs
-lengthOf most Nothing = Length 0
-lengthOf most (Just s) = sized most (parseInt s)
+isDigits : String -> Bool
+isDigits s =
+  String.length s > 0
+  && Bytes.foldl
+    (\ok c -> ok && UInt8.toInt c >= 48 && UInt8.toInt c <= 57)
+    True
+    (Bytes.fromString s)
+
+lengthOf : Int -> List String -> BodyIs
+lengthOf most [] = Length 0
+lengthOf most [s] = if isDigits s then sized most (parseInt s) else Refuse 400
+lengthOf most _ = Refuse 400
+
+lengthsIn : List (String, String) -> List String
+lengthsIn hs =
+  hs
+  |> List.keepIf (\h -> HTTP.sameName (fst h) "Content-Length")
+  |> List.map snd
 
 isSome : {a : Type} -> Maybe a -> Bool
 isSome m = maybe False (\_ -> True) m
@@ -256,7 +275,7 @@ bodyOf most r =
   then Refuse (if String.startsWith "HTTP/" r.version then 505 else 400)
   else if isSome (Server.header "transfer-encoding" r)
   then chunkedOnly r (codingsOf (codings r.headers))
-  else lengthOf most (Server.header "content-length" r)
+  else lengthOf most (lengthsIn r.headers)
 
 -- | Whether the client waits for `100 Continue` before it sends its
 -- | body: an HTTP/1.1 request that says `Expect: 100-continue`.
@@ -576,6 +595,8 @@ wantedSaid (Right Ended) = "ended"
 -- | "abc, then GET"
 -- | >>> List.map (\(h : String) -> wantedSaid (requestIn { host = "::1", port = 1 } (Bytes.fromString ("POST / HTTP/1.1\r\n" ^ h ^ "\r\n\r\n")))) ["Transfer-Encoding: gzip", "Transfer-Encoding: gzip, chunked", "Transfer-Encoding: chunked\r\nContent-Length: 0", "Transfer-Encoding: chunked, chunked", "Transfer-Encoding: Chunked\r\nTransfer-Encoding: gzip"]
 -- | ["refused, 501", "refused, 501", "refused, 400", "refused, 400", "refused, 501"]
+-- | >>> List.map (\(h : String) -> wantedSaid (requestIn { host = "::1", port = 1 } (Bytes.fromString ("POST / HTTP/1.1\r\n" ^ h ^ "\r\n\r\nab")))) ["Content-Length: 2\r\nContent-Length: 2", "Content-Length: 2, 2", "Content-Length: -0", "Content-Length: +2", "Content-Length: 0x2", "Content-Length:", "X-A: 1\nContent-Length: 2", "X-A: 1\rContent-Length: 2", "Content-Length: 2"]
+-- | ["refused, 400", "refused, 400", "refused, 400", "refused, 400", "refused, 400", "refused, 400", "refused, 400", "refused, 400", "ab, then "]
 requestIn : {from : Int := 0}
           -> {most : Int := bodyMost}
           -> Net.Address
