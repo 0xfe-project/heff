@@ -40,7 +40,8 @@
 //                                   PORT IDLE, started and driven: N
 //                                   clients holding their connections
 //                                   open, asked twice each; `/slow`; a
-//                                   silent client; SIGTERM with a
+//                                   silent client; a body sent slowly;
+//                                   SIGTERM with a
 //                                   request in flight; says what each
 //                                   came to, and what the server said
 //   node test/peers.mjs streams PORT
@@ -403,7 +404,7 @@ if (mode === "head") {
 if (mode === "boc") {
   const bin = arg, idle = Number(process.argv[4]), n = Number(process.argv[5]);
   const [port] = await freePorts(1);
-  const server = spawn(bin, [String(port), String(idle)], { stdio: ["ignore", "pipe", "pipe"] });
+  const server = spawn(bin, [String(port), String(idle), "30000", "1000"], { stdio: ["ignore", "pipe", "pipe"] });
   let said = "", saidErr = "";
   server.stdout.setEncoding("utf8").on("data", (d) => { said += d; });
   server.stderr.setEncoding("utf8").on("data", (d) => { saidErr += d; });
@@ -476,6 +477,20 @@ if (mode === "boc") {
   await silent.ended;
   const idled = Date.now() - t1;
   console.log(`a silent client: ${idled >= idle - 50 && idled < idle + 1500 ? "closed in time" : `closed in ${idled} ms`}`);
+  // (a body of ten bytes sent one every 300 ms, slower in all than the
+  // server's 1000 ms for a body: answered `408` once its time is past)
+  const dragging = await reached(port);
+  dragging.setEncoding("latin1");
+  let dragged = "", draggedMs = null, dripped = 0;
+  const t3 = Date.now();
+  dragging.on("data", (d) => { if (draggedMs === null) draggedMs = Date.now() - t3; dragged += d; });
+  dragging.on("error", () => {});
+  const dragEnded = new Promise((ok) => dragging.on("close", ok));
+  dragging.write("POST /dragged HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n");
+  const drip = setInterval(() => { if (dripped < 10 && !dragging.destroyed) { dragging.write("x"); dripped += 1; } }, 300);
+  await dragEnded;
+  clearInterval(drip);
+  console.log(`a body sent slowly: ${dragged.split("\r\n")[0]}${draggedMs !== null && draggedMs >= 900 && draggedMs < 2500 ? ", in time" : `, after ${draggedMs} ms`}`);
   // (SIGTERM with a request in flight, and a connection kept open idle:
   // the request answered, the idle one closed, the server ended)
   const kept = await opened();

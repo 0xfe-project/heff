@@ -379,7 +379,11 @@
 -- `headerWithin` milliseconds for the whole head -- 30 seconds unless
 -- another is given, by name; 0 for no limit -- counted from the
 -- connection's accept, or from the response before it: past that, the
--- connection is closed, unanswered.  The time is std.time's monotonic
+-- connection is closed, unanswered.  A body read by the server, by its
+-- length or in chunks, is held to `bodyWithin` milliseconds for all of
+-- it, counted from its first read -- 60 seconds unless another is given;
+-- 0 for no limit -- and past that answered `408`.  A body `receiving`
+-- takes is the handler's to time.  The time is std.time's monotonic
 -- clock, so the server's world has `time`.  A head's end is looked for
 -- in each piece only as it is read, with the three bytes before it, and
 -- the head is parsed once, when all of it is read.
@@ -395,9 +399,9 @@
 -- above on a signal).  An accept that fails otherwise -- the program out
 -- of descriptors (`EMFILE`), its client gone before it was accepted -- is
 -- tried again a tenth of a second later, the connections open served
--- meanwhile.  No more than `connections` are open at once, where one is
--- given, by name (0, unless another is given, for no limit): one
--- accepted past that is closed at once.  Once the server stops, each
+-- meanwhile.  No more than `connections` are open at once -- 1024
+-- unless another is given, by name; 0 for no limit: one accepted past
+-- that is closed at once.  Once the server stops, each
 -- connection with no exchange -- waiting for a request -- is closed at
 -- once; a stream is ended (its
 -- last chunk), a socket closed (`1001`), each once what was sent on it
@@ -765,6 +769,7 @@ socketChannel c =
 type Serving (e : HFunctor) (err : Type) =
   { idle : Int
   , headerWithin : Int
+  , bodyWithin : Int
   , most : Int
   , heartbeat : Int
   , ping : Int
@@ -1127,6 +1132,11 @@ type Progress =
   , continued : Bool
   }
 
+-- (a time limit of `within` milliseconds from the next read's start; 0,
+-- none)
+withinOf : Int -> HeadBy
+withinOf within = if within == 0 then Whenever else Within within
+
 -- (a request of which nothing is read, its head to be read within
 -- `within` milliseconds of the next read's start; 0, at no time)
 begun : Int -> Progress
@@ -1135,9 +1145,14 @@ begun within =
   , got = 0
   , want = 1
   , part = InHead Bytes.empty
-  , by = if within == 0 then Whenever else Within within
+  , by = withinOf within
   , continued = False
   }
+
+-- (whether the head is what is read)
+inHead : Part -> Bool
+inHead (InHead tail) = True
+inHead _ = False
 
 -- (whether nothing of the request is read yet)
 unread : Part -> Int -> Bool
@@ -1170,8 +1185,8 @@ expectsOf (MoreChunks r ch) = Wire.expects r
 -- it, the head's blank line at `i`, as what the request still wants
 -- says: so many bytes in all, its body from `i + 4` on; or its body's
 -- chunks, which hold what is read of them)
-wanting : Progress -> Bytes -> Int -> Wire.Wanted -> Progress
-wanting pg buf i (MoreHead want) =
+wanting : Int -> Progress -> Bytes -> Int -> Wire.Wanted -> Progress
+wanting within pg buf i (MoreHead want) =
   { pg
   | parts = [buf]
   , got = Bytes.length buf
@@ -1179,16 +1194,22 @@ wanting pg buf i (MoreHead want) =
   , part = InHead Bytes.empty
   , by = Whenever
   }
-wanting pg buf i (MoreBody r want) =
+wanting within pg buf i (MoreBody r want) =
   { pg
   | parts = [buf]
   , got = Bytes.length buf
   , want = want
   , part = InBody r (i + 4)
-  , by = Whenever
+  , by = withinOf within
   }
-wanting pg buf i (MoreChunks r ch) =
-  { pg | parts = Nil, got = 0, want = 0, part = InChunks r ch, by = Whenever }
+wanting within pg buf i (MoreChunks r ch) =
+  { pg
+  | parts = Nil
+  , got = 0
+  , want = 0
+  , part = InChunks r ch
+  , by = withinOf within
+  }
 
 -- The acts
 --------------------------------------------------------------------------------
@@ -1220,7 +1241,7 @@ acceptedFrom l = do
 -- (what a read came to: its bytes -- none at the connection's end --
 -- and when the head is to be read by after it; or nothing, the read
 -- failed, or the head's time passed)
-data Arrived = Came HeadBy Bytes | Failed
+data Arrived = Came HeadBy Bytes | Failed | Late
 
 came : HeadBy -> Either Net.NetError Bytes -> Arrived
 came by (Right b) = Came by b
@@ -1231,9 +1252,21 @@ millisecondsNow : {e : HFunctor} -> {{clock : Time.time <: e}} -> Co e Int
 millisecondsNow =
   bind Time.monotonic (\d -> pure (Duration.totalNanoseconds d / 1000000))
 
+-- (what a read came to, the head or the body to be read by `until`: where
+-- it failed past then, late)
+cameBy : {e : HFunctor}
+       -> {{clock : Time.time <: e}}
+       -> Int
+       -> Either Net.NetError Bytes
+       -> Co e Arrived
+cameBy until (Right b) = pure (Came (By until) b)
+cameBy until (Left err) =
+  bind millisecondsNow (\now -> pure (if now >= until then Late else Failed))
+
 -- (a read, `now`, of `size` bytes at most, within `idle` milliseconds,
 -- and by `until`: where that has passed, none)
 readUntil : {e : HFunctor}
+          -> {{clock : Time.time <: e}}
           -> Int
           -> Int
           -> Int
@@ -1241,12 +1274,12 @@ readUntil : {e : HFunctor}
           -> Int
           -> Co e Arrived
 readUntil idle until now c size =
-  if now >= until then pure Failed
+  if now >= until then pure Late
   else bind
       (c.read
          (if idle > 0 && idle < until - now then idle else until - now)
          size)
-      (\r -> pure (came (By until) r))
+      (\r -> cameBy until r)
 
 -- (a read of `size` bytes at most, within `idle` milliseconds, and where
 -- a head is read by a time, by then: its time taken at this read's start
@@ -1874,6 +1907,11 @@ mutual
   readCame cn i pg Failed = do
     if i.closed then pure () else closer cn
     pure i
+  readCame cn i pg Late = do
+    if i.closed then pure ()
+    else if inHead pg.part then closer cn
+    else refusing cn 408
+    pure i
 
   -- (bytes `b` read, taken as far as they go, where the request is,
   -- `part`)
@@ -1979,7 +2017,7 @@ mutual
           cn.peer
           buf of
         Left wanted -> do
-          let more = wanting pg buf at wanted
+          let more = wanting cn.server.bodyWithin pg buf at wanted
           if expectsOf wanted && not pg.continued
           then do
             with o := cn.outbox do
@@ -2759,23 +2797,26 @@ failed r what = pure (Server.plain 500 "internal server error\n")
 -- | response before it.  A connection with more than `pending` bytes
 -- | sent and not yet written is closed.  A stream of events is sent a
 -- | comment after `heartbeat` milliseconds of silence; a socket, a
--- | ping after `ping`.  No more than `connections` are open at once,
--- | where it is not 0: one accepted past them is closed.  Give it a
+-- | ping after `ping`.  No more than `connections` (1024 where none is
+-- | given) are open at once, where it is not 0: one accepted past them
+-- | is closed.  Give it a
 -- | number below the program's limit of descriptors -- an accept that
 -- | fails for want of one is tried again, but the system may reset the
 -- | connection it would have had, and the program has none left for a
 -- | file or a request of its own.  A request whose body is longer than
 -- | `body` bytes (64 MiB, 64 * 1024 * 1024, where none is given) is
--- | refused `413`, by its `Content-Length` before any of it is read.  A
+-- | refused `413`, by its `Content-Length` before any of it is read; one
+-- | not all read within `bodyWithin` milliseconds of its first read (60
+-- | seconds where none is given) is answered `408`.  A
 -- | request `receiving` takes (`Receiving`) is handed over at its head,
 -- | its body a source pulled a piece at a time, of any length.  A
 -- | request its handler has had `answerWithin` milliseconds and not
 -- | answered is answered `503`, and its connection closed; the
 -- | connections still open `stopWithin` milliseconds after the listener
 -- | is closed are closed, whatever they wait for.  Neither is minded
--- | where it is 0, as it is unless given: a request waits for its answer,
--- | and the server for its requests, as long as they take.  Both are
--- | kept to within a quarter of a second.  The
+-- | where it is 0: `answerWithin` is 60 seconds unless given, and
+-- | `stopWithin` 0, the server waiting for its requests as long as they
+-- | take.  Both are kept to within a quarter of a second.  The
 -- | handler, of the server's world,
 -- | may throw an `err`: its request is answered by `thrown`'s response,
 -- | given the request and what was thrown, where it may be said, the
@@ -2788,12 +2829,13 @@ serve : {e : HFunctor}
       -> {rg : Type}
       -> {idle : Int := 30000}
       -> {headerWithin : Int := 30000}
+      -> {bodyWithin : Int := 60000}
       -> {pending : Int := 1048576}
       -> {heartbeat : Int := 15000}
       -> {ping : Int := 30000}
-      -> {connections : Int := 0}
+      -> {connections : Int := 1024}
       -> {body : Int := 67108864}
-      -> {answerWithin : Int := 0}
+      -> {answerWithin : Int := 60000}
       -> {stopWithin : Int := 0}
       -> (err : Type)
       -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
@@ -2819,6 +2861,7 @@ serve err l handle = do
   let sg : Serving e err =
     { idle = idle
     , headerWithin = headerWithin
+    , bodyWithin = bodyWithin
     , most = pending
     , heartbeat = heartbeat
     , ping = ping
@@ -2842,6 +2885,7 @@ servedOn : {e : HFunctor}
          -> {rg : Type}
          -> (idle : Int)
          -> (headerWithin : Int)
+         -> (bodyWithin : Int)
          -> (pending : Int)
          -> (heartbeat : Int)
          -> (ping : Int)
@@ -2865,10 +2909,11 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure hosts origins handle l = do
+servedOn idle headerWithin bodyWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure hosts origins handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
+      (bodyWithin := bodyWithin)
       (pending := pending)
       (heartbeat := heartbeat)
       (ping := ping)
@@ -2901,12 +2946,13 @@ servedOn idle headerWithin pending heartbeat ping connections body answerWithin 
 served : {e : HFunctor}
        -> {idle : Int := 30000}
        -> {headerWithin : Int := 30000}
+       -> {bodyWithin : Int := 60000}
        -> {pending : Int := 1048576}
        -> {heartbeat : Int := 15000}
        -> {ping : Int := 30000}
-       -> {connections : Int := 0}
+       -> {connections : Int := 1024}
        -> {body : Int := 67108864}
-       -> {answerWithin : Int := 0}
+       -> {answerWithin : Int := 60000}
        -> {stopWithin : Int := 0}
        -> (err : Type)
        -> {thrown : Maybe (Server.Request -> err -> Co e Server.Response) :=
@@ -2933,6 +2979,7 @@ served err address handle = do
       (servedOn
          idle
          headerWithin
+         bodyWithin
          pending
          heartbeat
          ping
