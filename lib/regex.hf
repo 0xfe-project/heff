@@ -22,6 +22,9 @@
 --   m -- as many as can be; each followed by `?`, as few;
 -- - `a|b`: either, the first preferred.
 --
+-- A pattern whose program, its repetitions written out, is longer than
+-- `programMost` steps is an error, `a pattern too large`.
+--
 -- Flags and named groups, `(?i)`, `(?P<name>...)`, and classes by
 -- name, `[[:alpha:]]`, `\pL`, are not read.  Positions are of bytes, as
 -- a string's are; a rune of a string that is not UTF-8 is U+FFFD, a
@@ -29,6 +32,7 @@
 
 module regex
   ( Regex
+  , programMost
   , compile
   , compileLevels
   , matches
@@ -468,18 +472,26 @@ emit (Repeat least most greedy x) at =
     else forked (from + 1) end
       :: (emit x (from + 1) ++ emitOptional (k - 1) (from + sizeOf x + 1) end)
 
+-- | The most steps a pattern's program may have, its repetitions
+-- | written out: 100,000.
+programMost : Int
+programMost = 100000
+
 -- | The pattern read, or what is wrong with it.
 -- | >>> List.map (\p -> either (\why -> why) (\r -> "read") (compile p)) ["a.c", "[a-", "x(y)", "*", "a**", "a(", "a)", "(?i)a", "a{2,1}", "\\q", "[\\D]"]
 -- | ["read", "a `[` with no `]`", "read", "a `*` with nothing before it to repeat", "a `*` after a repetition: repeat a group of it, `(?:...)`", "a `(` with no `)`", "a `)` with no `(`", "flags and named groups, `(?...)`, are not read", "a count backwards, `{n,m}` with m below n", "`\\q` is not read: escape only what is not a letter or a digit", "`\\D` in a class is not read"]
+-- | >>> List.map (\p -> either (\why -> why) (\r -> "read") (compile p)) ["a{1000}", "(a{1000}){99}b{799}", "(a{1000}){99}b{800}", "((a{1000}){1000}){1000}"]
+-- | ["read", "read", "a pattern too large", "a pattern too large"]
 compile : String -> Either String Regex
 compile p = case parse p of
   Left why -> Left why
   Right (node, groups) ->
-    Right
-      (MkRegex
-         (Array.fromList
-            (Keep 0 :: (emit node 1 ++ [Keep 1, Done])))
-         groups)
+    if sizeOf node + 3 > programMost then Left "a pattern too large"
+    else Right
+        (MkRegex
+           (Array.fromList
+              (Keep 0 :: (emit node 1 ++ [Keep 1, Done])))
+           groups)
 
 -- (the pattern cut at each `/` not escaped, nor in a class, nor in a
 -- group, as Go's `-run` cuts it)
@@ -540,9 +552,10 @@ holds NotAtWordBoundary s i = wordBefore s i == wordAt s i
 -- | (-1: none yet).
 type Thread = { step : Int, slots : Array Int }
 
--- | The threads of a place being gathered: which steps have one already,
--- | and the threads, the other way round (the first preferred last).
-type Gathered = { seen : Array Bool, threads : List Thread }
+-- | The threads of a place being gathered: which steps have one already
+-- | (those whose `seen` is `mark`), and the threads, the other way round
+-- | (the first preferred last).
+type Gathered = { seen : Array Int, mark : Int, threads : List Thread }
 
 -- (the threads a thread at `pc`, at the place `i`, comes to, taking no
 -- rune -- those that take one, or are done -- put after those gathered,
@@ -555,8 +568,8 @@ gather : Array Instruction
        -> Gathered
        -> Gathered
 gather prog s i pc slots g =
-  if fromMaybe True (Array.index pc g.seen) then g
-  else (let h : Gathered = { g | seen = Unsafe.set pc True g.seen }
+  if fromMaybe g.mark (Array.index pc g.seen) == g.mark then g
+  else (let h : Gathered = { g | seen = Unsafe.set pc g.mark g.seen }
         in case Array.index pc prog of
         Just (Jump t) -> gather prog s i t slots h
         Just (Fork a b) -> gather prog s i b slots (gather prog s i a slots h)
@@ -565,10 +578,12 @@ gather prog s i pc slots g =
           if holds a s i then gather prog s i (pc + 1) slots h else h
         _ -> { h | threads = { step = pc, slots = slots } :: h.threads })
 
--- (no thread at any step yet)
 noneGathered : Array Instruction -> Gathered
 noneGathered prog =
-  { seen = Array.replicate (Array.length prog) False, threads = Nil }
+  { seen = Array.replicate (Array.length prog) 0, mark = 1, threads = Nil }
+
+nextGathered : Gathered -> Gathered
+nextGathered g = { seen = g.seen, mark = g.mark + 1, threads = Nil }
 
 -- | What one place's threads come to: those of the next place, and the
 -- | slots of the match found, if one is.
@@ -610,13 +625,14 @@ runFrom : Array Instruction
         -> Int
         -> List Thread
         -> Maybe (Array Int)
+        -> Gathered
         -> Maybe (Array Int)
-runFrom prog fresh s i threads found =
+runFrom prog fresh s i threads found room =
   let atEnd : Bool = i >= String.length s
   in let c : Int = if atEnd then 0 - 1 else runeToInt (String.runeAt i s).rune
   in let j : Int = if atEnd then i else i + (String.runeAt i s).width
   in let st : Stepped =
-    stepThreads prog s j c threads { next = noneGathered prog, found = found }
+    stepThreads prog s j c threads { next = nextGathered room, found = found }
   in if atEnd then st.found
   else (let next : Gathered = case st.found of
           Nothing -> gather prog s j 0 fresh st.next
@@ -624,20 +640,15 @@ runFrom prog fresh s i threads found =
         in if List.null next.threads
         then (case st.found of
               Just m -> Just m
-              Nothing -> runFrom prog fresh s j Nil Nothing)
-        else runFrom prog fresh s j (List.reverse next.threads) st.found)
+              Nothing -> runFrom prog fresh s j Nil Nothing next)
+        else runFrom prog fresh s j (List.reverse next.threads) st.found next)
 
 -- (the slots of the leftmost match starting at `from` or after it)
 slotsFrom : Regex -> String -> Int -> Maybe (Array Int)
 slotsFrom (MkRegex prog groups) s from =
   let fresh : Array Int = Array.replicate (2 * groups + 2) (0 - 1)
-  in runFrom
-    prog
-    fresh
-    s
-    from
-    (List.reverse (gather prog s from 0 fresh (noneGathered prog)).threads)
-    Nothing
+  in let first : Gathered = gather prog s from 0 fresh (noneGathered prog)
+  in runFrom prog fresh s from (List.reverse first.threads) Nothing first
 
 -- (a slot's place)
 slotAt : Array Int -> Int -> Int
