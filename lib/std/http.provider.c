@@ -63,12 +63,16 @@ static int http_has(char **hs, int nh, const char *name) {
   return 0;
 }
 
+static int http_breaks_line(const char *s) {
+  return strpbrk(s, "\r\n") != NULL;
+}
+
 // (a header as curl takes it: `Name: value`, or `Name;` where the value
-// is empty; NULL where either has a NUL in it)
+// is empty; NULL where either has a NUL, CR or LF in it)
 static char *http_header_line(V name, V value) {
   char *n = heff_cstr(name), *v = heff_cstr(value);
   char *l = NULL;
-  if (n && v) {
+  if (n && v && !http_breaks_line(n) && !http_breaks_line(v)) {
     size_t a = strlen(n), b = strlen(v);
     l = heff_alloc(a + b + 3);
     if (b) snprintf(l, a + b + 3, "%s: %s", n, v);
@@ -97,7 +101,7 @@ static void http_req_free(HttpReq *q) {
 // (the request `rq`, a `Request` (its fields in its type's order: url,
 // method, headers, body, timeout, connectTimeout, follow, idle), as curl is to be given it,
 // its body where `rq` keeps it, so `rq` held while it is used: 0 where
-// a string of it has a NUL in it)
+// a string of it has a NUL in it, or a header or the method a CR or LF)
 static int http_req(V rq, HttpReq *q) {
   memset(q, 0, sizeof *q);
   V url = heff_rget_v(rq, 0), method = heff_rget_v(rq, 1), hl = heff_rget_v(rq, 2);
@@ -106,7 +110,7 @@ static int http_req(V rq, HttpReq *q) {
   int ok = 1;
   q->url = heff_cstr_text(url);
   q->method = heff_cstr(method);
-  if (!q->url || !q->method) ok = 0;
+  if (!q->url || !q->method || http_breaks_line(q->method)) ok = 0;
   int n = 0;
   for (V c = hl; heff_tag_of(c) == TAG_Cons; c = heff_field(c, 1)) n++;
   q->hs = heff_alloc(sizeof(char *) * (size_t)(n + 2));
