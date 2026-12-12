@@ -384,6 +384,13 @@
 -- in each piece only as it is read, with the three bytes before it, and
 -- the head is parsed once, when all of it is read.
 --
+-- Where `hosts` names any, by name, a request whose `Host` is none of
+-- them, its port aside, is answered `421` and not given to the handler:
+-- a page of another site that has a name of its own pointed at the
+-- server (DNS rebinding) is not served.  Where `origins` names any, a
+-- socket's handshake is refused `403` unless its `Origin` is one of them
+-- (`WebSocket.handshake`).
+--
 -- The server stops where its listener is closed (`Net.closeListener`, as
 -- above on a signal).  An accept that fails otherwise -- the program out
 -- of descriptors (`EMFILE`), its client gone before it was accepted -- is
@@ -773,6 +780,7 @@ type Serving (e : HFunctor) (err : Type) =
   , thrown : Server.Request -> err -> Co e Server.Response
   , receiving : Maybe (Receiving e err)
   , secure : Maybe (Securing e)
+  , origins : List String
   }
 
 type Connection (e : HFunctor) (rg : Type) (err : Type) =
@@ -2163,7 +2171,14 @@ mutual
        || Wire.connectionSays "close" h.headers)
       (x, o)
   answerOf cn ex r rest (Upgraded s) p =
-    upgraded cn ex r rest s (WebSocket.handshake r) p
+    upgraded
+      cn
+      ex
+      r
+      rest
+      s
+      (WebSocket.handshake (origins := cn.server.origins) r)
+      p
 
   -- (a stream, `chunked` whether in chunks, `close` whether its
   -- connection is closed after it: its head; to a `HEAD`, or of a status
@@ -2679,6 +2694,48 @@ accepting sg l = do
           sv := { sv | stopped = Just now }
           stoppedAll (OrdMap.toList sv.open)
 
+hostOf : String -> String
+hostOf h =
+  if String.startsWith "[" h
+  then maybe h (\i -> String.slice 0 (i + 1) h) (String.indexOf "]" 0 h)
+  else maybe h (\i -> String.slice 0 i h) (String.indexOf ":" 0 h)
+
+-- | Whether a request's `Host` is one of `hosts`, its port aside, its
+-- | case not minded; any, where `hosts` names none.
+-- | >>> List.map (\t -> maybe False (hostAllowed ["example.com", "[::1]"]) (Wire.parseHead { host = "::1", port = 1 } ("GET / HTTP/1.1" ^ t))) ["\r\nHost: example.com", "\r\nHost: EXAMPLE.com:8080", "\r\nHost: [::1]:80", "\r\nHost: evil.example", "\r\nHost: example.com.evil.example", ""]
+-- | [True, True, True, False, False, False]
+-- | >>> maybe False (hostAllowed Nil) (Wire.parseHead { host = "::1", port = 1 } "GET / HTTP/1.1\r\nHost: anything")
+-- | True
+hostAllowed : List String -> Server.Request -> Bool
+hostAllowed [] r = True
+hostAllowed hosts r =
+  maybe
+    False
+    (\h ->
+       List.any (\a -> HTTP.sameName a h || HTTP.sameName a (hostOf h)) hosts)
+    (Server.header "host" r)
+
+hosted : {e : HFunctor}
+       -> {err : Type}
+       -> {{bc : BOC.boc <: e}}
+       -> List String
+       -> (Server.Request -> Responder e err -> Co (exception err <+> e) Unit)
+       -> Server.Request
+       -> Responder e err
+       -> Co (exception err <+> e) Unit
+hosted hosts handle r respond =
+  if hostAllowed hosts r then handle r respond
+  else respond (Whole (Server.plain 421 "no such host here\n"))
+
+receivedFrom : {e : HFunctor}
+             -> {err : Type}
+             -> List String
+             -> Maybe (Receiving e err)
+             -> Maybe (Receiving e err)
+receivedFrom hosts Nothing = Nothing
+receivedFrom hosts (Just rc) =
+  Just (\r -> if hostAllowed hosts r then rc r else Nothing)
+
 -- | What a request whose handler threw is answered, where `serve` is
 -- | given nothing else: `500`, nothing of what was thrown said.
 failed : {e : HFunctor}
@@ -2743,6 +2800,8 @@ serve : {e : HFunctor}
       Nothing}
       -> {receiving : Maybe (Receiving e err) := Nothing}
       -> {secure : Maybe (Securing e) := Nothing}
+      -> {hosts : List String := Nil}
+      -> {origins : List String := Nil}
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
       -> {{clock : Time.time <: e}}
@@ -2768,10 +2827,11 @@ serve err l handle = do
     , answerWithin = answerWithin
     , stopWithin = stopWithin
     , served = served
-    , handler = handle
+    , handler = hosted hosts handle
     , thrown = fromMaybe failed thrown
-    , receiving = receiving
+    , receiving = receivedFrom hosts receiving
     , secure = secure
+    , origins = origins
     }
   if answerWithin > 0 || stopWithin > 0 then watching sg else pure ()
   accepting sg l
@@ -2793,6 +2853,8 @@ servedOn : {e : HFunctor}
          -> (thrown : Maybe (Server.Request -> err -> Co e Server.Response))
          -> (receiving : Maybe (Receiving e err))
          -> (secure : Maybe (Securing e))
+         -> (hosts : List String)
+         -> (origins : List String)
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
          -> {{clock : Time.time <: e}}
@@ -2803,7 +2865,7 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure handle l = do
+servedOn idle headerWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure hosts origins handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
@@ -2818,6 +2880,8 @@ servedOn idle headerWithin pending heartbeat ping connections body answerWithin 
       (thrown := thrown)
       (receiving := receiving)
       (secure := secure)
+      (hosts := hosts)
+      (origins := origins)
       l
       handle
   with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
@@ -2849,6 +2913,8 @@ served : {e : HFunctor}
        Nothing}
        -> {receiving : Maybe (Receiving e err) := Nothing}
        -> {secure : Maybe (Securing e) := Nothing}
+       -> {hosts : List String := Nil}
+       -> {origins : List String := Nil}
        -> {{bc : BOC.boc <: e}}
        -> {{nt : Net.net <: e}}
        -> {{clock : Time.time <: e}}
@@ -2878,5 +2944,7 @@ served err address handle = do
          thrown
          receiving
          secure
+         hosts
+         origins
          handle)
   pure (either Left (\at -> at) listened)

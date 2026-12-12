@@ -308,7 +308,7 @@ const apps = {
     }
     // (a call of another build of the API: refused, and why)
     const frame = Buffer.from([0x68, 0x77, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    const answer = Buffer.from(await fetch(`${base}/api`, { method: "POST", body: frame }).then((r) => r.arrayBuffer()));
+    const answer = Buffer.from(await fetch(`${base}/api`, { method: "POST", headers: { "Content-Type": "application/x-heff-wire" }, body: frame }).then((r) => r.arrayBuffer()));
     said("another build", `${answer.subarray(0, 2).toString("latin1")} ${answer[2]} ${answer[3]} ${answer[9]}`);
     said("why", /^the server's API is notes #[0-9a-f]{8}, the call's #00000000$/.test(answer.subarray(15).toString("latin1")));
     // (the server gone: a call comes to no answer, and the page says so)

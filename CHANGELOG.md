@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- std.http.bocserver: `serve` and `served` take `hosts`: where it names any, a request of another `Host` is answered `421`, not handled; and `origins`, passed to `WebSocket.handshake (origins := ...)`, which refuses a handshake of another `Origin` `403`. std.remote's `respond` answers `415` to a `POST` that is not `application/x-heff-wire`, as a page of another site may send one without asking.
 - Breaking: std.reference exports `Reference` without `MkReference`: a cell is had only of `newReference`, and C's provider fails a read or write of one it did not make. `modifyReference r f` changes a cell by `f` as one step, no other thread's write between.
 - std.url: `parse` gives `Nothing` for an authority with a backslash or a space in it, `http://evil.com\@good.com/`, which other readers of URLs take for another host.
 - std.http.wire refuses a request, `400`, whose head has a CR or LF that does not end a line, more than one `Content-Length`, or one that is not all digits (`-0`, `+1`, `2, 2`).
