@@ -43,6 +43,9 @@ typedef struct HeffCustody {
   HeffDueQ *q;
   int64_t pins;
   int shut, contains, gone;
+  HeffWait *waits;
+  int64_t until;
+  int cut;
 } HeffCustody;
 
 // (what a shutdown takes out to run: a `stop`, and whose it was)
@@ -148,8 +151,16 @@ static void heff_custody_end(Fgn *g, char **why) {
 // (`c` and those under it shut down: their things ended, why the first
 // that failed did at `*why`, and what they were given taken out to run,
 // each pinned to its custodian; the lock held)
-static void heff_custody_taken(HeffCustody *c, HeffStop **out, int64_t *n, int64_t *cap, char **why) {
+static void heff_custody_taken(HeffCustody *c, HeffStop **out, int64_t *n, int64_t *cap, char **why, int err) {
   c->shut = 1;
+  if (!c->cut) c->cut = err;
+  for (HeffWait *w = c->waits, *next; w; w = next) {
+    next = w->cnext;
+    w->cprev = w->cnext = NULL;
+    w->held = 0;
+    heff_wait_cut(w, c->cut);
+  }
+  c->waits = NULL;
   for (int64_t i = 0; i < c->nt; i++) heff_custody_end(c->things[i], why);
   for (int64_t i = 0; i < c->n; i++) {
     HeffStop s = { c->stops[i], c };
@@ -157,7 +168,7 @@ static void heff_custody_taken(HeffCustody *c, HeffStop **out, int64_t *n, int64
     heff_custody_put(out, n, cap, sizeof s, &s);
   }
   c->n = 0;
-  for (int64_t i = 0; i < c->nk; i++) heff_custody_taken(heff_foreign_ptr(c->kids[i]), out, n, cap, why);
+  for (int64_t i = 0; i < c->nk; i++) heff_custody_taken(heff_foreign_ptr(c->kids[i]), out, n, cap, why, err);
 }
 
 // (a failure said where it stops: at a custodian that contains it, the
@@ -183,7 +194,7 @@ static void heff_custody_failed(HeffCustody *c, const char *why) {
     int64_t n = 0, cap = 0;
     char *more = NULL;
     HEFF_CUSTODY_LOCK();
-    heff_custody_taken(c, &stops, &n, &cap, &more);
+    heff_custody_taken(c, &stops, &n, &cap, &more, ECANCELED);
     int contains = c->contains;
     HeffCustody *up = c->parent;
     if (up && !contains) up->pins++;
@@ -198,6 +209,21 @@ static void heff_custody_failed(HeffCustody *c, const char *why) {
       return;
     }
     c = up;
+  }
+}
+
+static void heff_custody_closed_by(HeffCustody *c, int err) {
+  HeffStop *stops = NULL;
+  int64_t n = 0, cap = 0;
+  char *why = NULL;
+  HEFF_CUSTODY_LOCK();
+  heff_custody_taken(c, &stops, &n, &cap, &why, err);
+  HEFF_CUSTODY_UNLOCK();
+  for (int64_t i = 0; i < n; i++) heff_due_put(stops[i].of->q, stops[i].stop, stops[i].of);
+  free(stops);
+  if (why) {
+    heff_custody_failed(c, why);
+    free(why);
   }
 }
 

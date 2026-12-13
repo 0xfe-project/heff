@@ -6893,6 +6893,7 @@ HEFF_FN const char *heff_errno_name(int e) {
   HEFF_E(ENAMETOOLONG) HEFF_E(ENFILE) HEFF_E(ENODEV) HEFF_E(ENOENT) HEFF_E(ENOMEM)
   HEFF_E(ENOSPC) HEFF_E(ENOSYS) HEFF_E(ENOTDIR) HEFF_E(ENOTEMPTY) HEFF_E(ENXIO)
   HEFF_E(EPERM) HEFF_E(EPIPE) HEFF_E(EROFS) HEFF_E(ESPIPE) HEFF_E(EXDEV)
+  HEFF_E(ETIMEDOUT) HEFF_E(ECANCELED)
 #ifdef ELOOP
   HEFF_E(ELOOP)
 #endif
@@ -7345,7 +7346,38 @@ struct HeffWait {
                                  //  this thread's)
   size_t heapat, readyat;        // (where it is in the deadlines' heap,
                                  //  and among the done; 1 on, 0 nowhere)
+  V custody;
+  HeffWait *cprev, *cnext;
+  int held;
+  struct HeffCutQ *cq;
+  HeffWait *qprev, *qnext;
+  int queued;
+  int wakefd;
+  int cut;
+  int64_t asked;
 };
+
+typedef struct HeffCutQ {
+  HeffWait *first;
+  int pipe[2];
+  int piped;
+#ifdef HEFF_THREADS
+  pthread_mutex_t mu;
+#endif
+} HeffCutQ;
+
+#ifdef HEFF_THREADS
+#define HEFF_CUTQ_LOCK(q) pthread_mutex_lock(&(q)->mu)
+#define HEFF_CUTQ_UNLOCK(q) pthread_mutex_unlock(&(q)->mu)
+#else
+#define HEFF_CUTQ_LOCK(q) ((void)0)
+#define HEFF_CUTQ_UNLOCK(q) ((void)0)
+#endif
+
+HEFF_VAR(HEFF_TLS HeffCutQ *heff_cutq);
+HEFF_VAR(int (*heff_wait_custodied)(HeffWait *w));
+HEFF_VAR(void (*heff_wait_uncustodied)(HeffWait *w));
+HEFF_VAR(int (*heff_wait_overdue)(HeffWait *w));
 
 #ifndef _WIN32
 typedef struct HeffSource HeffSource;
@@ -8312,6 +8344,7 @@ HEFF_FN void heff_wait_unlink(HeffWait *w) {
 #ifdef HEFF_EVQ
   heff_evq_delete(w);
 #endif
+  if (w->custody) heff_wait_uncustodied(w);
   heff_group_pending(w->group, -1);
 }
 
@@ -8322,7 +8355,8 @@ HEFF_FN void heff_wait_done(HeffWait *w) { heff_wait_finish(w); }
 // taken out now, so that the kernel lets go of the descriptor as it is
 // closed, not at the next turn's call)
 static inline void heff_wait_closed(HeffWait *w) {
-  w->err = EBADF;
+  int cut = __atomic_load_n(&w->cut, __ATOMIC_ACQUIRE);
+  w->err = cut ? cut : EBADF;
   heff_wait_finish(w);
 #ifdef HEFF_URING
   if (heff_ring_on && (w->kway == 1 || w->kway == 2)) heff_evq_delete(w);
@@ -8360,6 +8394,87 @@ HEFF_FN int heff_fd_waits_found_closed(int fd, int64_t before) {
       some = 1;
     }
   return some;
+}
+
+HEFF_FN void heff_wait_cuttable(HeffWait *w) {
+  HeffCutQ *q = heff_cutq;
+  if (!q) {
+    q = heff_alloc(sizeof *q);
+    memset(q, 0, sizeof *q);
+#ifdef HEFF_THREADS
+    pthread_mutex_init(&q->mu, NULL);
+#endif
+    heff_cutq = q;
+  }
+  w->cq = q;
+  w->queued = 0;
+  w->qprev = w->qnext = NULL;
+  w->wakefd = -1;
+#ifndef _WIN32
+  if (heff_group) w->wakefd = heff_wake_made ? heff_wake_fds[1] : -1;
+  else {
+    if (!q->piped) {
+      if (heff_pipe_cloexec(q->pipe) != 0) heff_fail("the reactor's pipe could not be made");
+      for (int i = 0; i < 2; i++) fcntl(q->pipe[i], F_SETFL, fcntl(q->pipe[i], F_GETFL) | O_NONBLOCK);
+      q->piped = 1;
+    }
+    w->wakefd = q->pipe[1];
+  }
+#endif
+}
+
+HEFF_FN void heff_wait_cut(HeffWait *w, int err) {
+  HeffCutQ *q = w->cq;
+  HEFF_CUTQ_LOCK(q);
+  __atomic_store_n(&w->cut, err, __ATOMIC_RELEASE);
+  if (!w->queued) {
+    w->queued = 1;
+    w->qprev = NULL;
+    w->qnext = q->first;
+    if (q->first) q->first->qprev = w;
+    __atomic_store_n(&q->first, w, __ATOMIC_RELEASE);
+  }
+  HEFF_CUTQ_UNLOCK(q);
+#ifndef _WIN32
+  if (w->wakefd >= 0) {
+    char b = 1;
+    ssize_t r = write(w->wakefd, &b, 1);
+    (void)r;
+  }
+#endif
+}
+
+HEFF_FN void heff_wait_cutq_out(HeffWait *w) {
+  HeffCutQ *q = w->cq;
+  if (!q) return;
+  HEFF_CUTQ_LOCK(q);
+  if (w->queued) {
+    if (w->qprev) w->qprev->qnext = w->qnext;
+    else q->first = w->qnext;
+    if (w->qnext) w->qnext->qprev = w->qprev;
+    w->qprev = w->qnext = NULL;
+    w->queued = 0;
+  }
+  HEFF_CUTQ_UNLOCK(q);
+}
+
+HEFF_FN void heff_waits_cut_taken(void) {
+  HeffCutQ *q = heff_cutq;
+  if (!q || !__atomic_load_n(&q->first, __ATOMIC_ACQUIRE)) return;
+  HEFF_CUTQ_LOCK(q);
+  HeffWait *w = q->first;
+  q->first = NULL;
+  for (HeffWait *i = w; i; i = i->qnext) i->queued = 0;
+  HEFF_CUTQ_UNLOCK(q);
+  while (w) {
+    HeffWait *next = w->qnext;
+    w->qnext = w->qprev = NULL;
+    if (w->linked && !w->done) {
+      w->err = __atomic_load_n(&w->cut, __ATOMIC_ACQUIRE);
+      heff_wait_finish(w);
+    }
+    w = next;
+  }
 }
 
 // (and, in a ring, the polls taken out given to the kernel at once)
@@ -8446,44 +8561,70 @@ HEFF_FN void heff_reactor_source(HeffSource *s) {
 // (the operation of the wait `w` -- its first step taken, not done --
 // waited for here, or, in a group, pending: see above)
 HEFF_FN V heff_outside(HeffWait *w, V f, V k) {
+  w->custody = 0;
+  w->cut = 0;
+  w->asked = w->until;
+  int cut = heff_wait_custodied ? heff_wait_custodied(w) : 0;
   if (heff_group) {
     w->f = f;
     w->k = k;
     w->group = heff_group;
     w->done = 0;
     heff_wait_link(w);
+    if (cut) {
+      w->err = cut;
+      heff_wait_finish(w);
+    }
     return HEFF_PENDING;
   }
+  if (cut) w->err = cut;
 #ifndef _WIN32
-  for (;;) {
-    if (w->fd < 0 && !w->until) heff_fail("an outside operation waits for no descriptor, and no scheduler is there to wait for it");
+  for (; !cut;) {
+    if (w->fd < 0 && !w->until && !w->custody) heff_fail("an outside operation waits for no descriptor, and no scheduler is there to wait for it");
     int ms = -1;
     if (w->until) {
       int64_t left = w->until - heff_now_ms();
       ms = left <= 0 ? 0 : left > INT_MAX ? INT_MAX : (int)left;
     }
-    struct pollfd p = { w->fd, w->events, 0 };
-    int r = poll(&p, w->fd >= 0 ? 1 : 0, ms);
+    struct pollfd p[2];
+    nfds_t n = 0;
+    if (w->fd >= 0) p[n++] = (struct pollfd){ w->fd, w->events, 0 };
+    if (w->custody) p[n++] = (struct pollfd){ w->cq->pipe[0], POLLIN, 0 };
+    int r = poll(p, n, ms);
     if (r < 0) {
       if (errno == EINTR) continue;
       w->err = errno;
       break;
     }
-    if (r == 0) {
+    if (w->custody && p[n - 1].revents) {
+      char b[64];
+      while (read(w->cq->pipe[0], b, sizeof b) > 0) {}
+    }
+    int c = __atomic_load_n(&w->cut, __ATOMIC_ACQUIRE);
+    if (c) {
+      w->err = c;
+      break;
+    }
+    if (r == 0 || (w->fd < 0 && w->until && heff_now_ms() >= w->until)) {
       if (w->until && heff_now_ms() >= w->until) {
+        if (w->custody && !heff_wait_overdue(w)) {
+          w->until = w->asked;
+          continue;
+        }
         w->err = ETIMEDOUT;
         break;
       }
       continue;
     }
-    if (w->step(w) == HEFF_STEP_DONE) break;
+    if (w->fd >= 0 && p[0].revents && w->step(w) == HEFF_STEP_DONE) break;
   }
 #else
-  if (w->fd < 0 && w->until) {
+  if (!cut && w->fd < 0 && w->until) {
     int64_t left = w->until - heff_now_ms();
     if (left > 0) Sleep((DWORD)left);
   }
 #endif
+  if (w->custody) heff_wait_uncustodied(w);
   V x = heff_answer(f, w->answer(w));
   return heff_tail(k, 1, &x);
 }
@@ -8768,6 +8909,11 @@ HEFF_FN void heff_reactor_expire(void) {
     HeffWait *w = heff_dues[0];
     heff_heap_remove(w);
     if (!w->done) {
+      if (w->custody && !heff_wait_overdue(w)) {
+        w->until = w->asked;
+        if (w->until) heff_heap_add(w);
+        continue;
+      }
       if (!w->err) w->err = ETIMEDOUT;
       heff_wait_finish(w);
     }
@@ -8900,6 +9046,7 @@ HEFF_FN void heff_reactor_turn(int wait) {
   size_t n = 0;
   int ms = wait ? -1 : 0;
   if (heff_reactor_closed_elsewhere()) ms = 0;
+  heff_waits_cut_taken();
   ms = heff_turn_ms(ms);
   // (the waits polled here: where there is an event queue, those counted
   // alone, none mostly, so the pending not looked at)
@@ -8984,15 +9131,18 @@ HEFF_FN void heff_reactor_turn(int wait) {
   heff_jobs_collect();
   for (HeffSource *s = heff_sources; s; s = s->next) s->ready(heff_polled + s->at, s->n);
   heff_reactor_expire();
+  heff_waits_cut_taken();
   heff_reactor_wake();
 }
 #else
 // (no descriptor is polled: the deadlines alone are waited for)
 HEFF_FN void heff_reactor_turn(int wait) {
+  heff_waits_cut_taken();
   int ms = heff_turn_ms(wait ? -1 : 0);
   if (ms < 0) heff_fail("the reactor waits, with nothing to wait for");
   if (ms > 0) Sleep((DWORD)ms);
   heff_reactor_expire();
+  heff_waits_cut_taken();
   heff_reactor_wake();
 }
 #endif

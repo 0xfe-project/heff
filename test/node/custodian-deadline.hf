@@ -1,0 +1,243 @@
+-- A custodian's waits: an outside operation waiting while a custodian
+-- is current is in its custody, and its shutdown, or its time passing,
+-- ends the wait with an error the operation answers.  By C alone.
+--
+--   main
+--            on the program's own thread, with no scheduler: a read
+--            past its deadline, `ETIMEDOUT`, the `with` `Nothing`, the
+--            connection going on after it; a body in time, `Just`; a
+--            sleep cut short; a deadline within a longer one; what a
+--            deadline was given run at its time; a connection in its
+--            custody ended; a read cut by a shutdown from a behaviour,
+--            `ECANCELED`.  Then the same in acts boc's behaviours
+--            await, in a worker's reactor.
+
+module test.node.custodian-deadline
+
+import boc as BOC
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import std.duration as Duration
+import std.io
+import std.net as Net
+import std.time
+import resource
+
+here : Int -> Net.Address
+here port = { host = "127.0.0.1", port = port }
+
+showRead : Either Net.NetError Bytes -> String
+showRead (Left err) = err.name
+showRead (Right b) = debug b
+
+showMaybe : {a : Type} -> {{sh : Show a}} -> Maybe a -> String
+showMaybe Nothing = "Nothing"
+showMaybe (Just x) = "Just " ^ show x
+
+showMaybeRead : Maybe (Either Net.NetError Bytes) -> String
+showMaybeRead Nothing = "Nothing"
+showMaybeRead (Just r) = "Just " ^ showRead r
+
+must : {a : Type} -> Either Net.NetError a -> a
+must (Right x) = x
+must (Left err) = abandon
+
+say : {e : HFunctor} -> {{io : stdio <: e}} -> String -> Co e Unit
+say s = do
+  print s
+  flush
+
+millis : {e : HFunctor} -> {{tm : time <: e}} -> Co e Int
+millis = do
+  d <- monotonic
+  pure (Duration.toMilliseconds d)
+
+shortly : Int -> String
+shortly ms = if ms < 2000 then "cut short" else "not cut short"
+
+stopper : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{io : stdio <: e}}
+        -> {{tm : time <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> Custodian.Custodian
+        -> Co e Unit
+stopper k = do
+  cell <- BOC.newCown 0
+  with x := cell do
+    sleep (Duration.milliseconds 100)
+    _ <- Custodian.shutdown k
+    pure ()
+
+readPastTime : {e : HFunctor}
+             -> {s : Type}
+             -> {{io : stdio <: e}}
+             -> {{nt : Net.net <: e}}
+             -> {{cu : Custodian.custodian <: e}}
+             -> With s Net.TcpStream
+             -> Co e String
+readPastTime c = do
+  r <-
+    with k := Custodian.until (Duration.milliseconds 100) do
+      got <- Net.read c 100
+      pure (showRead got)
+  pure (showMaybe r)
+
+sleepPastTime : {e : HFunctor}
+              -> {{tm : time <: e}}
+              -> {{cu : Custodian.custodian <: e}}
+              -> Co e String
+sleepPastTime = do
+  t0 <- millis
+  r <-
+    with k := Custodian.until (Duration.milliseconds 50) do
+      sleep (Duration.seconds 10)
+      pure "slept"
+  t1 <- millis
+  pure (showMaybe r ^ ", " ^ shortly (t1 - t0))
+
+onConnection : {e : HFunctor}
+             -> {s1 s2 : Type}
+             -> {{bc : BOC.boc <: e}}
+             -> {{io : stdio <: e}}
+             -> {{nt : Net.net <: e}}
+             -> {{tm : time <: e}}
+             -> {{ex : exception Net.NetError <: e}}
+             -> {{cu : Custodian.custodian <: e}}
+             -> With s1 Net.TcpListener
+             -> Int
+             -> With s2 Net.TcpStream
+             -> Co e Unit
+onConnection l port c = do
+  with Net.accept l as s do
+    r <-
+      with k := Custodian.until (Duration.milliseconds 100) do
+        got <- Net.read c 100
+        say ("a read past its time: " ^ showRead got)
+        pure got
+    say ("its with: " ^ showMaybeRead r)
+    _ <- Net.write s (Bytes.fromString "late")
+    after <- Net.read c 100
+    say ("the connection goes on: " ^ showRead after)
+    inTime <-
+      with k := Custodian.until (Duration.seconds 10) do
+        pure 3
+    say ("in time: " ^ showMaybe inTime)
+    slept <- sleepPastTime
+    say ("a sleep past its time: " ^ slept)
+    t0 <- millis
+    outer <-
+      with o := Custodian.until (Duration.milliseconds 50) do
+        inner <-
+          with i := Custodian.until (Duration.seconds 10) do
+            sleep (Duration.seconds 10)
+            pure 1
+        say ("the inner, the later: " ^ showMaybe inner)
+        pure 2
+    t1 <- millis
+    say
+        ("the outer, the earlier: "
+         ^ showMaybe outer
+         ^ ", "
+         ^ shortly (t1 - t0))
+    given <-
+      with k := Custodian.until (Duration.milliseconds 50) do
+        _ <- Custodian.manage k (say "given, run at its time")
+        sleep (Duration.seconds 10)
+        pure 4
+    say ("and then: " ^ showMaybe given)
+    owned <-
+      with k := Custodian.until (Duration.milliseconds 100) do
+        with Net.withConnection (here port) as c2 do
+          with Net.accept l as s2 do
+            got <- Net.read c2 100
+            say ("its own connection read: " ^ showRead got)
+            gone <- Net.read s2 100
+            say ("its own accepted end, closed: " ^ showRead gone)
+            pure 5
+    say ("with its own: " ^ showMaybe owned)
+    with k := Custodian.custody do
+      stopper k
+      got <- Net.read c 100
+      say ("a read cut by a shutdown: " ^ showRead got)
+
+pairRead : {e : HFunctor}
+         -> {s : Type}
+         -> {{io : stdio <: e}}
+         -> {{nt : Net.net <: e}}
+         -> {{ex : exception Net.NetError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> With s Net.TcpListener
+         -> Int
+         -> Co e String
+pairRead l port = do
+  with Net.withConnection (here port) as c do
+    with Net.accept l as s do
+      readPastTime c
+
+pairCut : {e : HFunctor}
+        -> {s : Type}
+        -> {{bc : BOC.boc <: e}}
+        -> {{nt : Net.net <: e}}
+        -> {{tm : time <: e}}
+        -> {{io : stdio <: e}}
+        -> {{ex : exception Net.NetError <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> With s Net.TcpListener
+        -> Int
+        -> Co e String
+pairCut l port = do
+  with Net.withConnection (here port) as c do
+    with Net.accept l as s do
+      with k := Custodian.custody do
+        stopper k
+        got <- Net.read c 100
+        pure (showRead got)
+
+inActs : {e : HFunctor}
+       -> {s : Type}
+       -> {{bc : BOC.boc <: e}}
+       -> {{io : stdio <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{tm : time <: e}}
+       -> {{ex : exception Net.NetError <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> With s Net.TcpListener
+       -> Int
+       -> Co e Unit
+inActs l port = do
+  with r := BOC.await (pairRead l port) do
+    say ("in an act, a read past its time: " ^ r)
+    with t := BOC.await sleepPastTime do
+      say ("in an act, a sleep past its time: " ^ t)
+      with u := BOC.await (pairCut l port) do
+        say ("in an act, a read cut by a shutdown: " ^ u)
+
+onListener : {e : HFunctor}
+           -> {s : Type}
+           -> {{bc : BOC.boc <: e}}
+           -> {{io : stdio <: e}}
+           -> {{nt : Net.net <: e}}
+           -> {{tm : time <: e}}
+           -> {{ex : exception Net.NetError <: e}}
+           -> {{cu : Custodian.custodian <: e}}
+           -> With s Net.TcpListener
+           -> Co e Unit
+onListener l = do
+  at <- Net.local l
+  let port = (must at).port
+  with Net.withConnection (here port) as c do
+    onConnection l port c
+  inActs l port
+
+main : Co
+       (BOC.boc <+> Custodian.custodian <+> stdio <+> Net.net <+> time)
+       Unit
+main = do
+  r <- attempt Net.NetError (Net.withListener (here 0) 8 onListener)
+  case r of
+    Left err -> print ("thrown: " ^ show err)
+    Right (Left err) -> print ("not listening: " ^ show err)
+    Right (Right u) -> pure ()

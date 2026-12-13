@@ -8,10 +8,76 @@
 
 // (the runtime's part told what this provider does with a thing let go
 // of, as the first custodian is made)
+static V heff_custody_current(void);
+
+static int heff_custody_wait_in(HeffWait *w) {
+  V cv = heff_custody_current();
+  if (!cv) return 0;
+  HeffCustody *c = heff_foreign_ptr(cv);
+  heff_wait_cuttable(w);
+  int64_t due = 0;
+  HEFF_CUSTODY_LOCK();
+  if (c->shut) {
+    int e = c->cut ? c->cut : ECANCELED;
+    HEFF_CUSTODY_UNLOCK();
+    return e;
+  }
+  for (HeffCustody *a = c; a; a = a->parent)
+    if (a->until && (!due || a->until < due)) due = a->until;
+  w->custody = heff_dup(cv);
+  w->held = 1;
+  w->cprev = NULL;
+  w->cnext = c->waits;
+  if (c->waits) c->waits->cprev = w;
+  c->waits = w;
+  HEFF_CUSTODY_UNLOCK();
+  if (due && (!w->until || due < w->until)) w->until = due;
+  return 0;
+}
+
+static void heff_custody_wait_out(HeffWait *w) {
+  V cv = w->custody;
+  w->custody = 0;
+  HeffCustody *c = heff_foreign_ptr(cv);
+  HEFF_CUSTODY_LOCK();
+  if (w->held) {
+    if (w->cprev) w->cprev->cnext = w->cnext;
+    else c->waits = w->cnext;
+    if (w->cnext) w->cnext->cprev = w->cprev;
+    w->cprev = w->cnext = NULL;
+    w->held = 0;
+  }
+  heff_wait_cutq_out(w);
+  HEFF_CUSTODY_UNLOCK();
+  heff_drop(cv);
+}
+
+static HeffCustody *heff_custody_overdue_pinned(HeffCustody *c, int64_t now) {
+  HeffCustody *top = NULL;
+  HEFF_CUSTODY_LOCK();
+  for (HeffCustody *a = c; a; a = a->parent)
+    if (a->until && a->until <= now && !a->shut) top = a;
+  if (top) top->pins++;
+  HEFF_CUSTODY_UNLOCK();
+  return top;
+}
+
+static int heff_custody_wait_overdue(HeffWait *w) {
+  int64_t now = heff_now_ms();
+  HeffCustody *top = heff_custody_overdue_pinned(heff_foreign_ptr(w->custody), now);
+  if (top) {
+    heff_custody_closed_by(top, ETIMEDOUT);
+    heff_custody_unpin(top);
+    return 1;
+  }
+  return __atomic_load_n(&w->cut, __ATOMIC_ACQUIRE) || (w->asked && now >= w->asked);
+}
+
 static void heff_custody_ready(void) {
-  // (set once: a custodian is made on any thread, and the others read
-  // these as they let go of foreign values)
   if (__atomic_load_n(&heff_foreign_disowned, __ATOMIC_ACQUIRE) == heff_custody_disowned) return;
+  __atomic_store_n(&heff_wait_custodied, heff_custody_wait_in, __ATOMIC_RELEASE);
+  __atomic_store_n(&heff_wait_uncustodied, heff_custody_wait_out, __ATOMIC_RELEASE);
+  __atomic_store_n(&heff_wait_overdue, heff_custody_wait_overdue, __ATOMIC_RELEASE);
   __atomic_store_n(&heff_foreign_failed, heff_custody_thing_failed, __ATOMIC_RELEASE);
   __atomic_store_n(&heff_foreign_disowned, heff_custody_disowned, __ATOMIC_RELEASE);
 }
@@ -142,11 +208,18 @@ static V heff_provider_custodian(V p, V k) {
   case TAG_Made: {
     V at = heff_field(p, 0);
     int contains = heff_tag_of(heff_field(p, 1)) == TAG_True;
-    V g = heff_dup(heff_field(p, 2));
+    V dl = heff_field(p, 2);
+    V g = heff_dup(heff_field(p, 3));
     heff_custody_ready();
     HeffCustody *c = heff_alloc(sizeof *c);
     memset(c, 0, sizeof *c);
     c->contains = contains;
+    if (heff_tag_of(dl) == TAG_Just) {
+      V mv = heff_field(dl, 0);
+      int64_t ms = IS_INT(mv) ? INT_OF(mv) : heff_int_neg(mv) ? 0 : INT64_MAX / 4;
+      c->until = heff_now_ms() + (ms > 0 ? ms : 0);
+      if (!c->until) c->until = 1;
+    }
     c->q = heff_due_queue();
     V cv = heff_share(heff_foreign(c, heff_custody_let_go));
     V pv = heff_tag_of(at) == TAG_Just ? heff_field(at, 0) : heff_custody_current();
@@ -154,6 +227,7 @@ static V heff_provider_custodian(V p, V k) {
     if (parent) {
       HEFF_CUSTODY_LOCK();
       c->shut = parent->shut;
+      c->cut = parent->cut;
       c->parent = parent;
       heff_custody_put(&parent->kids, &parent->nk, &parent->capk, sizeof(V), &(V){ heff_dup(cv) });
       HEFF_CUSTODY_UNLOCK();
@@ -185,7 +259,7 @@ static V heff_provider_custodian(V p, V k) {
     int64_t n = 0, cap = 0;
     char *ended = NULL;
     HEFF_CUSTODY_LOCK();
-    heff_custody_taken(c, &stops, &n, &cap, &ended);
+    heff_custody_taken(c, &stops, &n, &cap, &ended, ECANCELED);
     for (int64_t i = 0; i < n; i++) heff_custody_unpinned(stops[i].of);
     HEFF_CUSTODY_UNLOCK();
     // (the custodian kept alive, by `p`, until what it was given has run;
@@ -209,6 +283,22 @@ static V heff_provider_custodian(V p, V k) {
     }
     free(whys);
     x = heff_answer(g, l);
+    break;
+  }
+  case TAG_TimeUp: {
+    HeffCustody *c = heff_foreign_ptr(heff_field(p, 0));
+    V g = heff_dup(heff_field(p, 1));
+    HeffCustody *top = heff_custody_overdue_pinned(c, heff_now_ms());
+    if (top) {
+      heff_custody_closed_by(top, ETIMEDOUT);
+      heff_custody_unpin(top);
+      heff_custodianDue();
+    }
+    HEFF_CUSTODY_LOCK();
+    int up = c->shut && c->cut == ETIMEDOUT;
+    HEFF_CUSTODY_UNLOCK();
+    heff_drop(p);
+    x = heff_answer(g, NTAG(up ? TAG_True : TAG_False));
     break;
   }
   case TAG_Own: {
