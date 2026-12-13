@@ -51,7 +51,7 @@ mkOwn name key = { name = name, key = key }
 isMadeOwn : Own -> Bool
 isMadeOwn o = Presyntax.isMadeName o.name
 
-type AliasQ = { module : String, alias : String }
+type AliasQ = { module : String, alias : String, using : List Import.Exposed }
 
 -- | what a module and all it is made of, `covered`, give a module made
 -- | of them
@@ -464,12 +464,24 @@ aliasName done g (o :: rest) =
 -- | (`unwritten`) gives way to one that is; one key left, the name is
 -- | its alias; more, two imports define it each its own way, and a use
 -- | of it unqualified is an error
+usingNames : AliasQ -> List String
+usingNames q = List.map (\(x : Import.Exposed) -> x.name) q.using
+
+usedOf : List Checked -> AliasQ -> List Imported
+usedOf done q = case findChecked done q.module of
+  Just c ->
+    List.keepIf
+      (\(o : Imported) -> List.elem o.name (usingNames q))
+      (exportsOf c).given
+  Nothing -> Nil
+
 aliasOpen : List Checked
           -> List String
           -> Globals.Globals
           -> List Checked
+          -> List AliasQ
           -> Globals.Globals
-aliasOpen done unwritten g direct =
+aliasOpen done unwritten g direct used =
   List.foldl
     (\g2 os ->
        aliasName
@@ -481,7 +493,12 @@ aliasOpen done unwritten g direct =
                os)
             os))
     g
-    (OrdMap.values (importsByName OrdMap.empty (importedOf direct)))
+    (OrdMap.values
+       (importsByName
+          OrdMap.empty
+          (List.append
+             (importedOf direct)
+             (List.concatMap (usedOf done) used))))
 
 -- (`M`, the module itself, a value -- unless `M` names something
 -- already, as `List` does, builtin's type, where `list` is `List`)
@@ -620,7 +637,7 @@ implicitNames imps = List.map (\(i : Import.Import) -> i.name) imps.implicit
 aliasPairs : List Import.Import -> List AliasQ
 aliasPairs [] = Nil
 aliasPairs (i@{ alias = Just a } :: rest) =
-  { module = i.name, alias = a } :: aliasPairs rest
+  { module = i.name, alias = a, using = i.using } :: aliasPairs rest
 aliasPairs ({ alias = Nothing } :: rest) = aliasPairs rest
 
 -- A file, after its definitions, as a value: a struct of them, under
@@ -1298,6 +1315,50 @@ elabFrom : List Checked
 elabFrom done s imps (Just th) direct g0 = elabThawed s imps th g0
 elabFrom done s imps Nothing direct g0 = elabEnv done s imps direct g0
 
+usesOperator : AliasQ -> Bool
+usesOperator q = List.any (\x -> not (Import.isListedName x)) (usingNames q)
+
+usedOperatorsBy : List Checked -> List AliasQ -> List Checked
+usedOperatorsBy done qs =
+  List.mapMaybe
+    (\(q : AliasQ) -> findChecked done q.module)
+    (List.keepIf usesOperator qs)
+
+usingDiag : String -> Import.Exposed -> Diag
+usingDiag msg x = claimDiag 158 x.span msg
+
+usingEntryDiags : List Imported
+                -> AliasQ
+                -> List Import.Exposed
+                -> List Import.Exposed
+                -> List Diag
+usingEntryDiags given q before [] = Nil
+usingEntryDiags given q before (x :: rest) =
+  List.append
+    (if List.any (\(e : Import.Exposed) -> e.name == x.name) before
+     then [usingDiag ("`" ^ listedName x.name ^ "` is listed twice") x]
+     else if List.any (\(o : Imported) -> o.name == x.name) given then Nil
+     else [ usingDiag
+            ("`" ^ q.module ^ "` exports no `" ^ listedName x.name ^ "`")
+            x
+          ])
+    (usingEntryDiags given q (x :: before) rest)
+
+usingErrorDiags : Import.Import -> List Diag
+usingErrorDiags i = case i.error of
+  Just err -> [claimDiag 158 err.span err.msg]
+  Nothing -> Nil
+
+usingDiags : List Checked -> Import.Imports -> List Diag
+usingDiags done imps =
+  List.append
+    (List.concatMap usingErrorDiags (Import.written imps))
+    (List.concatMap
+       (\(q : AliasQ) -> case findChecked done q.module of
+        Just c -> usingEntryDiags (exportsOf c).given q Nil q.using
+        Nothing -> Nil)
+       (aliasPairs (Import.written imps)))
+
 elabDirect : List Checked
            -> Source
            -> Import.Imports
@@ -1311,7 +1372,7 @@ elabDirect done s imps thaw direct reach =
     s
     imps
     thaw
-    direct
+    (List.append direct (usedOperatorsBy done (aliasPairs imps.imports)))
     (withImportedInstances
        done
        (importNames imps.imports)
@@ -1321,7 +1382,8 @@ elabDirect done s imps thaw direct reach =
              done
              (implicitNames imps)
              reach.globals
-             direct)
+             direct
+             (aliasPairs imps.imports))
           (aliasPairs imps.imports)))
 
 -- A primitive is declared once.  One declared again -- by a module made
@@ -1404,6 +1466,9 @@ withTwice done imps needed c =
              OrdMap.empty
              (List.append (List.concatMap primDecls needed) (primDecls c)))))
 
+withUsing : List Checked -> Import.Imports -> Checked -> Checked
+withUsing done imps c = withDiags c (usingDiags done imps)
+
 elabMadeOf : List Checked
            -> Source
            -> Import.Imports
@@ -1413,19 +1478,22 @@ elabMadeOf : List Checked
 elabMadeOf done s imps thaw needed =
   let reach = reachOf needed
   in let c =
-    withTwice
+    withUsing
       done
       imps
-      needed
-      (elabDirect
+      (withTwice
          done
-         s
          imps
-         thaw
-         (List.keepIf
-            (\(c : Checked) -> List.elem c.module (openNames imps.imports))
-            done)
-         reach)
+         needed
+         (elabDirect
+            done
+            s
+            imps
+            thaw
+            (List.keepIf
+               (\(c : Checked) -> List.elem c.module (openNames imps.imports))
+               done)
+            reach))
   in { c | reach = inOrderOf (List.append needed [c]) (reachWith reach c) }
 
 elabNeeding : List Checked
@@ -2258,13 +2326,19 @@ sigEntry c ln o = case Globals.lookupEntry c.top.globals o.key of
            (Rename.renameEl ln e.syntax))
   Nothing -> Nothing
 
+usingWritten : AliasQ -> String
+usingWritten { using = [] } = ""
+usingWritten a =
+  " using (" ^ String.join ", " (List.map listedName (usingNames a)) ^ ")"
+
 importLines : Checked -> String
 importLines c =
   String.join "" (List.map (\m -> "import " ^ m ^ "\n") c.opens)
   ^ String.join
     ""
     (List.map
-       (\(a : AliasQ) -> "import " ^ a.module ^ " as " ^ a.alias ^ "\n")
+       (\(a : AliasQ) ->
+          "import " ^ a.module ^ " as " ^ a.alias ^ usingWritten a ^ "\n")
        c.aliases)
 
 claimLine : String -> Maybe (List Import.Exposed) -> String
@@ -2441,7 +2515,13 @@ limitedNames c =
     (List.map
        (\(a : AliasQ) -> a.alias ^ ".limited")
        (List.keepIf (\(a : AliasQ) -> a.module == "std.fuel") c.aliases))
-    (if List.any (\m -> m == "std.fuel") c.opens then ["limited"] else Nil)
+    (if List.any (\m -> m == "std.fuel") c.opens
+        || List.any
+          (\(a : AliasQ) ->
+             a.module == "std.fuel" && List.elem "limited" (usingNames a))
+          c.aliases
+     then ["limited"]
+     else Nil)
 
 limitedWarning : Int -> Int -> Diag
 limitedWarning at n =
