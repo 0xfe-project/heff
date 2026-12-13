@@ -69,7 +69,7 @@
 - std.random: `randomInt lo hi` and `randomFloat`, seeded from the system.
 - `Array` has `Equality`, `Order` and `Debug` instances.
 - list: `dropIf`, `sortBy`, `groupOn`, `indexOf`, `minimumOn`, `maximumOn`, `generate`.
-- exception: `runException err c` runs a computation that only throws to an `Either`.
+- co: `nothing`, the world of no effects, and `valueOf c`, what a computation of it comes to: `valueOf (Exception.toEither String (parsed s))`.
 - std.cli: `readCommand k words` parses a single-command program's arguments, with `--help` and usage errors.
 - boc: `with rs := BOC.awaitAll acts do ...` awaits several acts at once.
 - std.http: `html`, `redirect`, `form`, `formValue`.
