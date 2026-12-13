@@ -9,6 +9,7 @@
 - A message writes a type by the alias the source wrote, `Env w` and not `EnvOf (Expr w)`, and where two types differ it says what the alias is: `` `Env w` is `EnvOf (Expr w)` ``.
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
+- An effect in more than one place of the world is the nearest's, the first of the sum read left to right, where it was E0356; `co.outward h e c` runs `c` past the nearest `h`: in nested `with _ := Port.output ...`, `print s` writes to the inner file and `outward stdio (stdio <+> w) (print s)` to the outer.
 
 ### Standard library
 

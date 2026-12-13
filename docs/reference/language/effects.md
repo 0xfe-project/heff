@@ -52,14 +52,22 @@ the evidence in scope that says where `h` is in `e`: in
 `\p -> InL p`, and its `io` is `\p -> InR (io p)`, through the `io` in
 scope. A place of `h` in the world as it is comes before one through the
 evidence in scope: in a world `state Int <+> e`, as `runState`'s
-computation's, `get` is the first's, whatever `e` has. An effect in no
-place of the world is E0355; in more than one, E0356 (give the evidence
-there); an argument that is no `h <: e`, given `(x := _)`, or a world
-not known where the call is, E0357. The world must be known, not the
-effect's parameters: `state ?s <: state Int <+> e` is found by the one
-leaf `state ?s` fits, which says `s` is `Int`; so a `get` needs no
-`(st := _)` to say whose it is. Where more than one leaf fits, the
-parameter is waited for, and E0356 at the end.
+computation's, `get` is the first's, whatever `e` has. An effect in more
+than one place is the nearest's: the first of the sum read left to
+right, so `stdio <+> (stdio <+> e)`, the body of a `with` whose world
+adds `stdio` inside another's, prints to the inner one, and
+`stdio <+> stdio <+> stdio`, which is `(stdio <+> stdio) <+> stdio`, to
+the first written. `outward h e c` runs `c : Co e a` past the nearest
+`h`, in `Co (h <+> e) a`: `outward stdio (stdio <+> w) (print s)` prints
+to the outer one. An effect in no place of the world is E0355; its
+nearest place reached by more than one piece of evidence in scope,
+E0356 (give the evidence there); an argument that is no `h <: e`, given
+`(x := _)`, or a world not known where the call is, E0357. The world
+must be known, not the effect's parameters: `state ?s <: state Int <+>
+e` is found by the one leaf `state ?s` fits, which says `s` is `Int`; so
+a `get` needs no `(st := _)` to say whose it is. Where more than one
+leaf fits, the parameter is waited for, and the nearest taken at the
+end.
 
 A value of `h <: e` is a function, and shows where `h` is in `e`:
 
@@ -72,8 +80,7 @@ A value of `h <: e` is a function, and shows where `h` is in `e`:
 
 `<+>` groups to the left, and `<:` binds looser than it: `h <+> k <+> j`
 is `(h <+> k) <+> j`, and `h <: h <+> k` is `h <: (h <+> k)`. Give it by
-hand only where heff cannot choose: an effect in two places of the
-world.
+hand where the nearest place is not the one meant, or with `outward`.
 
 ## Defining an effect
 

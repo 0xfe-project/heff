@@ -1686,22 +1686,28 @@ pathSaid path w = "\\p -> " ^ down path
     ^ (if List.null rest && w == Nothing then down rest
        else "(" ^ down rest ^ ")")
 
-bareCandidates : Candidates -> List (List Bool) -> List (String, Chk)
+type Placed = { path : List Bool, said : String, chk : Chk }
+
+placed : Candidates -> List Bool -> Maybe String -> Placed
+placed cand path w = { path = path, said = pathSaid path w, chk = cand path w }
+
+placesAt : List Bool -> List Placed -> List Placed
+placesAt path [] = Nil
+placesAt path (c :: rest) =
+  if c.path == path then c :: placesAt path rest else placesAt path rest
+
+bareCandidates : Candidates -> List (List Bool) -> List Placed
 bareCandidates cand paths =
   List.map
-    (\(path : List Bool) -> (pathSaid path Nothing, cand path Nothing))
+    (\(path : List Bool) -> placed cand path Nothing)
     paths
 
-throughCandidates : ElabEnv
-                  -> Candidates
-                  -> List (List Bool)
-                  -> List (String, Chk)
+throughCandidates : ElabEnv -> Candidates -> List (List Bool) -> List Placed
 throughCandidates e cand paths =
   List.concatMap
     (\(path : List Bool) ->
        List.map
-         (\(w : Witness) ->
-            (pathSaid path (Just (nameOf w)), cand path (Just (nameOf w))))
+         (\(w : Witness) -> placed cand path (Just (nameOf w)))
          (instLocals e))
     paths
 
@@ -1745,39 +1751,52 @@ evidenceFound e sp hm holeVal goal cand written final = do
       okBare <-
         filterM
           (mo := instanceMonadCo)
-          (\c -> triedCandidate e goal (snd c))
+          (\(c : Placed) -> triedCandidate e goal c.chk)
           (bareCandidates cand (sumPaths e.globals w))
       ok <-
         if List.null okBare
         then filterM
             (mo := instanceMonadCo)
-            (\c -> triedCandidate e goal (snd c))
+            (\(c : Placed) -> triedCandidate e goal c.chk)
             (throughCandidates e cand (sumPaths e.globals w))
         else pure okBare
-      case ok of
-        [one] -> do
-          el <- runChk (snd one) e goal
-          r <-
-            solveHole
-              e.globals
-              (shape e.scope)
-              hm
-              holeVal
-              el.stx
-              (Memoed.valueOf el)
-          case r of
-            Right _ -> do
-              traceE
-                  sp
-                  "instance"
-                  (\u -> printing e mc "found \(fst one) : \(goal)")
-              pure True
-            Left err ->
-              failWithNote
+      let found : Placed -> Elab Bool = \one -> do
+        el <- runChk one.chk e goal
+        r <-
+          solveHole
+            e.globals
+            (shape e.scope)
+            hm
+            holeVal
+            el.stx
+            (Memoed.valueOf el)
+        case r of
+          Right _ -> do
+            traceE
                 sp
-                11
-                "the evidence found does not fit how it is used"
-                (printing e mc (show err))
+                "instance"
+                (\u -> printing e mc "found \(one.said) : \(goal)")
+            pure True
+          Left err ->
+            failWithNote
+              sp
+              11
+              "the evidence found does not fit how it is used"
+              (printing e mc (show err))
+      let ambiguous : List Placed -> Elab Bool = \places ->
+          failWithNote
+            (a := Bool)
+            sp
+            56
+            (let said =
+               String.join ", " (List.map (\(c : Placed) -> c.said) places)
+             in printing
+               e
+               mc
+               "the effect's nearest place in the world is reached by more than one piece of evidence: \(goal): \(said)")
+            "give the argument: the one meant"
+      case ok of
+        [one] -> found one
         [] ->
           if inEffect && not final then pure False
           else failWithNote
@@ -1788,18 +1807,11 @@ evidenceFound e sp hm holeVal goal cand written final = do
               (if written
                then "the world has each effect it is given, once: add it, or give the argument"
                else "the world has each effect it is given, once: add it, bind the evidence, `{{x : T}} -> ...`, where this is used, or give it: `(x := e)`")
-        _ ->
+        (first :: _) ->
           if inEffect && not final then pure False
-          else failWithNote
-              (a := Bool)
-              sp
-              56
-              (let places = String.join ", " (List.map fst ok)
-               in printing
-                 e
-                 mc
-                 "the effect is in more than one place of the world: \(goal): \(places)")
-              "give the argument: the one place meant"
+          else case placesAt first.path ok of
+            [one] -> found one
+            nearest -> ambiguous nearest
 
 evidenceArg : ElabEnv -> Params.Span -> Value.Ty -> String -> Elab Memoed.El
 evidenceArg e sp goal name = do
