@@ -89,7 +89,7 @@ import exception as Exception using (throw, recover)
 ```
 
 `import m as M using (x, y)` brings them in qualified, and the names
-listed unqualified too: `throw`, beside `Exception.attempt`. The list
+listed unqualified too: `throw`, beside `Exception.toEither`. The list
 names what `m` exports, an operator in parentheses, each once (E0158);
 it may go on over lines. `using` means this only after `as M`: it is not
 a keyword, and a definition may be named `using`.
