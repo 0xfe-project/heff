@@ -465,7 +465,8 @@ handles what it has beyond `e`, here by `runState`; the `with` comes to
 an effect the world adds is the body's own, even where `e` has it too,
 and `print` is `e`'s `stdio`, through the `io` in scope, with nothing
 written. A world `\w -> stdio <+> w` makes a `with` whose holder sends
-what its body prints elsewhere, to a file or a buffer.
+what its body prints elsewhere, as std.port's `Port.output` does to a
+file.
 
 ### with, once a condition holds
 

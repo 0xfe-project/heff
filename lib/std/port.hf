@@ -1,0 +1,209 @@
+-- A block whose output goes to a file: `with _ := Port.output opening
+-- do ...` runs its body with a `stdio` of its own, whose output is
+-- written into the file `opening` opens, and closes the file as the
+-- body ends.  Use it by a name, `import std.port as Port`.
+--
+-- ```haskell
+-- import co
+-- import custodian
+-- import exception
+-- import std.file as File
+-- import std.filesystem
+-- import std.io
+-- import std.path
+-- import std.port as Port
+--
+-- -- | a report written in place of `path`, whole or not at all
+-- reported : {e : HFunctor}
+--          -> {{io : stdio <: e}}
+--          -> {{disk : filesystem <: e}}
+--          -> {{ex : exception FileError <: e}}
+--          -> {{cu : custodian <: e}}
+--          -> Path
+--          -> List String
+--          -> Co e Unit
+-- reported path names = do
+--   with _ := Port.output (File.open path (replacing := True)) do
+--     for n in names do
+--       print ("hello, " ^ n)
+--     pure ()
+--
+-- -- | a line added to the end of a log
+-- logged : {e : HFunctor}
+--        -> {{io : stdio <: e}}
+--        -> {{disk : filesystem <: e}}
+--        -> {{ex : exception FileError <: e}}
+--        -> {{cu : custodian <: e}}
+--        -> Path
+--        -> String
+--        -> Co e Unit
+-- logged path line = do
+--   with _ := Port.output (File.open (access := Write { exists = Append }) path) do
+--     print line
+-- ```
+--
+-- What the body writes is kept until 64 kibibytes are, `flush` is
+-- asked, or an effect of the block around is done, and then written.
+-- What it writes to the error stream, and what it reads, is the block's.
+-- Where the body is left by a throw, the file is `discard`ed, as a
+-- `with` of `File.open` does.
+
+module std.port (Output, output, instanceBinderOutput, instanceHolderOutput)
+
+import co
+import custodian
+import exception
+import std.file as File
+import std.filesystem
+import std.io
+import string as String
+
+-- | What a `with _ := Port.output opening` holds: the opening of the
+-- | file its body's output is written to.
+data Output (e : HFunctor) = MkOutput (Co e File)
+
+-- | The body's output written to the file `opening` opens.
+output : {e : HFunctor} -> (opening : Co e File) -> Output e
+output opening = MkOutput opening
+
+opening : {e : HFunctor} -> Output e -> Co e File
+opening (MkOutput o) = o
+
+pieceMost : Int
+pieceMost = 65536
+
+writtenOut : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> {{ex : exception FileError <: e}}
+           -> File
+           -> String
+           -> Co e Unit
+writtenOut f "" = pure ()
+writtenOut f s = File.writeString f s
+
+goneOn : String -> String -> String
+goneOn "" s = s
+goneOn before s = before ^ s
+
+pending : {e : HFunctor}
+        -> {a : Type}
+        -> {{ev : filesystem <: e}}
+        -> {{ex : exception FileError <: e}}
+        -> File
+        -> a
+        -> String
+        -> Co e (a, String)
+pending f x s =
+  if String.length s < pieceMost then val (x, s)
+  else bind (File.writeString f s) (\u -> val (x, ""))
+
+bufferedFunctor : (e : HFunctor) -> RawFunctor
+bufferedFunctor e =
+  { f = \x -> String -> Co e (x, String)
+  , fmap = \g m s -> bind (m s) (\r -> val (g (fst r), snd r))
+  }
+
+written : {e : HFunctor}
+        -> {m : Type -> Type}
+        -> {a : Type}
+        -> {{io : stdio <: e}}
+        -> {{ev : filesystem <: e}}
+        -> {{ex : exception FileError <: e}}
+        -> File
+        -> StdioF m a
+        -> String
+        -> Co e (a, String)
+written f (Write str x) s = pending f x (goneOn s str)
+written f (WriteErr str x) s = bind (writeErr str) (\u -> val (x, s))
+written f (ReadStdin k) s = bind readStdin (\str -> val (k str, s))
+written f (Flush x) s = bind (writtenOut f s) (\u -> val (x, ""))
+
+passedOn : {e : HFunctor}
+         -> {a : Type}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> File
+         -> e.f (bufferedFunctor e).f a
+         -> String
+         -> Co e (a, String)
+passedOn f q s =
+  bind
+    (writtenOut f s)
+    (\u ->
+       op
+         (e.hmap
+            (bufferedFunctor e)
+            (coFunctor e)
+            (\m ->
+               bind
+                 (m "")
+                 (\r -> bind (writtenOut f (snd r)) (\v -> val (fst r))))
+            q)
+         (\x -> val (x, "")))
+
+handled : {e : HFunctor}
+        -> {a : Type}
+        -> {{io : stdio <: e}}
+        -> {{ev : filesystem <: e}}
+        -> {{ex : exception FileError <: e}}
+        -> File
+        -> SumF StdioF e.f (bufferedFunctor e).f a
+        -> String
+        -> Co e (a, String)
+handled f (InL t) s = written f t s
+handled f (InR q) s = passedOn f q s
+
+buffered : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> File
+         -> Handler (stdio <+> e)
+buffered f =
+  { M = \x -> String -> Co e (x, String)
+  , ret = \x s -> val (x, s)
+  , bind = \m k s -> bind (m s) (\r -> k (fst r) (snd r))
+  , malg = \p s -> handled f p s
+  }
+
+writtenInto : {e : HFunctor}
+            -> {r : Type}
+            -> {{io : stdio <: e}}
+            -> {{ev : filesystem <: e}}
+            -> {{ex : exception FileError <: e}}
+            -> {{cu : custodian <: e}}
+            -> (Unit -> Co (stdio <+> e) (r, Unit))
+            -> File
+            -> Co e r
+writtenInto body f = do
+  t <- kept (File.discard f)
+  p <- handle (buffered f) (body MkUnit) ""
+  writtenOut f (snd p)
+  dropped t
+  File.close f
+  pure (fst (fst p))
+
+-- | A `with _ := Port.output opening do ...`: its body in a world of its
+-- | own, `stdio <+> w`, and the `with` comes to what its body came to.
+instance instanceBinderOutput : {e : HFunctor} -> Binder (Output e)
+instanceBinderOutput =
+  { Contents = \w s -> Unit, World = \w -> stdio <+> w, Result = \r -> r }
+
+-- | The file opened, the body run with its output written there, and
+-- | the file closed as the body ends; where the body is left otherwise,
+-- | `discard`ed.
+instance instanceHolderOutput : {e : HFunctor}
+                              -> {{io : stdio <: e}}
+                              -> {{ev : filesystem <: e}}
+                              -> {{ex : exception FileError <: e}}
+                              -> {{cu : custodian <: e}}
+                              -> Holder
+                                e
+                                (Output e)
+                                (\s -> Unit)
+                                (\w -> stdio <+> w)
+                                (\r -> r)
+instanceHolderOutput =
+  { held = \c written body ->
+        bind (opening c) (writtenInto (\u -> body (s := Unit) u))
+  }
