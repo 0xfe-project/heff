@@ -12,6 +12,7 @@
 
 ### Standard library
 
+- Breaking: the prelude's `either` is `Either.fold`, in the module `either` that every module has as `Either` without importing it: `Either.fold show (\s -> s) r`.
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
 - std.multipart: `fileName` keeps only what is after the last `/` or `\`, and gives `Nothing` for `.` and `..`.
