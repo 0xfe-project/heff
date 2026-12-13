@@ -8,15 +8,22 @@ module heff.syntax.import
 import heff.elab.params as Params
 import string as String
 
-type Import = { name : String, alias : Maybe String, span : Params.Span }
-
-mkImport : String -> Maybe String -> Params.Span -> Import
-mkImport name alias span = { name = name, alias = alias, span = span }
-
 -- | `x`, `(<+>)`, `T`, or `T(..)`, `tags` saying a data type's tags too
 type Exposed = { name : String, tags : Bool, span : Params.Span }
 
 type ClaimError = { span : Params.Span, msg : String }
+
+type Import =
+  { name : String
+  , alias : Maybe String
+  , using : List Exposed
+  , span : Params.Span
+  , error : Maybe ClaimError
+  }
+
+mkImport : String -> Maybe String -> Params.Span -> Import
+mkImport name alias span =
+  { name = name, alias = alias, using = Nil, span = span, error = Nothing }
 
 -- | `name` is none where the claim is a list alone, `module (x)`;
 -- | without `listed` all the module defines is exposed
@@ -299,6 +306,60 @@ claimThen src i Nothing acc readOn = case claimAt src i of
       (lineEndAt src h.span.end + 1)
   Nothing -> importsRead src Nothing acc
 
+usingSays : String
+usingSays = "a `using` list names what the module exports: `x`, `T`, `(<+>)`"
+
+usingEntry : String -> Params.Span -> Either ClaimError Exposed
+usingEntry s sp =
+  let t = String.slice sp.start sp.end s
+  in if sp.end == sp.start
+  then Left { span = sp, msg = "an empty entry: " ^ usingSays }
+  else if isListedName t then Right { name = t, tags = False, span = sp }
+  else case operatorIn t of
+    Just op -> Right { name = op, tags = False, span = sp }
+    Nothing -> Left { span = sp, msg = usingSays }
+
+usingEntriesIn : String -> Int -> Int -> (List Exposed, Maybe ClaimError)
+usingEntriesIn s open close =
+  if skipWhite s (open + 1) close == close then (Nil, Nothing)
+  else entriesUpTo (entrySpans s (open + 1) close) Nil
+  where
+  entriesUpTo : List Params.Span
+              -> List Exposed
+              -> (List Exposed, Maybe ClaimError)
+  entriesUpTo [] acc = (List.reverse acc, Nothing)
+  entriesUpTo (sp :: rest) acc = case usingEntry s sp of
+    Right x -> entriesUpTo rest (x :: acc)
+    Left err -> (List.reverse acc, Just err)
+
+usingImport : String -> Int -> String -> String -> Int -> Int -> Import
+usingImport src i m a open close = case usingEntriesIn src open close of
+  (es, err) ->
+    { name = m
+    , alias = Just a
+    , using = es
+    , span = { start = i, end = close + 1 }
+    , error = err
+    }
+
+usingWords : String -> Int -> List String -> Int -> Maybe Import
+usingWords src i [m, "as", a, "using"] open = case closeOf src open 0 of
+  Just close ->
+    if isName m
+       && isAlias a
+       && String.trim (String.slice (close + 1) (lineEndAt src (close + 1)) src)
+          == ""
+    then Just (usingImport src i m a open close)
+    else Nothing
+  Nothing -> Nothing
+usingWords src i ws open = Nothing
+
+usingImportAt : String -> Int -> Maybe Import
+usingImportAt src i = case String.indexOf "(" i src of
+  Just open ->
+    usingWords src i (String.words (String.slice (i + 6) open src)) open
+  Nothing -> Nothing
+
 -- | `import` is matched on the line as written: an indented one ends the
 -- | imports
 importsFrom : String -> Int -> Maybe Claim -> List Import -> Imports
@@ -315,7 +376,14 @@ importsFrom src i claim acc =
             e
             (String.words (String.slice 6 (String.length line) line)) of
           Just imp -> importsFrom src (e + 1) claim (imp :: acc)
-          Nothing -> importsRead src claim acc
+          Nothing -> case usingImportAt src i of
+            Just imp ->
+              importsFrom
+                src
+                (lineEndAt src imp.span.end + 1)
+                claim
+                (imp :: acc)
+            Nothing -> importsRead src claim acc
         else if String.startsWith "module" line
         then claimThen src i claim acc (\h j -> importsFrom src j h acc)
         else importsRead src claim acc)
@@ -338,11 +406,18 @@ importsFrom src i claim acc =
 -- | [Just "L", Nothing]
 -- | >>> (readImports "module a.b\r\nimport co\r\nx = 1\r\n").text
 -- | "          \r\n          \nx = 1\r\n"
+-- | >>> List.map (\(i : Import) -> List.map (\(x : Exposed) -> x.name) i.using) (readImports "import exception as Exception using (throw, recover)\nimport co as Co using (\n  (<+>)\n  , val)\nx = 1\n").imports
+-- | [["throw", "recover"], ["<+>", "val"]]
+-- | >>> List.map (\(i : Import) -> i.error) (readImports "import co as Co using (val, T(..))\nx = 1\n").imports
+-- | [Just { span = { start = 28, end = 33 }, msg = "a `using` list names what the module exports: `x`, `T`, `(<+>)`" }]
+-- | >>> (readImports "import co as Co using (val)\nx = 1\n").text
+-- | "                           \nx = 1\n"
 readImports : String -> Imports
 readImports src = importsFrom src 0 Nothing Nil
 
 -- | in order: the types the language answers with itself (a comparison's
--- | `Bool`), the prelude, and the operations of lists by the name `List`.
+-- | `Bool`), the prelude, the operations of lists by the name `List`, and
+-- | those of `Either` by the name `Either`.
 -- | Each is every module's but those it is made of, and those of the ones
 -- | before it: heff.build.load finds which modules those are
 implicitImports : List Import
@@ -350,6 +425,7 @@ implicitImports =
   [ mkImport "builtin" Nothing { start = 0, end = 0 }
   , mkImport "prelude" Nothing { start = 0, end = 0 }
   , mkImport "list" (Just "List") { start = 0, end = 0 }
+  , mkImport "either" (Just "Either") { start = 0, end = 0 }
   ]
 
 implicitModules : List String
@@ -365,9 +441,9 @@ implicitImportOf m = List.keepIf (\(i : Import) -> i.name == m) implicitImports
 -- | is the module a file of the library would import by its name, as a
 -- | written one is
 -- | >>> List.map (\(i : Import) -> i.name) (importsOf implicitModules "import map as M\n\nx : Int\nx = 1\n").imports
--- | ["builtin", "prelude", "list", "map"]
+-- | ["builtin", "prelude", "list", "either", "map"]
 -- | >>> List.map (\(i : Import) -> i.alias) (importsOf implicitModules "import list as L\n\nx : Int\nx = 1\n").imports
--- | [Nothing, Nothing, Just "List", Just "L"]
+-- | [Nothing, Nothing, Just "List", Just "Either", Just "L"]
 -- | >>> List.map (\(i : Import) -> i.name) (importsOf Nil "x : Int\nx = 1\n").imports
 -- | []
 importsOf : List String -> String -> Imports

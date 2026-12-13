@@ -310,7 +310,7 @@ loses only that custodian when its file fails to close:
 import boc as BOC
 import co
 import custodian as Custodian
-import exception
+import exception as Exception
 import std.file as File
 import std.filesystem
 import std.path
@@ -326,7 +326,7 @@ saved c path = do
   with k := Custodian.contained do
     with n := c do
       r <-
-        attempt
+        Exception.toEither
           FileError (do
             with f := File.open (access := Write { exists = Append }) path do
               File.writeString f (debug n ^ "\n"))
@@ -336,7 +336,7 @@ saved c path = do
 What a custodian is given is higher-order. It is a computation of the
 world it was given in, with the handlers between there and the program's
 top level already applied, so it runs after their scope may have ended.
-An `attempt` there turns a throw into `abandon`, and the shutdown says
+An `Exception.toEither` there turns a throw into `abandon`, and the shutdown says
 that in its list.
 
 A custodian the program no longer reaches, and that has no living thing

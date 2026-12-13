@@ -53,7 +53,7 @@ greeting = do
 `TZ` and the system's zone files, so both need `filesystem` and
 `process` as well as `time`, and throw a `ZoneError` where the zone
 cannot be read. A `main` handles it with
-`attempt TZDB.ZoneError greeting`.
+`Exception.toEither TZDB.ZoneError greeting`.
 
 ## Unix time and elapsed time
 
@@ -121,7 +121,7 @@ as `Period.months 1` is, gives the date itself.
 
 ```haskell
 import co
-import exception
+import exception as Exception using (exception)
 import std.filesystem
 import std.io
 import std.instant as Instant
@@ -139,7 +139,7 @@ inTaipei t = do
 
 main : Co (stdio <+> filesystem) Unit
 main = do
-  r <- attempt TZDB.ZoneError $ inTaipei Instant.epoch
+  r <- Exception.toEither TZDB.ZoneError $ inTaipei Instant.epoch
   case r of
     Right s -> print s
     Left err -> print "Failed"

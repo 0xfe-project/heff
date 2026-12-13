@@ -47,7 +47,7 @@ in scope would do.
 
 A part of the world that is a world of its own, `e`, is reached through
 the evidence in scope that says where `h` is in `e`: in
-`attempt FileError c`, whose world is `exception FileError <+> e`, `c`'s
+`Exception.toEither FileError c`, whose world is `exception FileError <+> e`, `c`'s
 `fx : exception FileError <: exception FileError <+> e` is
 `\p -> InL p`, and its `io` is `\p -> InR (io p)`, through the `io` in
 scope. A place of `h` in the world as it is comes before one through the
@@ -126,7 +126,7 @@ it, so the maps have work to do here:
 
 By `hmap`, a handler gets an operation's computations as its own: when
 it meets `Catch c h`, `c` and `h` are already of its `M`, handled, and
-it says how they run. `attempt` runs `c`, and `h` on a throw
+it says how they run. `Exception.toEither` runs `c`, and `h` on a throw
 ([Handlers](#handlers)).
 
 ## Handlers
@@ -185,7 +185,7 @@ The library has handlers ready, such as
 [[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
 [`runState`](20ce0c1c-776f-502a-9ea9-e177b1715978#runState) and
 [[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
-[`attempt`](18021dfd-595d-5cde-90ae-316cf90ed1c8#attempt).
+[`toEither`](18021dfd-595d-5cde-90ae-316cf90ed1c8#toEither).
 
 ### Resuming more than once
 

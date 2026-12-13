@@ -71,7 +71,7 @@ import std.http as HTTP
 import std.io
 
 statusOf : Either HTTP.HttpError HTTP.Response -> Int
-statusOf r = either (\err -> 0) (\(res : HTTP.Response) -> res.status) r
+statusOf r = Either.fold (\err -> 0) (\(res : HTTP.Response) -> res.status) r
 
 main : Co (BOC.boc <+> HTTP.http <+> stdio) Unit
 main = do

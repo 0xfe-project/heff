@@ -9,9 +9,12 @@
 - A message writes a type by the alias the source wrote, `Env w` and not `EnvOf (Expr w)`, and where two types differ it says what the alias is: `` `Env w` is `EnvOf (Expr w)` ``.
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
+- `import m as M using (x, y)` has `m` by the name `M` and the names listed unqualified too: `import exception as Exception using (throw, recover)`.
 
 ### Standard library
 
+- Breaking: exception's `attempt` is `toEither`: `Exception.toEither String (parsed s)`.
+- Breaking: the prelude's `either` is `Either.fold`, in the module `either` that every module has as `Either` without importing it: `Either.fold show (\s -> s) r`.
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
 - std.multipart: `fileName` keeps only what is after the last `/` or `\`, and gives `Nothing` for `.` and `..`.
@@ -66,7 +69,7 @@
 - std.random: `randomInt lo hi` and `randomFloat`, seeded from the system.
 - `Array` has `Equality`, `Order` and `Debug` instances.
 - list: `dropIf`, `sortBy`, `groupOn`, `indexOf`, `minimumOn`, `maximumOn`, `generate`.
-- exception: `runException err c` runs a computation that only throws to an `Either`.
+- co: `nothing`, the world of no effects, and `valueOf c`, what a computation of it comes to: `valueOf (Exception.toEither String (parsed s))`.
 - std.cli: `readCommand k words` parses a single-command program's arguments, with `--help` and usage errors.
 - boc: `with rs := BOC.awaitAll acts do ...` awaits several acts at once.
 - std.http: `html`, `redirect`, `form`, `formValue`.

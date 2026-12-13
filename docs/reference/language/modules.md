@@ -84,12 +84,23 @@ import rune as Rune
 in qualified only: `M.x`. `as`, as `import` is, is a
 [keyword](32097da4-ab39-48e2-a8f3-48f49abf2e8d#keywords).
 
+```haskell
+import exception as Exception using (throw, recover)
+```
+
+`import m as M using (x, y)` brings them in qualified, and the names
+listed unqualified too: `throw`, beside `Exception.toEither`. The list
+names what `m` exports, an operator in parentheses, each once (E0158);
+it may go on over lines. `using` means this only after `as M`: it is not
+a keyword, and a definition may be named `using`.
+
 Every module also has, without writing them:
 
 - [[5f569f8f-d165-5405-8415-314fe820552b]] and
   [[b3d3406d-ad88-53c6-9782-2a0ffdccbffa]];
 - [[3c688d71-2b7b-53c7-a91e-08bd20a4a9f6]], as `List`: `List.map`,
-  `List.length`.
+  `List.length`;
+- [[7d8b1c7a-acc0-55c3-87d7-a733b8921d01]], as `Either`: `Either.fold`.
 
 Writing one of these again (`import prelude`) is an error, but
 `import prelude as P` is allowed. Importing the same module twice is an
@@ -136,4 +147,5 @@ Tags are not definitions: two data types may have tags of the same name.
 | E0155 | an export list names something twice, an imported name that is not an instance, or `(..)` on what is not a data type |
 | E0156 | the module claim is missing                                                                                          |
 | E0157 | the module claim names another module                                                                                |
+| E0158 | a `using` list names what the module does not export, or a name twice                                                |
 | E0353 | a name or a tag the module does not export                                                                           |
