@@ -1642,38 +1642,35 @@ functionElimNamed sp x callee arg =
 type Candidates = List Bool -> Maybe String -> Chk
 
 -- | Definitions seen through as `heff.elab.effect` sees them
-sumPaths : Globals.Globals -> Syntax.Tm -> List (List Bool)
-sumPaths g (SIs t) = sumPaths g t
-sumPaths g (SApp (SApp (SGlobal k) a) b) =
+type Step = (Bool, Bool)
+
+stepped : Bool -> Bool -> List (List Step) -> List (List Step)
+stepped side layer places =
+  List.map (\(p : List Step) -> (side, layer) :: p) places
+
+worldPlaces : Globals.Globals -> Syntax.Tm -> List (List Step)
+worldPlaces g (SIs t) = worldPlaces g t
+worldPlaces g (SApp (SApp (SGlobal k) a) b) =
   if worldKey k
   then List.append
-      (List.map (\p -> False :: p) (sumPaths g a))
-      (List.map (\p -> True :: p) (sumPaths g b))
+      (stepped False (k == Syntax.layerKey) (worldPlaces g a))
+      (stepped True (k == Syntax.layerKey) (worldPlaces g b))
   else [Nil]
-sumPaths g (SGlobal k) = case Globals.lookupEntry g k of
-  Just entry -> sumPaths g entry.syntax
+worldPlaces g (SGlobal k) = case Globals.lookupEntry g k of
+  Just entry -> worldPlaces g entry.syntax
   Nothing -> [Nil]
-sumPaths g t = [Nil]
+worldPlaces g t = [Nil]
 
-layerSides : Globals.Globals -> Syntax.Tm -> Maybe (Syntax.Tm, Syntax.Tm)
-layerSides g (SIs t) = layerSides g t
-layerSides g (SApp (SApp (SGlobal k) a) b) =
-  if k == Syntax.layerKey then Just (a, b) else Nothing
-layerSides g (SGlobal k) = case Globals.lookupEntry g k of
-  Just entry -> layerSides g entry.syntax
-  Nothing -> Nothing
-layerSides g t = Nothing
+pathOf : List Step -> List Bool
+pathOf steps = List.map fst steps
 
-onSide : Bool -> List (List Bool) -> List (List Bool)
-onSide side paths = List.map (\(p : List Bool) -> side :: p) paths
+layerIn : List Step -> Bool
+layerIn [] = False
+layerIn ((side, layer) :: rest) = layer || layerIn rest
 
-layersOf : Globals.Globals -> Syntax.Tm -> List (List (List Bool))
-layersOf g t = case layerSides g t of
-  Just (h, w) ->
-    List.append
-      (List.map (onSide False) (layersOf g h))
-      (List.map (onSide True) (layersOf g w))
-  Nothing -> [sumPaths g t]
+anyLayer : List (List Step) -> Bool
+anyLayer [] = False
+anyLayer (p :: rest) = layerIn p || anyLayer rest
 
 worldOf : Syntax.Ty -> Maybe Syntax.Tm
 worldOf (SDecode (SApp (SApp (SGlobal k) h) w)) =
@@ -1709,49 +1706,56 @@ pathSaid path w = "\\p -> " ^ down path
     ^ (if List.null rest && w == Nothing then down rest
        else "(" ^ down rest ^ ")")
 
-bareCandidates : Candidates -> List (List Bool) -> List (String, Chk)
-bareCandidates cand paths =
-  List.map
-    (\(path : List Bool) -> (pathSaid path Nothing, cand path Nothing))
-    paths
+type Placed = { steps : List Step, bare : Bool, said : String, chk : Chk }
 
-throughCandidates : ElabEnv
-                  -> Candidates
-                  -> List (List Bool)
-                  -> List (String, Chk)
-throughCandidates e cand paths =
+placed : Candidates -> List Step -> Maybe String -> Placed
+placed cand steps w =
+  { steps = steps
+  , bare = w == Nothing
+  , said = pathSaid (pathOf steps) w
+  , chk = cand (pathOf steps) w
+  }
+
+bareCandidates : Candidates -> List (List Step) -> List Placed
+bareCandidates cand places =
+  List.map (\(steps : List Step) -> placed cand steps Nothing) places
+
+throughCandidates : ElabEnv -> Candidates -> List (List Step) -> List Placed
+throughCandidates e cand places =
   List.concatMap
-    (\(path : List Bool) ->
+    (\(steps : List Step) ->
        List.map
-         (\(w : Witness) ->
-            (pathSaid path (Just (nameOf w)), cand path (Just (nameOf w))))
+         (\(w : Witness) -> placed cand steps (Just (nameOf w)))
          (instLocals e))
-    paths
+    places
 
-fitsIn : ElabEnv
-       -> Value.Ty
-       -> List (String, Chk)
-       -> Elab (List (String, Chk))
+fitsIn : ElabEnv -> Value.Ty -> List Placed -> Elab (List Placed)
 fitsIn e goal cs =
-  filterM (mo := instanceMonadCo) (\c -> triedCandidate e goal (snd c)) cs
+  filterM
+    (mo := instanceMonadCo)
+    (\(c : Placed) -> triedCandidate e goal c.chk)
+    cs
 
-fitsByLayer : ElabEnv
-            -> Value.Ty
-            -> Candidates
-            -> List (List (List Bool))
-            -> Elab (List (List (String, Chk)))
-fitsByLayer e goal cand [] = pure Nil
-fitsByLayer e goal cand (paths :: rest) = do
-  bare <- fitsIn e goal (bareCandidates cand paths)
-  fits <-
-    if List.null bare then fitsIn e goal (throughCandidates e cand paths)
-    else pure bare
-  others <- fitsByLayer e goal cand rest
-  pure (fits :: others)
+nearer : List Step -> List Step -> Bool
+nearer ((side, layer) :: p) ((side2, layer2) :: q) =
+  if side == side2 then nearer p q else layer && not side
+nearer p q = False
 
-nearestFits : List (List (String, Chk)) -> List (String, Chk)
-nearestFits [] = Nil
-nearestFits (fits :: rest) = if List.null fits then nearestFits rest else fits
+outdone : List Placed -> Placed -> Bool
+outdone [] c = False
+outdone (o :: rest) c = nearer o.steps c.steps || outdone rest c
+
+nearestOf : List Placed -> List Placed -> List Placed
+nearestOf all [] = Nil
+nearestOf all (c :: rest) =
+  if outdone all c then nearestOf all rest else c :: nearestOf all rest
+
+bareOf : List Placed -> List Placed
+bareOf [] = Nil
+bareOf (c :: rest) = if c.bare then c :: bareOf rest else bareOf rest
+
+preferBare : List Placed -> List Placed
+preferBare cs = if List.null (bareOf cs) then cs else bareOf cs
 
 evidenceFound : ElabEnv
               -> Params.Span
@@ -1790,10 +1794,15 @@ evidenceFound e sp hm holeVal goal cand written final = do
            "`_` finds evidence that an effect is in a world, `h <: e`, but this argument is \(goal)")
         "give the argument"
     Just w -> do
-      layers <- fitsByLayer e goal cand (layersOf e.globals w)
-      let ok = List.concat layers
-      let found : (String, Chk) -> Elab Bool = \one -> do
-        el <- runChk (snd one) e goal
+      let places = worldPlaces e.globals w
+      bare <- fitsIn e goal (bareCandidates cand places)
+      through <-
+        if List.null bare || anyLayer places
+        then fitsIn e goal (throughCandidates e cand places)
+        else pure Nil
+      let ok = List.append bare through
+      let found : Placed -> Elab Bool = \one -> do
+        el <- runChk one.chk e goal
         r <-
           solveHole
             e.globals
@@ -1807,7 +1816,7 @@ evidenceFound e sp hm holeVal goal cand written final = do
             traceE
                 sp
                 "instance"
-                (\u -> printing e mc "found \(fst one) : \(goal)")
+                (\u -> printing e mc "found \(one.said) : \(goal)")
             pure True
           Left err ->
             failWithNote
@@ -1829,18 +1838,19 @@ evidenceFound e sp hm holeVal goal cand written final = do
                else "the world has each effect it is given, once: add it, bind the evidence, `{{x : T}} -> ...`, where this is used, or give it: `(x := e)`")
         _ ->
           if inEffect && not final then pure False
-          else case nearestFits layers of
+          else case preferBare (nearestOf ok ok) of
             [one] -> found one
             nearest ->
               failWithNote
                 (a := Bool)
                 sp
                 56
-                (let places = String.join ", " (List.map fst nearest)
+                (let said =
+                   String.join ", " (List.map (\(c : Placed) -> c.said) nearest)
                  in printing
                    e
                    mc
-                   "the effect is in more than one place of the world: \(goal): \(places)")
+                   "the effect is in more than one place of the world: \(goal): \(said)")
                 "give the argument: the one place meant"
 
 evidenceArg : ElabEnv -> Params.Span -> Value.Ty -> String -> Elab Memoed.El
