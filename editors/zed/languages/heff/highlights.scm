@@ -23,6 +23,8 @@
   "type"
   "theory"
   "import"
+  "as"
+  "using"
 ] @keyword
 
 (watch) @keyword

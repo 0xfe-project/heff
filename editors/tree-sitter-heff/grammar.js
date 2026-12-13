@@ -86,7 +86,26 @@ module.exports = grammar({
     // `module m`, `module (x, T(..))`
     module_header: (_) => "module",
 
-    import: ($) => prec(1, seq("import", field("path", $._path))),
+    // `import a.b`, `import a.b as M`, `import a.b as M using (x, T, (++))`:
+    // `using` a word only here
+    import: ($) =>
+      prec.right(
+        1,
+        seq(
+          "import",
+          field("path", $._path),
+          optional(
+            seq(
+              "as",
+              field("alias", $.constructor),
+              optional(seq("using", field("using", $.using_list))),
+            ),
+          ),
+        ),
+      ),
+
+    using_list: ($) =>
+      seq("(", repeat(choice($.name, $.constructor, $.operator_name, ",", $._newline, $._indent)), ")"),
 
     _path: ($) => prec.right(seq($.name, repeat($.field))),
 
