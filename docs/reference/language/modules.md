@@ -130,6 +130,36 @@ code r = Rune.toInt r
 A local name `M` hides an alias `M`: where `M` is a variable, `M.x` is
 its field.
 
+## Type namespaces
+
+```haskell
+data Shape = Square Int | Rect Int Int
+
+Shape.area : Shape -> Int
+Shape.area (Square n) = n * n
+Shape.area (Rect w h) = w * h
+```
+
+A type's name is also a namespace. A top-level definition `T.f` puts `f`
+in the namespace of the type `T`, which must be in scope there (E0308).
+Any module that sees `T` may add to it: the prelude's `Id.run` is in the
+namespace of its `Id`, and a module importing `Shape` may define
+`Shape.double`.
+
+An entry is a name like any other: listed in an export list,
+`module shapes (Shape(..), Shape.area)`, and in a `using` list,
+`import shapes as Shapes using (Shape.area)`; through an alias alone it
+is `Shapes.Shape.area`. `T.f` finds `f` among the entries for `T` of
+every module imported openly or by `using`, and two of them that define
+it are E0330, as for any name.
+
+A module imported by the name of a type, `import string as String`, is
+searched together with the type's namespace: `String.length` is the
+module's, `String.shout` the namespace's. A name both have is E0360.
+
+`.` after a value is still its field: only a type's name has a
+namespace.
+
 ## Defining a name once
 
 A module defines each name once. A second signature, `data`, `type`,
@@ -149,3 +179,4 @@ Tags are not definitions: two data types may have tags of the same name.
 | E0157 | the module claim names another module                                                                                |
 | E0158 | a `using` list names what the module does not export, or a name twice                                                |
 | E0353 | a name or a tag the module does not export                                                                           |
+| E0360 | `T.x` that both the module imported as `T` and the namespace of the type `T` have                                    |

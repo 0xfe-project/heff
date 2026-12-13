@@ -10,6 +10,7 @@
 
 (signature name: (name) @function)
 (signature name: (operator_name (operator) @function))
+(signature name: (namespaced_name (field) @function))
 (local_signature name: (name) @function)
 (local_signature name: (operator_name (operator) @function))
 (declaration name: (constructor) @type)

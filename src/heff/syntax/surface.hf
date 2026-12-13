@@ -1246,21 +1246,23 @@ withFields e fs =
     e
     (List.map (\(f : CST.Token) -> At (EProject f.text) (spanT f)) fs)
 
--- (`M.x` is a name `M`, an import's alias, gives)
-qualifiedBy : St -> CST.Token -> List CST.Token -> Bool
-qualifiedBy s t (f :: _) = s.known (t.text ^ "." ^ f.text)
-qualifiedBy s t [] = False
+qualifiedBy : St -> CST.Token -> List CST.Token -> Int
+qualifiedBy s t (f :: g :: _) =
+  if s.known (t.text ^ "." ^ f.text ^ "." ^ g.text) then 2
+  else if s.known (t.text ^ "." ^ f.text) then 1
+  else 0
+qualifiedBy s t [f] = if s.known (t.text ^ "." ^ f.text) then 1 else 0
+qualifiedBy s t [] = 0
 
--- (`M.x`, a definition of the module imported as `M`, and the fields
--- after it)
-qualifiedE : CST.Token -> List CST.Token -> Presyntax.Expr
-qualifiedE t (f :: rest) =
+qualifiedE : CST.Token -> Int -> List CST.Token -> Presyntax.Expr
+qualifiedE t 2 (f :: g :: rest) =
+  withFields
+    (At (EVar (t.text ^ "." ^ f.text ^ "." ^ g.text)) (spanTT t g))
+    rest
+qualifiedE t n (f :: rest) =
   withFields (At (EVar (t.text ^ "." ^ f.text)) (spanTT t f)) rest
-qualifiedE t [] = At (ETag t.text) (spanT t)
+qualifiedE t n [] = At (ETag t.text) (spanT t)
 
--- | a capitalised name: a variable or a definition in scope, or a tag;
--- | `M.x`, a definition of the module imported as `M` -- unless `M` is a
--- | variable here, which hides the alias
 conAtom : CST.Token -> List CST.Token -> P Presyntax.Expr
 conAtom t fs = do
   local <- pGets (\s -> List.elem t.text s.scope)
@@ -1268,20 +1270,16 @@ conAtom t fs = do
   inScope <- pGets (\s -> local || s.known t.text)
   pure
       (if local then withFields (At (EVar t.text) (spanT t)) fs
-       else if qualified then qualifiedE t fs
+       else if qualified > 0 then qualifiedE t qualified fs
        else if inScope then withFields (At (EVar t.text) (spanT t)) fs
        else withFields (At (ETag t.text) (spanT t)) fs)
 
--- | a capitalised keyword with fields, `Rune.x`: where `Rune` is an
--- | import's alias, a definition of the module imported as `Rune` (or, if
--- | it has no `x`, the module, as for any alias) -- a type has no fields;
--- | else the keyword
 kwAtom : CST.Token -> List CST.Token -> P Presyntax.Expr
 kwAtom t fs = do
   qualified <- pGets (\s -> qualifiedBy s t fs)
   aliased <- pGets (\s -> s.known t.text)
   pure
-      (if qualified then qualifiedE t fs
+      (if qualified > 0 then qualifiedE t qualified fs
        else if aliased then withFields (At (EVar t.text) (spanT t)) fs
        else withFields (atomTok t) fs)
 
@@ -2706,6 +2704,7 @@ type DeclName = { name : String, span : Params.Span }
 
 declNameOf : List CST.Token -> DeclName
 declNameOf [t, op, c] = { name = op.text, span = spanT op }
+declNameOf [t, f] = { name = t.text ^ "." ^ f.text, span = spanTT t f }
 declNameOf (t :: rest) = { name = t.text, span = spanT t }
 declNameOf [] = { name = "", span = mkSpan 0 0 }
 
@@ -4564,6 +4563,15 @@ sigNamesFrom ts k acc = case Array.index k ts of
       else if u.text == "," then sigNamesFrom ts (k + 2) (nameOnto t acc)
       else Nil
 
+namespacedSig : Array Lex.Tok -> Int -> Lex.Tok -> Lex.Tok -> Bool
+namespacedSig ts k t u =
+  (t.kind == "con" || t.kind == "kw")
+  && u.kind == "field"
+  && u.start == t.end
+  && (case Array.index (k + 2) ts of
+      Just v -> (v.kind == "sym" && isAnnText v.text) || v.text == ","
+      Nothing -> False)
+
 -- | the names a file defines (so that a capitalised one is not a tag)
 -- (`inMutual`: under `mutual`, where a signature is indented)
 prescanGo : Array Lex.Tok -> Int -> Bool -> List String -> List String
@@ -4572,7 +4580,13 @@ prescanGo ts k inMutual acc = case Array.index k ts of
   Just t -> case Array.index (k + 1) ts of
     Nothing -> prescanGo ts (k + 1) inMutual acc
     Just u ->
-      if t.first && t.col == 0 && t.kind == "kw" && t.text == "mutual"
+      if t.first && (t.col == 0 || inMutual) && namespacedSig ts k t u
+      then prescanGo
+          ts
+          (k + 1)
+          (inMutual && t.col > 0)
+          ((t.text ^ "." ^ u.text) :: acc)
+      else if t.first && t.col == 0 && t.kind == "kw" && t.text == "mutual"
       then prescanGo ts (k + 1) True acc
       else if t.first
               && (t.col == 0 || inMutual)

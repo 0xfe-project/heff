@@ -10,6 +10,7 @@
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
 - `import m as M using (x, y)` has `m` by the name `M` and the names listed unqualified too: `import exception as Exception using (throw, recover)`.
+- A type's name is a namespace: a top-level `T.f` puts `f` in the namespace of the type `T`, exported and imported as any name, and searched together with a module imported as `T`; `Id.run : {a : Type} -> Id a -> a`.
 
 ### Standard library
 
