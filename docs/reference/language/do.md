@@ -35,7 +35,7 @@ every value
 -- | >>> sumEvens [1, 2, 4, 2000000, 6]
 -- | 6
 sumEvens : List Int -> Int
-sumEvens xs = run do
+sumEvens xs = Id.run do
   let mut total = 0
   for x in xs do
     if x % 2 /= 0 then continue
@@ -46,7 +46,7 @@ sumEvens xs = run do
 -- | >>> firstLong ["a", "abcd", "xyz"]
 -- | Just ("abcd")
 firstLong : List String -> Maybe String
-firstLong ws = run do
+firstLong ws = Id.run do
   for w in ws do
     if String.length w > 3 then return (Just w)
   Nothing
@@ -87,8 +87,8 @@ as a list, a string (each `Rune`) or `range a b`.
 
 ## Pure code
 
-`run do ...` writes pure code as statements, as the examples above do.
-`run : Id a -> a` uses the identity monad.
+`Id.run do ...` writes pure code as statements, as the examples above do.
+`Id.run : Id a -> a` uses the identity monad.
 
 Loops compile to tail calls, so they do not grow the stack, in pure code
 or in `Co`.

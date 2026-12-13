@@ -10,9 +10,11 @@
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
 - `import m as M using (x, y)` has `m` by the name `M` and the names listed unqualified too: `import exception as Exception using (throw, recover)`.
+- A type's name is a namespace: a top-level `T.f` puts `f` in the namespace of the type `T`, exported and imported as any name, and searched together with a module imported as `T`; `Id.run : {a : Type} -> Id a -> a`.
 
 ### Standard library
 
+- Breaking: the prelude's `run` is `Id.run`: `Id.run do ...`.
 - Breaking: exception's `attempt` is `toEither`: `Exception.toEither String (parsed s)`.
 - Breaking: the prelude's `either` is `Either.fold`, in the module `either` that every module has as `Either` without importing it: `Either.fold show (\s -> s) r`.
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.

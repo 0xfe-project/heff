@@ -38,7 +38,7 @@ module.exports = grammar({
 
   word: ($) => $.name,
 
-  conflicts: ($) => [[$.operator_name, $._item], [$.signature, $.keyword], [$.signature, $._item]],
+  conflicts: ($) => [[$.operator_name, $._item], [$.namespaced_name, $._item], [$.signature, $.keyword], [$.signature, $._item]],
 
   rules: {
     source_file: ($) =>
@@ -66,19 +66,21 @@ module.exports = grammar({
 
     _head: ($) => choice($.signature, $.declaration, $.module_header, $.import, $.watch),
 
-    // `x : A`, `(::) : A`, `primitive f : A`, `instance i : A`, at the start
-    // of a line (a `where`'s too), not `x :: xs`
+    // `x : A`, `(::) : A`, `T.f : A`, `primitive f : A`, `instance i : A`,
+    // at the start of a line (a `where`'s too), not `x :: xs`
     signature: ($) =>
       prec.dynamic(
         1,
         seq(
           optional(field("keyword", choice("primitive", "instance"))),
-          field("name", choice($.name, $.operator_name)),
+          field("name", choice($.name, $.operator_name, $.namespaced_name)),
           ":",
         ),
       ),
 
     operator_name: ($) => seq("(", $.operator, ")"),
+
+    namespaced_name: ($) => seq($.constructor, $.field),
 
     // `data T`, `type T`, `theory T`: the type it makes
     declaration: ($) => prec(1, seq(choice("data", "type", "theory"), field("name", $.constructor))),
@@ -105,7 +107,7 @@ module.exports = grammar({
       ),
 
     using_list: ($) =>
-      seq("(", repeat(choice($.name, $.constructor, $.operator_name, ",", $._newline, $._indent)), ")"),
+      seq("(", repeat(choice($.name, $.constructor, $.field, $.operator_name, ",", $._newline, $._indent)), ")"),
 
     _path: ($) => prec.right(seq($.name, repeat($.field))),
 

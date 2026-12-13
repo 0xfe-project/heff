@@ -11,6 +11,7 @@ import heff.elab.clauses as Clauses
 import heff.elab.conversion as Conversion
 import heff.syntax.diagnostic
 import heff.util.dict as Dict
+import heff.elab.fixed as Fixed
 import heff.elab.environment
 import heff.elab.globals as Globals
 import heff.elab.memoed as Memoed
@@ -394,6 +395,7 @@ opPat g (At (PatOp x xsp args) _) = case Globals.resolve g x of
       else notTagSynonym x xsp
     Nothing -> notTagSynonym x xsp
   Ambiguous ks -> failWith xsp 30 (Globals.ambiguousMsg g x ks)
+  Clash k k2 -> failWith xsp 60 (Globals.clashMsg x k k2)
   Broken -> failElsewhere xsp ("uses " ^ x ^ ", which does not elaborate")
   Unbound -> failP xsp 3 ("no such operator " ^ x ^ " in scope")
 opPat g (At (PatRecord fs) sp) = do
@@ -1615,6 +1617,50 @@ elabBody key g n d a = do
   mc <- gets (\c -> c.metas)
   elabOut key g d (declaresInstance n) (Unify.zonkTy mc a.stx) mc body
 
+typeFormer : Syntax.Ty -> Bool
+typeFormer (SU _) = True
+typeFormer (SFunction _ _ (MkAbs _ t) _ _) = typeFormer t
+typeFormer (SFunction _ _ (AbsConst t) _ _) = typeFormer t
+typeFormer _ = False
+
+builtinTypeName : String -> Bool
+builtinTypeName x =
+  List.elem x ["Int", "Float64", "String", "Rune", "Array"]
+  || Fixed.isFixedName x
+
+noNamespace : Params.Span -> String -> String -> Elab Unit
+noNamespace sp f t =
+  failWith
+    sp
+    8
+    ("`"
+     ^ f
+     ^ "` is in the namespace of the type `"
+     ^ t
+     ^ "`, and no type `"
+     ^ t
+     ^ "` is in scope")
+
+namespaceIn : Globals.Globals -> Params.Span -> String -> String -> Elab Unit
+namespaceIn g sp f t =
+  if builtinTypeName t then pure MkUnit
+  else case Globals.resolve g t of
+    Defined _ e ->
+      if typeFormer e.tySyntax then pure MkUnit else noNamespace sp f t
+    Broken -> pure MkUnit
+    _ -> noNamespace sp f t
+
+namespaceOwned : Globals.Globals -> Presyntax.Declaration -> Elab Unit
+namespaceOwned g (At (DeclEquations f fsp _ _ _) _) =
+  if String.length f > 0
+     && 65 <= String.byteAt 0 f
+     && String.byteAt 0 f <= 90
+  then case String.indexOf "." 0 f of
+    Just dot -> namespaceIn g fsp f (String.slice 0 dot f)
+    Nothing -> pure MkUnit
+  else pure MkUnit
+namespaceOwned g _ = pure MkUnit
+
 -- | A definition whose type elaborates and whose body does not is a
 -- | definition still, `failed`: an error hole of its type.
 elabDecl : (String -> String)
@@ -1623,6 +1669,7 @@ elabDecl : (String -> String)
          -> Elab Elaborated
 elabDecl key g n = do
   modify (setSelfKey Nothing)
+  namespaceOwned g n
   d <- declJudgment n
   a <- Rules.runTyp d.ty (emptyElabEnv Rules.evidenceSearch g)
   recoveredCheck
