@@ -7355,6 +7355,7 @@ struct HeffWait {
   int wakefd;
   int cut;
   int64_t asked;
+  int outlives;
 };
 
 typedef struct HeffCutQ {
@@ -8564,7 +8565,7 @@ HEFF_FN V heff_outside(HeffWait *w, V f, V k) {
   w->custody = 0;
   w->cut = 0;
   w->asked = w->until;
-  int cut = heff_wait_custodied ? heff_wait_custodied(w) : 0;
+  int cut = heff_wait_custodied && !w->outlives ? heff_wait_custodied(w) : 0;
   if (heff_group) {
     w->f = f;
     w->k = k;
