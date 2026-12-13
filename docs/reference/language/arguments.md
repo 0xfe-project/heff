@@ -136,7 +136,7 @@ search into an error, but never into a different answer. Evidence that
 an effect is in a world, `h <: e`, that no instance in scope is, is
 found by where `h` is in the world instead, as `(x := _)` finds it (see
 [giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)):
-none is E0355; more than one place is the nearest's.
+none is E0355, more than one E0356.
 
 An instance may take implicit and instance arguments of its own:
 
