@@ -1,0 +1,157 @@
+-- std.http.bocserver's request hooks, by C alone, driven by Node.js
+-- (the tests' peers, `hooks`).
+--
+--   main PORT: served there, a body 16 bytes at most; until asked for
+--        `/stop`
+--
+-- `begun` keeps each request's target; `ended` adds a line of each
+-- exchange to a log: its target or `unparsed`, its status, why its
+-- connection closed, what `begun` kept, whether it came after another
+-- on its connection, and the bytes read and written.  `/log`, the
+-- lines so far, sorted; `/stream`, three pieces, then finished;
+-- `/stop`, the listener closed.
+
+module test.node.boc-hooks
+
+import boc as BOC
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import std.http.bocserver as BocServer
+import std.http.server as Server
+import std.io
+import std.net as Net
+import std.process
+import std.time
+import resource
+import string as String
+
+type Log = BOC.Cown (List String)
+
+asked : Int -> Either Bytes Server.Request -> String
+asked n (Right r) = r.method ^ " " ^ r.target
+asked n (Left b) = "unparsed, all read " ^ debug (Bytes.length b == n)
+
+counted : Int -> String
+counted n = if n > 65536 then "past 64 KiB" else debug n
+
+statusSaid : Maybe Int -> String
+statusSaid (Just n) = debug n
+statusSaid Nothing = "none"
+
+closedSaid : Maybe BocServer.Closed -> String
+closedSaid (Just why) = debug why
+closedSaid Nothing = "kept"
+
+keptSaid : Maybe String -> String
+keptSaid (Just t) = t
+keptSaid Nothing = "-"
+
+lineOf : Maybe String -> BocServer.Exchanged -> String
+lineOf k x =
+  asked x.read x.request
+  ^ " | "
+  ^ statusSaid x.status
+  ^ " | "
+  ^ closedSaid x.closed
+  ^ " | begun "
+  ^ keptSaid k
+  ^ " | reused "
+  ^ debug x.reused
+  ^ " | read "
+  ^ counted x.read
+  ^ " | written "
+  ^ debug (x.written > 0)
+
+started : {e : HFunctor} -> Server.Request -> Co e String
+started r = pure r.target
+
+logged : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> Log
+       -> Maybe String
+       -> BocServer.Exchanged
+       -> Co e Unit
+logged log k x = do
+  with l := log do
+    l := lineOf k x :: l
+
+pieces : {f : HFunctor}
+       -> {{bc : BOC.boc <: f}}
+       -> BocServer.Sender Bytes
+       -> Co f Unit
+pieces out = do
+  BocServer.send out b["one\n"]
+  BocServer.send out b["two\n"]
+  BocServer.send out b["three\n"]
+  BocServer.finish out
+
+answering : {e : HFunctor}
+          -> {rg : Type}
+          -> {{bc : BOC.boc <: e}}
+          -> {{nt : Net.net <: e}}
+          -> Log
+          -> With rg Net.TcpListener
+          -> Server.Request
+          -> BocServer.Responder e Empty
+          -> Co (exception Empty <+> e) Unit
+answering log l r respond =
+  if r.target == "/log"
+  then do
+    with x := log do
+      respond
+          (Whole
+             (Server.plain
+                200
+                (String.join "\n" (List.sortBy compare x) ^ "\n")))
+  else if r.target == "/stream"
+  then respond
+      (Streamed
+         { status = 200, headers = [("Content-Type", "text/plain")] }
+         { opened = pieces, gone = \out -> pure () })
+  else if r.target == "/stop"
+  then do
+    respond (Whole (Server.plain 200 "stopping"))
+    _ <- Net.closeListener l
+    pure ()
+  else respond (Whole (Server.plain 200 r.target))
+
+program : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{io : stdio <: e}}
+        -> {{clock : time <: e}}
+        -> {{nt : Net.net <: e}}
+        -> {{sys : process <: e}}
+        -> Co e Unit
+program = do
+  argv <- args
+  log <- BOC.newCown Nil
+  r <-
+    Net.withListener
+      { host = "127.0.0.1"
+      , port = fromMaybe 0 (parseInt (fromMaybe "" (List.head argv)))
+      }
+      128
+      (\l ->
+         BocServer.serve
+           (body := 16)
+           Empty
+           (kept := String)
+           (begun := Just started)
+           (ended := Just (logged log))
+           l
+           (answering (e := e) log l))
+  case r of
+    Left err -> print (show err)
+    Right u -> pure ()
+
+main : Co
+       (BOC.boc
+        <+> Custodian.custodian
+        <+> stdio
+        <+> time
+        <+> Net.net
+        <+> process)
+       Unit
+main = program
