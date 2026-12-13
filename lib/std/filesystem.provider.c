@@ -702,6 +702,8 @@ typedef struct {
                      //  as it is closed; 0 for none)
   char *path;        // (the path it was opened by, as the program wrote
                      //  it, a failure's; a standard stream's, `<stdin>`)
+  char *temp;
+  char *target;
 } FsFile;
 
 // (the standard streams' files, once asked for: one each, kept, so
@@ -722,17 +724,22 @@ static void fs_unref(FsFile *h) {
   fs_unmap(h);
   free(h->buf);
   free(h->path);
+  free(h->temp);
+  free(h->target);
   h->magic = 0;
   free(h);
 }
 
-// (the program's last reference to it dropped: closed, unless the
-// `with` closed it or it is a standard stream, which stays open)
 static void fs_let_go(void *x) {
   FsFile *h = x;
   if (h->standard < 0 && h->fd >= 0) {
     close(h->fd);
     h->fd = -1;
+  }
+  if (h->temp) {
+    unlink(h->temp);
+    free(h->temp);
+    h->temp = NULL;
   }
   fs_unmap(h);
   fs_unref(h);
@@ -1582,15 +1589,16 @@ static V fs_read_link(const FsPath *p) {
 #endif
 }
 
-// (`p`'s mode set: `Right MkUnit`, or `Left` why not)
-static V fs_set_mode(const FsPath *p, int64_t mode) {
-  const char *path = p->full;
+static int fs_chmod(const char *path, int64_t mode) {
 #ifdef _WIN32
-  int r = chmod(path, (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD);
+  return chmod(path, (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD);
 #else
-  int r = chmod(path, (mode_t)(mode & 07777));
+  return chmod(path, (mode_t)(mode & 07777));
 #endif
-  return r == 0 ? fs_done() : fs_left_at(errno, p->given);
+}
+
+static V fs_set_mode(const FsPath *p, int64_t mode) {
+  return fs_chmod(p->full, mode) == 0 ? fs_done() : fs_left_at(errno, p->given);
 }
 
 // (`p` opened as `OpenPath` says: `Right` the file, the host's own;
@@ -1618,10 +1626,44 @@ static V fs_open(const FsPath *p, int64_t access, int create, int truncate, int 
   return fs_right(fs_value(fs_new(fd, -1, heff_strdup(p->given))));
 }
 
-// (a file closed, but a standard stream: what waits on it told so, not
-// polled closed; errno, where it failed.  Done once: closed, the file's
-// operations are `EBADF`, and letting it go frees only what holds it)
-static int fs_close(FsFile *h) {
+static V fs_open_beside(const FsPath *p, int64_t access, int64_t mode) {
+  int flags = (access == 3 ? O_RDWR : O_WRONLY) | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY;
+  size_t n = strlen(p->full) + 32;
+  char *temp = heff_alloc(n);
+  int fd = -1;
+  for (int i = 0; i < 100 && fd < 0; i++) {
+    snprintf(temp, n, "%s.%d.new", p->full, i);
+    do fd = open(temp, flags, (int)(mode & 07777)); while (fd < 0 && errno == EINTR);
+    if (fd < 0 && errno != EEXIST) break;
+  }
+  if (fd < 0) {
+    int err = errno;
+    free(temp);
+    return fs_left_at(err, p->given);
+  }
+  FsFile *h = fs_new(fd, -1, heff_strdup(p->given));
+  h->temp = temp;
+  h->target = heff_strdup(p->full);
+  return fs_right(fs_value(h));
+}
+
+static int fs_put_in_place(FsFile *h) {
+  struct stat st;
+  if (stat(h->target, &st) == 0 && fs_chmod(h->temp, (int64_t)st.st_mode) != 0) {
+    int err = errno;
+    unlink(h->temp);
+    return err;
+  }
+  FsWhy why = { 0 };
+  if (heff_replace(h->temp, h->target, &why)) return 0;
+  if (why.at && strcmp(why.at, h->temp) == 0) unlink(h->temp);
+  int err = why.err;
+  free(why.at);
+  free(why.other);
+  return err;
+}
+
+static int fs_close(FsFile *h, int commit) {
   int err = 0;
   if (h->port && h->fd >= 0) {
     FsFile *s = fs_standard[h->port - 1];
@@ -1636,6 +1678,12 @@ static int fs_close(FsFile *h) {
     h->fd = -1;
   }
   fs_unmap(h);
+  if (h->temp) {
+    if (err || !commit) unlink(h->temp);
+    else err = fs_put_in_place(h);
+    free(h->temp);
+    h->temp = NULL;
+  }
   return err;
 }
 
@@ -1705,6 +1753,18 @@ static V heff_provider_filesystem(V p, V k) {
                   heff_field(p, 4) == NTAG(TAG_True), mode);
     fs_path_free(&path);
     return fs_answered(p, 6, r, k);
+  }
+  case TAG_OpenBeside: {
+    FsPath path;
+    int64_t access, mode;
+    V r;
+    if (!fs_path(&path, heff_field(p, 0))) r = fs_invalid(heff_field(p, 0));
+    else if (!fs_int(heff_field(p, 1), &access) || !fs_int(heff_field(p, 2), &mode))
+      r = fs_left_at(EINVAL, path.given);
+    else
+      r = fs_open_beside(&path, access, mode);
+    fs_path_free(&path);
+    return fs_answered(p, 3, r, k);
   }
   case TAG_Standard: {
     static const char *const names[3] = { "<stdin>", "<stdout>", "<stderr>" };
@@ -1826,7 +1886,12 @@ static V heff_provider_filesystem(V p, V k) {
   }
   case TAG_CloseFile: {
     FsFile *h = fs_file(heff_field(p, 0));
-    int err = fs_close(h);
+    int err = fs_close(h, 1);
+    return fs_answered(p, 1, err ? fs_left_file(h, err) : fs_done(), k);
+  }
+  case TAG_DiscardFile: {
+    FsFile *h = fs_file(heff_field(p, 0));
+    int err = fs_close(h, 0);
     return fs_answered(p, 1, err ? fs_left_file(h, err) : fs_done(), k);
   }
   default:

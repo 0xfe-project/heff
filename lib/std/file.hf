@@ -124,10 +124,7 @@ module std.file
   , copyOpen
   , instanceBinderOpen
   , instanceHolderOpen
-  , Replacing
-  , replacing
-  , instanceBinderReplacing
-  , instanceHolderReplacing
+  , discard
   )
 
 import bytes as Bytes
@@ -294,16 +291,47 @@ answered : {e : HFunctor}
 answered (Left err) = throw err
 answered (Right x) = pure x
 
+openedBeside : {e : HFunctor}
+             -> {{ev : filesystem <: e}}
+             -> Access
+             -> Path
+             -> Co e (Either FileError File)
+openedBeside Read path =
+  op (ev (OpenBeside (render path) 1 0o666 (\r -> r))) val
+openedBeside (Write w) path =
+  op (ev (OpenBeside (render path) 1 w.permissions (\r -> r))) val
+openedBeside (ReadWrite w) path =
+  op (ev (OpenBeside (render path) 3 w.permissions (\r -> r))) val
+
+openedFor : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> Bool
+          -> Access
+          -> Path
+          -> Co e (Either FileError File)
+openedFor False access path = opened access path
+openedFor True access path = openedBeside access path
+
 -- | `path` opened for `access`, reading unless said (`open (access :=
 -- | Write {}) p`): the file, the host's own; where it does not open, why
 -- | is thrown.
+-- |
+-- | `replacing := True` writes a new file in place of `path`: made
+-- | beside it, in its directory, never through a link, `path` left as
+-- | it is until `close`, which puts it on the disk, gives it the mode of
+-- | the file at `path` where there is one, and moves it there at once --
+-- | what reads `path` reads the old file or the new one, whole.  Where
+-- | that fails, why is thrown, `path` left as it was.  A file `discard`ed,
+-- | or dropped unclosed, is removed.  `access` says only its
+-- | permissions, and whether it is read too.
 open : {e : HFunctor}
      -> {{ev : filesystem <: e}}
      -> {{ex : exception FileError <: e}}
      -> {access : Access := Read}
      -> (path : Path)
+     -> {replacing : Bool := False}
      -> Co e File
-open path = bind (opened access path) answered
+open path = bind (openedFor replacing access path) answered
 
 -- | The file closed; where it does not close -- a write the disk did not
 -- | take -- why is thrown.  A standard stream is left open.
@@ -313,6 +341,11 @@ close : {e : HFunctor}
       -> File
       -> Co e Unit
 close f = bind (op (ev (CloseFile f (\r -> r))) val) answered
+
+-- | The file closed, but not put in place: one opened `replacing` is
+-- | removed, `path` left as it was.  Whether it closed is not said.
+discard : {e : HFunctor} -> {{ev : filesystem <: e}} -> File -> Co e Unit
+discard f = bind (op (ev (DiscardFile f (\r -> r))) val) (\r -> pure ())
 
 -- (a port of its own on standard stream `i`: a copy of its descriptor,
 -- what the stream read ahead handed to it, and back as it is closed)
@@ -627,13 +660,28 @@ copyOpen from to = copyFrom 0
 instance instanceBinderOpen : {e : HFunctor} -> Binder (Co e File)
 instanceBinderOpen = { Contents = \w s -> File, Result = \r -> r }
 
+closedAfter : {e : HFunctor}
+            -> {r : Type}
+            -> {{ev : filesystem <: e}}
+            -> {{ex : exception FileError <: e}}
+            -> {{cu : custodian <: e}}
+            -> (File -> Co e (r, File))
+            -> File
+            -> Co e r
+closedAfter body f = do
+  t <- kept (discard f)
+  p <- body f
+  dropped t
+  close f
+  pure (fst p)
+
 -- | A file `open` opens, held by a `with`: opened, the body run with it,
 -- | and closed when the body ends.  A file that does not open is thrown
 -- | (a `FileError`), the body not run; one that does not close -- a
--- | write the disk did not take -- is thrown once the body has ended.
--- | Should the body be left otherwise -- a throw heard outside it, a
--- | handler between that drops the continuation -- the file is closed
--- | where the program drops its last reference to it.
+-- | write the disk did not take, a file `replacing` not put in place --
+-- | is thrown once the body has ended.  Should the body be left
+-- | otherwise -- a throw heard outside it, a handler between that drops
+-- | the continuation -- the file is `discard`ed.
 instance instanceHolderOpen : {e : HFunctor}
                             -> {{ev : filesystem <: e}}
                             -> {{ex : exception FileError <: e}}
@@ -646,83 +694,5 @@ instance instanceHolderOpen : {e : HFunctor}
                               (\r -> r)
 instanceHolderOpen =
   { held = \opening written body ->
-        held
-          opening
-          close
-          (\f -> bind (body (s := Unit) (inside f)) (\p -> pure (fst p)))
-  }
-
--- | A file written in place of `path` by a `with`, `with f := File.replacing
--- | path do ...`: made beside it, never through a link, and written by
--- | the body, `path` left as it is meanwhile.
-data Replacing = MkReplacing Path
-
--- | A file to write in place of `path`, held by a `with`.
-replacing : Path -> Replacing
-replacing path = MkReplacing path
-
--- | A `with` of a file `replacing` makes, `with f := File.replacing path
--- | do ...`: its name the file open to write, and the `with` comes to
--- | what its body came to.
-instance instanceBinderReplacing : Binder Replacing
-instanceBinderReplacing = { Contents = \w s -> File, Result = \r -> r }
-
--- (the file made beside, at `temp`, open as `f`, let go of: closed and
--- removed, whatever either comes to)
-abandonedBeside : {e : HFunctor}
-                -> {{ev : filesystem <: e}}
-                -> String
-                -> File
-                -> Co e Unit
-abandonedBeside temp f = do
-  closed <- op (ev (CloseFile f (\r -> r))) val
-  gone <- op (ev (Remove temp (\r -> r))) val
-  pure ()
-
--- (the body run with the file made beside `path`, kept until the body
--- ends, then put in its place; the block left otherwise, the file
--- removed)
-replacedWith : {e : HFunctor}
-             -> {r : Type}
-             -> {{ev : filesystem <: e}}
-             -> {{ex : exception FileError <: e}}
-             -> {{cu : custodian <: e}}
-             -> Path
-             -> (File -> Co e (r, File))
-             -> Either FileError (String, File)
-             -> Co e r
-replacedWith path body (Left err) = throw err
-replacedWith path body (Right (temp, f)) = do
-  t <- kept (abandonedBeside temp f)
-  p <- body f
-  dropped t
-  placed <- putInPlace path temp f (Right MkUnit)
-  answered placed
-  pure (fst p)
-
--- | A file `replacing` makes, held by a `with`: made beside `path`, in
--- | its directory, the body run with it open to write, and, the body
--- | ended, closed, given the mode of the file at `path` where there is
--- | one, put on the disk itself and moved there at once -- what reads
--- | `path` reads the old file or the new one, whole.  A file that is not
--- | made, or not put in place, is thrown (a `FileError`), `path` left as
--- | it was.  Should the body be left otherwise -- a throw heard outside
--- | it, a handler between that drops the continuation -- the file is
--- | closed and removed, `path` left as it was.
-instance instanceHolderReplacing : {e : HFunctor}
-                                 -> {{ev : filesystem <: e}}
-                                 -> {{ex : exception FileError <: e}}
-                                 -> {{cu : custodian <: e}}
-                                 -> Holder
-                                   e
-                                   Replacing
-                                   (\s -> File)
-                                   (\x -> x)
-                                   (\r -> r)
-instanceHolderReplacing =
-  { held = \c written body -> case c of
-      MkReplacing path ->
-        bind
-          (madeBeside path)
-          (replacedWith path (\f -> body (s := Unit) f))
+        bind opening (closedAfter (\f -> body (s := Unit) f))
   }
