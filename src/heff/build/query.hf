@@ -22,6 +22,9 @@ sameSpan a b = a.start == b.start && a.end == b.end
 mkSpan : Int -> Int -> Params.Span
 mkSpan s e = { start = s, end = e }
 
+atOff : Int -> Params.Span -> Bool
+atOff off sp = sp.start <= off && off <= sp.end
+
 isNameChar : Int -> Bool
 isNameChar c =
   c == 95
@@ -228,8 +231,8 @@ localCompletions c offset typed =
             (\(b : Locals.Binder) -> String.startsWith typed b.name)
             (Locals.inScopeAt c.decls offset))
 
-completionsAt : Driver.Checked -> Int -> List Completion
-completionsAt c offset =
+scopeCompletions : Driver.Checked -> Int -> List Completion
+scopeCompletions c offset =
   let locals = localCompletions c offset (typedAt c offset)
   in List.sortOn
     (\(a : Completion) -> a.label)
@@ -258,6 +261,72 @@ completionsAt c offset =
                       (List.append
                          (OrdMap.keys c.top.globals.ambiguous)
                          (primitivesIn c.top.globals))))))))
+
+inUsing : String -> Int -> Import.Import -> Bool
+inUsing src off imp = case String.indexOf "(" imp.span.start src of
+  Just open -> open < off && off < imp.span.end
+  Nothing -> False
+
+usingAt : Driver.Checked -> Int -> Maybe Import.Import
+usingAt c off =
+  List.find
+    (\(i : Import.Import) -> inUsing c.source off i)
+    (Import.readImports c.source).imports
+
+aliasIs : Import.Import -> Driver.AliasQ -> Bool
+aliasIs { alias = Just a } q = a == q.alias
+aliasIs { alias = Nothing } q = False
+
+usedModule : List Driver.Checked
+           -> Driver.Checked
+           -> Import.Import
+           -> Maybe Driver.Checked
+usedModule program c imp = case List.find (aliasIs imp) c.aliases of
+  Just q -> Driver.findChecked program q.module
+  Nothing -> Nothing
+
+listedElsewhere : Int -> Import.Import -> Driver.Imported -> Bool
+listedElsewhere off imp o =
+  List.any
+    (\(e : Import.Exposed) -> e.name == o.name && not (atOff off e.span))
+    imp.using
+
+keyDetail : Driver.Checked -> String -> String
+keyDetail m k = case Globals.lookupEntry m.top.globals k of
+  Just e -> Driver.showTySx m.top.globals (Readback.readbackType 0 e.type_)
+  Nothing -> ""
+
+usingCompletion : Driver.Checked -> Driver.Imported -> Completion
+usingCompletion m o =
+  { label = Driver.listedName o.name
+  , detail = keyDetail m o.key
+  , local = False
+  }
+
+usingCompletions : Driver.Checked
+                 -> Int
+                 -> Import.Import
+                 -> Driver.Checked
+                 -> List Completion
+usingCompletions c off imp m =
+  List.sortOn
+    (\(a : Completion) -> a.label)
+    (List.map
+       (usingCompletion m)
+       (List.uniqueOn
+          (\(o : Driver.Imported) -> o.name)
+          (List.keepIf
+             (\(o : Driver.Imported) ->
+                String.startsWith (typedAt c off) o.name
+                && not (listedElsewhere off imp o))
+             (Driver.exportsOf m).given)))
+
+completionsAt : List Driver.Checked -> Driver.Checked -> Int -> List Completion
+completionsAt program c offset = case usingAt c offset of
+  Just imp -> case usedModule program c imp of
+    Just m -> usingCompletions c offset imp m
+    Nothing -> Nil
+  Nothing -> scopeCompletions c offset
 
 type Target = { key : String, member : Maybe String, local : Maybe Params.Span }
 
@@ -372,9 +441,6 @@ definitionIn i k d =
         Just s -> s.span
         Nothing -> nameIn d.c.source i.name d.span
   }
-
-atOff : Int -> Params.Span -> Bool
-atOff off sp = sp.start <= off && off <= sp.end
 
 atLocal : Int -> Locals.Local -> Bool
 atLocal off l = atOff off l.binder || List.any (\sp -> atOff off sp) l.uses
