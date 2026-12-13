@@ -82,10 +82,11 @@ function pages() {
       if (node.type === 'blockquote') aside(node);
       mentions(node);
       const last = node.type === 'heading' ? node.children.at(-1) : null;
-      const id = last?.type === 'text' && / \{#([^}]+)\}$/.exec(last.value);
+      const id = last?.type === 'text' && / \{#([^} ]+)(?: \.([a-z]+))?\}$/.exec(last.value);
       if (id) {
         last.value = last.value.slice(0, -id[0].length);
-        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id: id[1] } };
+        const kind = id[2] ? { 'data-kind': id[2] } : {};
+        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, id: id[1], ...kind } };
       }
       if (node.type === 'link') {
         node.url = pageUrl(known, file.path, dir, node.url);
@@ -112,6 +113,7 @@ export default defineConfig({
       head: [
         { tag: 'script', content: readFileSync(new URL('./src/heff-code.js', import.meta.url), 'utf8') },
         { tag: 'script', content: readFileSync(new URL('./src/sidebar.js', import.meta.url), 'utf8') },
+        { tag: 'script', content: readFileSync(new URL('./src/kinds.js', import.meta.url), 'utf8') },
       ],
       components: { SiteTitle: './src/components/SiteTitle.astro', Banner: './src/components/Banner.astro' },
       sidebar: [
