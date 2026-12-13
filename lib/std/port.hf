@@ -1,7 +1,10 @@
--- A block whose output goes to a file: `with _ := Port.output opening
--- do ...` runs its body with a `stdio` of its own, whose output is
--- written into the file `opening` opens, and closes the file as the
--- body ends.  Use it by a name, `import std.port as Port`.
+-- A block whose standard streams are files: `with _ := Port.output
+-- opening do ...` runs its body with a `stdio` of its own, whose output
+-- is written into the file `opening` opens, and closes the file as the
+-- body ends; `Port.input opening`, one whose input is what the file
+-- holds; `Port.both from to`, both at once.  Each is one `stdio` laid
+-- on the block's, `stdio <+ w`: what the body does that its ports do
+-- not take is the block's.  Use it by a name, `import std.port as Port`.
 --
 -- ```haskell
 -- import co
@@ -44,12 +47,22 @@
 --
 -- What the body writes is kept until 64 kibibytes are, `flush` is
 -- asked, or an effect of the block around is done, and then written.
--- What it writes to the error stream, and what it reads, is the block's.
--- Where the body is left by a throw, the file is `discard`ed, as a
--- `with` of `File.open` does.
+-- What it writes to the error stream is the block's, and so are its
+-- output and its input where no port is set for them.  `readStdin`
+-- reads what is left of the input file, to its end.  Where the body is
+-- left by a throw, the output file is `discard`ed, as a `with` of
+-- `File.open` does.
 
-module std.port (Output, output, instanceBinderOutput, instanceHolderOutput)
+module std.port
+  ( Ports
+  , input
+  , output
+  , both
+  , instanceBinderPorts
+  , instanceHolderPorts
+  )
 
+import bytes as Bytes
 import co
 import custodian
 import exception
@@ -58,16 +71,26 @@ import std.filesystem
 import std.io
 import string as String
 
--- | What a `with _ := Port.output opening` holds: the opening of the
--- | file its body's output is written to.
-data Output (e : HFunctor) = MkOutput (Co e File)
+-- | What a `with _ := Port.output opening` (or `Port.input`, or
+-- | `Port.both`) holds: the openings of the files its body reads from
+-- | and writes to, where it has them.
+data Ports (e : HFunctor)
+  = InputOf (Co e File)
+  | OutputOf (Co e File)
+  | BothOf (Co e File) (Co e File)
+
+-- | The body's input read from the file `opening` opens.
+input : {e : HFunctor} -> (opening : Co e File) -> Ports e
+input opening = InputOf opening
 
 -- | The body's output written to the file `opening` opens.
-output : {e : HFunctor} -> (opening : Co e File) -> Output e
-output opening = MkOutput opening
+output : {e : HFunctor} -> (opening : Co e File) -> Ports e
+output opening = OutputOf opening
 
-opening : {e : HFunctor} -> Output e -> Co e File
-opening (MkOutput o) = o
+-- | The body's input read from the file `from` opens, and its output
+-- | written to the one `to` opens.
+both : {e : HFunctor} -> (from : Co e File) -> (to : Co e File) -> Ports e
+both from to = BothOf from to
 
 pieceMost : Int
 pieceMost = 65536
@@ -80,6 +103,15 @@ writtenOut : {e : HFunctor}
            -> Co e Unit
 writtenOut f "" = pure ()
 writtenOut f s = File.writeString f s
+
+flushedTo : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> {{ex : exception FileError <: e}}
+          -> Maybe File
+          -> String
+          -> Co e Unit
+flushedTo Nothing s = pure ()
+flushedTo (Just f) s = writtenOut f s
 
 goneOn : String -> String -> String
 goneOn "" s = s
@@ -97,6 +129,19 @@ pending f x s =
   if String.length s < pieceMost then val (x, s)
   else bind (File.writeString f s) (\u -> val (x, ""))
 
+readRest : {e : HFunctor}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> File
+         -> String
+         -> Co e String
+readRest g acc =
+  bind
+    (File.readChunk g pieceMost)
+    (\b ->
+       if Bytes.length b == 0 then val acc
+       else readRest g (goneOn acc (Bytes.asString b)))
+
 bufferedFunctor : (e : HFunctor) -> RawFunctor
 bufferedFunctor e =
   { f = \x -> String -> Co e (x, String)
@@ -109,26 +154,31 @@ written : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{ev : filesystem <: e}}
         -> {{ex : exception FileError <: e}}
-        -> File
+        -> Maybe File
+        -> Maybe File
         -> StdioF m a
         -> String
         -> Co e (a, String)
-written f (Write str x) s = pending f x (goneOn s str)
-written f (WriteErr str x) s = bind (writeErr str) (\u -> val (x, s))
-written f (ReadStdin k) s = bind readStdin (\str -> val (k str, s))
-written f (Flush x) s = bind (writtenOut f s) (\u -> val (x, ""))
+written from (Just f) (Write str x) s = pending f x (goneOn s str)
+written from Nothing (Write str x) s = bind (write str) (\u -> val (x, s))
+written from to (WriteErr str x) s = bind (writeErr str) (\u -> val (x, s))
+written (Just g) to (ReadStdin k) s =
+  bind (readRest g "") (\str -> val (k str, s))
+written Nothing to (ReadStdin k) s = bind readStdin (\str -> val (k str, s))
+written from (Just f) (Flush x) s = bind (writtenOut f s) (\u -> val (x, ""))
+written from Nothing (Flush x) s = bind flush (\u -> val (x, s))
 
 passedOn : {e : HFunctor}
          -> {a : Type}
          -> {{ev : filesystem <: e}}
          -> {{ex : exception FileError <: e}}
-         -> File
+         -> Maybe File
          -> e.f (bufferedFunctor e).f a
          -> String
          -> Co e (a, String)
-passedOn f q s =
+passedOn to q s =
   bind
-    (writtenOut f s)
+    (flushedTo to s)
     (\u ->
        op
          (e.hmap
@@ -137,7 +187,7 @@ passedOn f q s =
             (\m ->
                bind
                  (m "")
-                 (\r -> bind (writtenOut f (snd r)) (\v -> val (fst r))))
+                 (\r -> bind (flushedTo to (snd r)) (\v -> val (fst r))))
             q)
          (\x -> val (x, "")))
 
@@ -146,25 +196,66 @@ handled : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{ev : filesystem <: e}}
         -> {{ex : exception FileError <: e}}
-        -> File
+        -> Maybe File
+        -> Maybe File
         -> SumF StdioF e.f (bufferedFunctor e).f a
         -> String
         -> Co e (a, String)
-handled f (InL t) s = written f t s
-handled f (InR q) s = passedOn f q s
+handled from to (InL t) s = written from to t s
+handled from to (InR q) s = passedOn to q s
 
 buffered : {e : HFunctor}
          -> {{io : stdio <: e}}
          -> {{ev : filesystem <: e}}
          -> {{ex : exception FileError <: e}}
-         -> File
-         -> Handler (stdio <+> e)
-buffered f =
+         -> Maybe File
+         -> Maybe File
+         -> Handler (stdio <+ e)
+buffered from to =
   { M = \x -> String -> Co e (x, String)
   , ret = \x s -> val (x, s)
   , bind = \m k s -> bind (m s) (\r -> k (fst r) (snd r))
-  , malg = \p s -> handled f p s
+  , malg = \p s -> handled from to p s
   }
+
+closedIf : {e : HFunctor}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> Maybe File
+         -> Co e Unit
+closedIf Nothing = pure ()
+closedIf (Just f) = File.close f
+
+redirected : {e : HFunctor}
+           -> {r : Type}
+           -> {{io : stdio <: e}}
+           -> {{ev : filesystem <: e}}
+           -> {{ex : exception FileError <: e}}
+           -> {{cu : custodian <: e}}
+           -> (Unit -> Co (stdio <+ e) (r, Unit))
+           -> Maybe File
+           -> Maybe File
+           -> Co e Unit
+           -> Co e r
+redirected body from to release = do
+  t <- kept release
+  p <- handle (buffered from to) (body MkUnit) ""
+  flushedTo to (snd p)
+  dropped t
+  closedIf from
+  closedIf to
+  pure (fst (fst p))
+
+readFrom : {e : HFunctor}
+         -> {r : Type}
+         -> {{io : stdio <: e}}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> {{cu : custodian <: e}}
+         -> (Unit -> Co (stdio <+ e) (r, Unit))
+         -> File
+         -> Co e r
+readFrom body g = redirected body (Just g) Nothing (File.discard g)
 
 writtenInto : {e : HFunctor}
             -> {r : Type}
@@ -175,35 +266,51 @@ writtenInto : {e : HFunctor}
             -> (Unit -> Co (stdio <+ e) (r, Unit))
             -> File
             -> Co e r
-writtenInto body f = do
-  t <- kept (File.discard f)
-  p <- handle (buffered f) (body MkUnit) ""
-  writtenOut f (snd p)
-  dropped t
-  File.close f
-  pure (fst (fst p))
+writtenInto body f = redirected body Nothing (Just f) (File.discard f)
 
--- | A `with _ := Port.output opening do ...`: its body in a world of its
--- | own, `stdio <+ w`, and the `with` comes to what its body came to.
-instance instanceBinderOutput : {e : HFunctor} -> Binder (Output e)
-instanceBinderOutput =
+readWritten : {e : HFunctor}
+            -> {r : Type}
+            -> {{io : stdio <: e}}
+            -> {{ev : filesystem <: e}}
+            -> {{ex : exception FileError <: e}}
+            -> {{cu : custodian <: e}}
+            -> (Unit -> Co (stdio <+ e) (r, Unit))
+            -> File
+            -> File
+            -> Co e r
+readWritten body g f =
+  redirected
+    body
+    (Just g)
+    (Just f)
+    (bind (File.discard g) (\u -> File.discard f))
+
+-- | A `with _ := Port.output opening do ...` (or `Port.input`, or
+-- | `Port.both`): its body in a world of its own, `stdio <+ w`, one
+-- | `stdio` on the block's, and the `with` comes to what its body came
+-- | to.
+instance instanceBinderPorts : {e : HFunctor} -> Binder (Ports e)
+instanceBinderPorts =
   { Contents = \w s -> Unit, World = \w -> stdio <+ w, Result = \r -> r }
 
--- | The file opened, the body run with its output written there, and
--- | the file closed as the body ends; where the body is left otherwise,
--- | `discard`ed.
-instance instanceHolderOutput : {e : HFunctor}
-                              -> {{io : stdio <: e}}
-                              -> {{ev : filesystem <: e}}
-                              -> {{ex : exception FileError <: e}}
-                              -> {{cu : custodian <: e}}
-                              -> Holder
-                                e
-                                (Output e)
-                                (\s -> Unit)
-                                (\w -> stdio <+ w)
-                                (\r -> r)
-instanceHolderOutput =
-  { held = \c written body ->
-        bind (opening c) (writtenInto (\u -> body (s := Unit) u))
+-- | The files opened, the body run reading from the one and writing to
+-- | the other, and the files closed as the body ends; where the body is
+-- | left otherwise, the output `discard`ed.
+instance instanceHolderPorts : {e : HFunctor}
+                             -> {{io : stdio <: e}}
+                             -> {{ev : filesystem <: e}}
+                             -> {{ex : exception FileError <: e}}
+                             -> {{cu : custodian <: e}}
+                             -> Holder
+                               e
+                               (Ports e)
+                               (\s -> Unit)
+                               (\w -> stdio <+ w)
+                               (\r -> r)
+instanceHolderPorts =
+  { held = \c written body -> case c of
+      InputOf i -> bind i (readFrom (\u -> body (s := Unit) u))
+      OutputOf o -> bind o (writtenInto (\u -> body (s := Unit) u))
+      BothOf i o ->
+        bind i (\g -> bind o (readWritten (\u -> body (s := Unit) u) g))
   }

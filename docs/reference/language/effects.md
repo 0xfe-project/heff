@@ -78,19 +78,22 @@ world.
 ### Layers
 
 `h <+ w` is `h` on top of `w`: its operations are `h <+> w`'s, and a
-handler of one handles the other, but evidence of an effect is found in
-`h` where `h` has it, and in `w` only where it does not. Inside a layer
-a sum is as it is anywhere: `stdio <: (stdio <+> stdio) <+ w` is E0356.
-`<+` groups to the right and binds looser than `<+>`, and `<:` looser
-than both: `k <: a <+> b <+ c <+ d` is `k <: ((a <+> b) <+ (c <+ d))`.
-An effect whose parameters are not known waits while more than one
-layer has it, and takes the top one at the end.
+handler of one handles the other, but a place of an effect in `h` is
+nearer than every place in `w`, wherever the layer is in the world --
+under a handler's `<+>` too, as in `exception String <+> (stdio <+ w)`.
+The nearest place is the one found; two places neither of which is
+nearer, as in a sum, are E0356: `stdio <: (stdio <+> stdio) <+ w` and
+`stdio <: (stdio <+ x) <+> stdio` both are. `<+` groups to the right and
+binds looser than `<+>`, and `<:` looser than both:
+`k <: a <+> b <+ c <+ d` is `k <: ((a <+> b) <+ (c <+ d))`. An effect
+whose parameters are not known waits while more than one place has it,
+and takes the nearest at the end.
 
 A `with` whose binder adds an effect for its body adds a layer,
-`World = \w -> stdio <+ w`, so that in nested
-`with _ := Port.output ... do` blocks `print` writes to the innermost.
-`outward c`, of `Co w a` in `Co (h <+ w) a`, runs `c` one layer out:
-`outward (print s)` writes to the block around.
+`World = \w -> stdio <+ w`, so that in nested `with`s of std.port
+`print` writes to the innermost. `outward c`, of `Co w a` in
+`Co (h <+ w) a`, runs `c` one layer out: `outward (print s)`, in the
+body itself, writes to the block around.
 
 ## Defining an effect
 

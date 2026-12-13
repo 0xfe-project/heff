@@ -9,13 +9,14 @@
 - A message writes a type by the alias the source wrote, `Env w` and not `EnvOf (Expr w)`, and where two types differ it says what the alias is: `` `Env w` is `EnvOf (Expr w)` ``.
 - String interpolation: `"n = \(n)"` is `"n = " ^ show n`.
 - A `mutual` block holds types that name each other, `data` and record `type`, beside the functions over them; `deriving` works across them.
-- Layers, `h <+ w`: evidence of an effect is found in `h` where it has one, else in `w`; a `with` binder's World adds its effect as a layer (`Port.output`'s is `\w -> stdio <+ w`), so nested `with _ := Port.output ...` blocks need no evidence written, and `co.outward (print s)` writes one layer out.
+- Layers, `h <+ w`: a place of an effect in `h` is nearer than every place in `w`, wherever the layer is, and the nearest is the one found; a `with` binder's World adds its effect as a layer (std.port's is `\w -> stdio <+ w`), so nested ports, and handlers inside them, need no evidence written, and `co.outward (print s)` writes one layer out.
 
 ### Standard library
 
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
 - std.multipart: `fileName` keeps only what is after the last `/` or `\`, and gives `Nothing` for `.` and `..`.
+- std.port: `Port.input opening` gives a body the file as its input (`readStdin` reads it), and `Port.both from to` sets input and output at once; each is one `stdio` layer, and the body's other reads and writes are the block's. `Output` is now `Ports`.
 - Breaking: std.filesystem's `writeFile`, `appendFile` and `writeFileBytes` are removed. std.port's `with _ := Port.output (File.open path (replacing := True)) do print s` writes what its body prints into the file; `File.open path (replacing := True)` makes the file beside `path`, and `close` moves it there at once, while a `with` left by a throw, or a file dropped unclosed, removes it.
 - In C, every descriptor the program makes (pipes, sockets, accepted connections, files) is closed in a program it runs from the moment it is made, so one `run` no longer holds another's pipes open and makes it wait for, or time out on, a command not its own.
 - std.filesystem, in C: `remove` goes into a directory by what it opened, so a link put in place of one as it is removed is removed, not followed; `copy` makes each file itself, never through a link, readable by its owner alone until it is written; `move` checks that nothing is at `to` and moves in one step on Linux and macOS.
