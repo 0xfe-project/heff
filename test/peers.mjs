@@ -53,6 +53,12 @@
 //                                   a client that reads nothing; a
 //                                   socket echoing, pinged, closed; then
 //                                   /stop; says what each came to
+//   node test/peers.mjs hooks PORT
+//                                   std.http.bocserver's request hooks:
+//                                   two requests on a connection, three
+//                                   refused, two clients gone mid-request,
+//                                   a stream; then the server's log of
+//                                   the exchanges ended, and /stop
 //   node test/peers.mjs broadcast PORT
 //                                   std.http.broadcast over the
 //                                   server's streams: an event
@@ -985,4 +991,56 @@ if (mode === "broadcast") {
   await asked("/stop");
   const closed = await Promise.all(kept.map((c) => Promise.race([c.ended.then(() => true), wait(5000).then(() => false)])));
   said("stopped", `streams closed: ${closed.join(" ")}`);
+}
+
+if (mode === "hooks") {
+  const port = Number(arg);
+  const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  for (let i = 0; i < 600 && !(await new Promise((ok) => {
+    const s = connect({ host: "127.0.0.1", port });
+    s.on("connect", () => { s.destroy(); ok(true); });
+    s.on("error", () => ok(false));
+  })); i++) await wait(50);
+  const opened = async () => {
+    const s = await reached(port);
+    s.setNoDelay(true);
+    let got = "", closed = false;
+    const ended = new Promise((ok) => s.on("close", () => { closed = true; ok(); }));
+    s.setEncoding("latin1");
+    s.on("data", (d) => { got += d; });
+    s.on("error", () => {});
+    const until = async (p) => { for (let t = 0; t < 5000 && !p(got) && !closed; t += 10) await wait(10); };
+    return { s, until, ended, text: () => got };
+  };
+  const ask = (target) => `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`;
+  const kept = await opened();
+  kept.s.write(ask("/a"));
+  await kept.until((g) => g.endsWith("/a"));
+  kept.s.write(ask("/b"));
+  await kept.until((g) => g.endsWith("/b"));
+  kept.s.end();
+  await kept.ended;
+  for (const sent of [`GET /${"x".repeat(70000)}`, "GARBAGE\r\n\r\n", "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"]) {
+    const c = await opened();
+    c.s.write(sent);
+    await c.ended;
+  }
+  for (const sent of ["POST /gone HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc", "GET /half HT"]) {
+    const c = await opened();
+    c.s.write(sent);
+    await wait(100);
+    c.s.destroy();
+    await c.ended;
+  }
+  const streamed = await opened();
+  streamed.s.write("GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  await streamed.ended;
+  await wait(200);
+  const log = await opened();
+  log.s.write("GET /log HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  await log.ended;
+  process.stdout.write(log.text().split("\r\n\r\n").slice(1).join("\r\n\r\n"));
+  const stop = await opened();
+  stop.s.write("GET /stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  await stop.ended;
 }

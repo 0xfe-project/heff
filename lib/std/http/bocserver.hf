@@ -340,6 +340,82 @@
 --   else respond (Whole (Server.plain 401 "no token\n"))
 -- ```
 --
+-- What only the server knows of a request is told by two hooks `serve`
+-- takes by name, of its world.  `begun`, once a request's head is read,
+-- before its body and its handler, makes a value of the author's type,
+-- `kept` -- a time, a span begun from the head's `traceparent` -- which
+-- the server keeps with the exchange.  `ended` is called once each
+-- exchange is over, from its first byte read to its answer written to
+-- its end, however it ended: refused before any handler, its client
+-- gone, a stream finished or a socket closed, the server stopped.  It
+-- is given what `begun` made, `Nothing` where the head was not read
+-- whole or did not parse, and an `Exchanged`.  Both run in the
+-- connection's behaviour: a hook that waits for anything awaits it.  A
+-- handler adds nothing to the event; it may file what only it knows in
+-- a cown of the author's, by the request's `peer`, which no two
+-- exchanges in hand share.  Where neither hook is given, nothing of
+-- this is done.
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import exception
+-- import std.duration as Duration
+-- import std.http.bocserver as BocServer
+-- import std.http.server as Server
+-- import std.io
+-- import std.net as Net
+-- import std.time as Time
+-- import resource
+--
+-- milliseconds : {e : HFunctor} -> {{clock : Time.time <: e}} -> Co e Int
+-- milliseconds =
+--   bind Time.monotonic (\d -> pure (Duration.totalNanoseconds d / 1000000))
+--
+-- started : {e : HFunctor} -> {{clock : Time.time <: e}} -> Server.Request -> Co e Int
+-- started r = milliseconds
+--
+-- asked : Either Bytes Server.Request -> String
+-- asked (Right r) = r.method ^ " " ^ r.target
+-- asked (Left b) = "(unparsed)"
+--
+-- since : Int -> Maybe Int -> String
+-- since now (Just at) = show (now - at) ^ " ms"
+-- since now Nothing = "-"
+--
+-- -- | an exchange, a line
+-- logged : {e : HFunctor}
+--        -> {{clock : Time.time <: e}}
+--        -> {{io : stdio <: e}}
+--        -> Maybe Int
+--        -> BocServer.Exchanged
+--        -> Co e Unit
+-- logged at x = do
+--   now <- milliseconds
+--   print (asked x.request ^ " " ^ debug x.status ^ " " ^ since now at)
+--
+-- -- | `handle` served, each exchange logged
+-- loggedServe : {e : HFunctor}
+--             -> {s : Type}
+--             -> {{bc : BOC.boc <: e}}
+--             -> {{nt : Net.net <: e}}
+--             -> {{clock : Time.time <: e}}
+--             -> {{io : stdio <: e}}
+--             -> With s Net.TcpListener
+--             -> (Server.Request
+--                 -> BocServer.Responder e Empty
+--                 -> Co (exception Empty <+> e) Unit)
+--             -> Co e Unit
+-- loggedServe l handle =
+--   BocServer.serve
+--       Empty
+--       (kept := Int)
+--       (begun := Just started)
+--       (ended := Just logged)
+--       l
+--       handle
+-- ```
+--
 -- A stream of server-sent events (its `Content-Type`
 -- `text/event-stream`, std.http.sse's `headers`) is sent a comment, `:`,
 -- after every `heartbeat` milliseconds of the client's silence where
@@ -428,6 +504,10 @@ module std.http.bocserver
   , BodyError(..)
   , instanceShowBodyError
   , Receiving
+  , Closed(..)
+  , instanceEqualityClosed
+  , instanceDebugClosed
+  , Exchanged
   , Channel
   , Securing
   , statusOf
@@ -668,6 +748,51 @@ type Receiving (e : HFunctor) (err : Type) =
      -> Responder e err
      -> Co (exception err <+> e) Unit)
 
+-- | Why the server closed a connection as an exchange ended: the
+-- | request or its answer said so, or a socket closed by both sides
+-- | (`AskedClose`); its client's end read, or a read failed
+-- | (`ClientGone`); its client silent past `idle`, `headerWithin` or a
+-- | socket's `ping` (`TimedOut`); more than `pending` bytes unwritten
+-- | (`TooSlow`); a write failed (`WriteFailed`); the request refused
+-- | before any handler, or a socket's frames (`RefusedEarly`); not
+-- | answered within `answerWithin` (`Unanswered`); the server stopped
+-- | (`Stopped`); a stream's or a socket's handler threw
+-- | (`HandlerThrew`); answered with its body not all pulled
+-- | (`BodyLeft`); a source that ended before the length its head said
+-- | (`SourceCut`).
+data Closed
+  = AskedClose
+  | ClientGone
+  | TimedOut
+  | TooSlow
+  | WriteFailed
+  | RefusedEarly
+  | Unanswered
+  | Stopped
+  | HandlerThrew
+  | BodyLeft
+  | SourceCut
+  deriving (Equality, Debug)
+
+-- | An exchange over, as the server saw it: its request, or the bytes
+-- | read of one whose head did not parse; the status it was answered,
+-- | none where it was not; the bytes read and written for it; whether
+-- | an exchange came before it on its connection; how many milliseconds
+-- | its head took, from its first byte read, and its answer, from its
+-- | first byte written to its last -- a stream's or a socket's, its
+-- | whole life; and why its connection closed, none where it is kept
+-- | for the next request.
+type Exchanged =
+  { request : Either Bytes Server.Request
+  , status : Maybe Int
+  , read : Int
+  , written : Int
+  , reused : Bool
+  , headTook : Int
+  , writeTook : Int
+  , closed : Maybe Closed
+  }
+
 -- (what the outbox has: bytes to write; or what is to be done once
 -- those before it are written)
 data Out (e : HFunctor) = Piece Bytes | Then (Co e Unit)
@@ -676,12 +801,19 @@ data Out (e : HFunctor) = Piece Bytes | Then (Co e Unit)
 -- are in it or being written; whether a write is awaited; whether more
 -- than the most was sent, for the connection to be closed at once; and
 -- whether the connection is closed)
+type Told =
+  { written : Int, status : Maybe Int, firstWrite : Int, pulled : Int }
+
+toldNone : Told
+toldNone = { written = 0, status = Nothing, firstWrite = 0, pulled = 0 }
+
 type Outbox (e : HFunctor) =
   { queue : List (Out e)
   , pending : Int
   , busy : Bool
   , over : Bool
   , closed : Bool
+  , told : Maybe Told
   }
 
 -- (a request's exchange: whether it is answered; whether the server
@@ -705,12 +837,27 @@ type Exchange (e : HFunctor) =
 -- what a stream's read kept of the next request; and when the request
 -- in hand was handed to its handler, by the monotonic clock in
 -- milliseconds, 0 where that is not minded)
+type Trace (e : HFunctor) =
+  { ending : Exchanged -> Co e Unit
+  , request : Either Bytes Server.Request
+  , read : Int
+  , began : Int
+  , headTook : Int
+  , exchanges : Int
+  }
+
+type Tracing (e : HFunctor) =
+  { begin : Server.Request -> Co e (Exchanged -> Co e Unit)
+  , unbegun : Exchanged -> Co e Unit
+  }
+
 type Inbox (e : HFunctor) =
   { closed : Bool
   , stopping : Bool
   , exchange : Maybe (BOC.Cown (Exchange e))
   , kept : Bytes
   , asked : Int
+  , trace : Maybe (Trace e)
   }
 
 -- (what the server does to a connection open: `stop`, the server
@@ -786,6 +933,7 @@ type Serving (e : HFunctor) (err : Type) =
   , receiving : Maybe (Receiving e err)
   , secure : Maybe (Securing e)
   , origins : List String
+  , tracing : Maybe (Tracing e)
   }
 
 type Connection (e : HFunctor) (rg : Type) (err : Type) =
@@ -1241,16 +1389,178 @@ acceptedFrom l = do
 -- (what a read came to: its bytes -- none at the connection's end --
 -- and when the head is to be read by after it; or nothing, the read
 -- failed, or the head's time passed)
-data Arrived = Came HeadBy Bytes | Failed | Late
+data Arrived = Came HeadBy Bytes | Failed Closed | Late
+
+failedBy : Net.NetError -> Closed
+failedBy why = if isTimeout why then TimedOut else ClientGone
 
 came : HeadBy -> Either Net.NetError Bytes -> Arrived
 came by (Right b) = Came by b
-came by (Left err) = Failed
+came by (Left err) = Failed (failedBy err)
 
 -- (the monotonic clock, in milliseconds)
 millisecondsNow : {e : HFunctor} -> {{clock : Time.time <: e}} -> Co e Int
 millisecondsNow =
   bind Time.monotonic (\d -> pure (Duration.totalNanoseconds d / 1000000))
+
+readOn : {e : HFunctor} -> Int -> Maybe (Trace e) -> Inbox e -> Inbox e
+readOn n Nothing i = i
+readOn n (Just t) i = { i | trace = Just { t | read = t.read + n } }
+
+readOf : {e : HFunctor} -> Either Net.NetError Bytes -> Inbox e -> Inbox e
+readOf (Right b) i = readOn (Bytes.length b) i.trace i
+readOf (Left why) i = i
+
+leftWith : Bytes -> Either Bytes Server.Request -> Either Bytes Server.Request
+leftWith b (Left a) = Left b
+leftWith b (Right r) = Right r
+
+unreadOn : {e : HFunctor} -> List Bytes -> Maybe (Trace e) -> Inbox e -> Inbox e
+unreadOn parts Nothing i = i
+unreadOn parts (Just t) i =
+  { i | trace = Just { t | request = leftWith (leftOf parts) t.request } }
+
+requestOn : {e : HFunctor}
+          -> Server.Request
+          -> Maybe (Trace e)
+          -> Inbox e
+          -> Inbox e
+requestOn r Nothing i = i
+requestOn r (Just t) i = { i | trace = Just { t | request = Right r } }
+
+begunAt : {e : HFunctor}
+        -> Tracing e
+        -> Int
+        -> Maybe (Trace e)
+        -> Maybe (Trace e)
+begunAt tr now Nothing = Nothing
+begunAt tr now (Just t) =
+  Just
+    { t
+    | ending = tr.unbegun
+    , request = Left Bytes.empty
+    , began = now
+    , headTook = 0
+    }
+
+headOn : {e : HFunctor}
+       -> Int
+       -> Either Bytes Server.Request
+       -> (Exchanged -> Co e Unit)
+       -> Maybe (Trace e)
+       -> Maybe (Trace e)
+headOn now r ending Nothing = Nothing
+headOn now r ending (Just t) =
+  Just { t | request = r, ending = ending, headTook = now - t.began }
+
+headTraced : {e : HFunctor}
+           -> {{clock : Time.time <: e}}
+           -> Tracing e
+           -> Bytes
+           -> Maybe Server.Request
+           -> Inbox e
+           -> Co e (Inbox e)
+headTraced tr buf (Just r) i = do
+  now <- millisecondsNow
+  ending <- tr.begin r
+  pure { i | trace = headOn now (Right r) ending i.trace }
+headTraced tr buf Nothing i = do
+  now <- millisecondsNow
+  pure { i | trace = headOn now (Left buf) tr.unbegun i.trace }
+
+statusOut : {e : HFunctor} -> Int -> Maybe Told -> Outbox e -> Outbox e
+statusOut n Nothing o = o
+statusOut n (Just t) o = { o | told = Just { t | status = Just n } }
+
+pulledOut : {e : HFunctor} -> Int -> Maybe Told -> Outbox e -> Outbox e
+pulledOut n Nothing o = o
+pulledOut n (Just t) o = { o | told = Just { t | pulled = t.pulled + n } }
+
+countedOn : Int -> Maybe Told -> Maybe Told
+countedOn n Nothing = Nothing
+countedOn n (Just t) = Just { t | written = t.written + n }
+
+orElse : {a : Type} -> Maybe a -> Maybe a -> Maybe a
+orElse (Just x) y = Just x
+orElse Nothing y = y
+
+saidBy : Bool -> Closed -> Closed
+saidBy True AskedClose = Stopped
+saidBy stopping why = why
+
+endedBy : {e : HFunctor}
+        -> {{clock : Time.time <: e}}
+        -> Maybe Closed
+        -> Maybe Int
+        -> Int
+        -> Maybe (BOC.Cown (Exchange e))
+        -> Maybe (Trace e)
+        -> Maybe Told
+        -> Co e Unit
+endedBy why status left (Just ex) (Just t) (Just told) = do
+  now <- millisecondsNow
+  t.ending
+      { request = t.request
+      , status = orElse status told.status
+      , read = t.read + told.pulled - left
+      , written = told.written
+      , reused = t.exchanges > 0
+      , headTook = t.headTook
+      , writeTook = if told.firstWrite > 0 then now - told.firstWrite else 0
+      , closed = why
+      }
+endedBy why status left ex t told = pure ()
+
+afreshOn : {e : HFunctor} -> Int -> Maybe (Trace e) -> Maybe (Trace e)
+afreshOn left Nothing = Nothing
+afreshOn left (Just t) = Just { t | read = left, exchanges = t.exchanges + 1 }
+
+toldAfresh : Maybe Told -> Maybe Told
+toldAfresh Nothing = Nothing
+toldAfresh (Just t) = Just toldNone
+
+traceOf : {e : HFunctor} -> Maybe (Tracing e) -> Maybe (Trace e)
+traceOf Nothing = Nothing
+traceOf (Just tr) =
+  Just
+    { ending = tr.unbegun
+    , request = Left Bytes.empty
+    , read = 0
+    , began = 0
+    , headTook = 0
+    , exchanges = 0
+    }
+
+toldOf : {e : HFunctor} -> Maybe (Tracing e) -> Maybe Told
+toldOf Nothing = Nothing
+toldOf (Just tr) = Just toldNone
+
+endingOf : {e : HFunctor}
+         -> {kept : Type}
+         -> Maybe (Maybe kept -> Exchanged -> Co e Unit)
+         -> Maybe kept
+         -> Exchanged
+         -> Co e Unit
+endingOf Nothing k x = pure ()
+endingOf (Just f) k x = f k x
+
+beginning : {e : HFunctor}
+          -> {kept : Type}
+          -> Maybe (Server.Request -> Co e kept)
+          -> Maybe (Maybe kept -> Exchanged -> Co e Unit)
+          -> Server.Request
+          -> Co e (Exchanged -> Co e Unit)
+beginning Nothing ended r = pure (endingOf ended Nothing)
+beginning (Just b) ended r = bind (b r) (\v -> pure (endingOf ended (Just v)))
+
+tracingOf : {e : HFunctor}
+          -> {kept : Type}
+          -> Maybe (Server.Request -> Co e kept)
+          -> Maybe (Maybe kept -> Exchanged -> Co e Unit)
+          -> Maybe (Tracing e)
+tracingOf Nothing Nothing = Nothing
+tracingOf begun ended =
+  Just { begin = beginning begun ended, unbegun = endingOf ended Nothing }
 
 -- (what a read came to, the head or the body to be read by `until`: where
 -- it failed past then, late)
@@ -1261,7 +1571,9 @@ cameBy : {e : HFunctor}
        -> Co e Arrived
 cameBy until (Right b) = pure (Came (By until) b)
 cameBy until (Left err) =
-  bind millisecondsNow (\now -> pure (if now >= until then Late else Failed))
+  bind
+    millisecondsNow
+    (\now -> pure (if now >= until then Late else Failed (failedBy err)))
 
 -- (a read, `now`, of `size` bytes at most, within `idle` milliseconds,
 -- and by `until`: where that has passed, none)
@@ -1323,20 +1635,20 @@ refused : {e : HFunctor}
         -> Int
         -> Channel e
         -> Int
-        -> Co e Unit
+        -> Co e Int
 refused idle c status = do
-  r <-
-    c.write
-      idle
-      (Wire.responseBytes
-         "close"
-         True
-         (Server.plain status (Wire.reason status ^ "\n")))
+  let refusal =
+    Wire.responseBytes
+      "close"
+      True
+      (Server.plain status (Wire.reason status ^ "\n"))
+  r <- c.write idle refusal
   case r of
     Right u -> do
       _ <- c.shutdown
       drained idle c 0
-    Left err -> pure ()
+      pure (Bytes.length refusal)
+    Left err -> pure 0
 
 -- (this side shut down, and what the client still sends drained: for a
 -- connection closed with a body not all pulled)
@@ -1371,10 +1683,18 @@ pulledMost = 72057594037927936
 
 -- (a body all pulled, `rest` read after it)
 drawnAll : {e : HFunctor}
+         -> Int
          -> Bytes
          -> (Exchange e, Outbox e)
          -> (Exchange e, Outbox e)
-drawnAll rest (x, o) = ({ x | drawn = True, after = rest }, o)
+drawnAll n rest (x, o) =
+  ({ x | drawn = True, after = rest }, pulledOut n o.told o)
+
+pulledIn : {e : HFunctor}
+         -> Int
+         -> (Exchange e, Outbox e)
+         -> (Exchange e, Outbox e)
+pulledIn n (x, o) = (x, pulledOut n o.told o)
 
 -- (the client told to send its body, where no answer was given yet)
 continuing : {e : HFunctor} -> (Exchange e, Outbox e) -> (Exchange e, Outbox e)
@@ -1386,6 +1706,24 @@ continuing (x, o) =
 cutBy : Net.NetError -> BodyError
 cutBy why = if isTimeout why then BodyTimedOut else BodyGone
 
+traced : {a : Type} -> Maybe a -> Bool
+traced (Just x) = True
+traced Nothing = False
+
+bodyCut : {e : HFunctor}
+        -> {rg err : Type}
+        -> {{bc : BOC.boc <: e}}
+        -> Connection e rg err
+        -> BOC.Cown (Exchange e)
+        -> Int
+        -> BodyError
+        -> Stream.Source e Bytes (Either BodyError Unit)
+bodyCut cn ex n why = do
+  if n > 0 && traced cn.server.tracing
+  then exchanged ex cn.outbox (pulledIn n)
+  else pure ()
+  pure (Done (Left why))
+
 -- (a body of a length, `left` bytes of it to pull, `have` read and not
 -- yet given: given, then more read as it is pulled; at its end, what
 -- was read after it kept)
@@ -1393,15 +1731,17 @@ lengthDrawn : {e : HFunctor}
             -> {rg err : Type}
             -> {{bc : BOC.boc <: e}}
             -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
             -> Connection e rg err
             -> BOC.Cown (Exchange e)
+            -> Int
             -> Bytes
             -> Int
             -> Stream.Source e Bytes (Either BodyError Unit)
-lengthDrawn cn ex have left =
+lengthDrawn cn ex n have left =
   if left <= 0
   then do
-    exchanged ex cn.outbox (drawnAll have)
+    exchanged ex cn.outbox (drawnAll n have)
     pure (Done (Right ()))
   else if Bytes.length have > 0
   then let m : Int =
@@ -1412,6 +1752,7 @@ lengthDrawn cn ex have left =
             (lengthDrawn
                cn
                ex
+               n
                (Bytes.slice m (Bytes.length have) have)
                (left - m)))
   else do
@@ -1421,9 +1762,9 @@ lengthDrawn cn ex have left =
         (if left < Wire.readSize then left else Wire.readSize)
     case got of
       Right b ->
-        if Bytes.length b == 0 then pure (Done (Left BodyGone))
-        else lengthDrawn cn ex b left
-      Left why -> pure (Done (Left (cutBy why)))
+        if Bytes.length b == 0 then bodyCut cn ex n BodyGone
+        else lengthDrawn cn ex (n + Bytes.length b) b left
+      Left why -> bodyCut cn ex n (cutBy why)
 
 -- (a body sent in chunks, read so far: the data read given, then more
 -- read as it is pulled; at its end, what was read after it kept)
@@ -1431,43 +1772,47 @@ chunksDrawn : {e : HFunctor}
             -> {rg err : Type}
             -> {{bc : BOC.boc <: e}}
             -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
             -> Connection e rg err
             -> BOC.Cown (Exchange e)
+            -> Int
             -> Wire.Dechunked
             -> Stream.Source e Bytes (Either BodyError Unit)
-chunksDrawn cn ex (BodyRead body rest) =
+chunksDrawn cn ex n (BodyRead body rest) =
   if Bytes.length body > 0
-  then pure (Next body (chunksDrawn cn ex (BodyRead Bytes.empty rest)))
+  then pure (Next body (chunksDrawn cn ex n (BodyRead Bytes.empty rest)))
   else do
-    exchanged ex cn.outbox (drawnAll rest)
+    exchanged ex cn.outbox (drawnAll n rest)
     pure (Done (Right ()))
-chunksDrawn cn ex (ChunksRefused status) = pure (Done (Left BodyMalformed))
-chunksDrawn cn ex (ChunksToCome st) =
+chunksDrawn cn ex n (ChunksRefused status) = bodyCut cn ex n BodyMalformed
+chunksDrawn cn ex n (ChunksToCome st) =
   let read = leftOf st.parts
   in if Bytes.length read > 0
-  then pure (Next read (chunksDrawn cn ex (ChunksToCome { st | parts = Nil })))
+  then pure
+      (Next read (chunksDrawn cn ex n (ChunksToCome { st | parts = Nil })))
   else do
     got <- cn.channel.read cn.server.idle Wire.readSize
     case got of
       Right b ->
-        if Bytes.length b == 0 then pure (Done (Left BodyGone))
-        else chunksDrawn cn ex (Wire.feedChunks st b)
-      Left why -> pure (Done (Left (cutBy why)))
+        if Bytes.length b == 0 then bodyCut cn ex n BodyGone
+        else chunksDrawn cn ex (n + Bytes.length b) (Wire.feedChunks st b)
+      Left why -> bodyCut cn ex n (cutBy why)
 
 -- (a request's body as its source: `have` read of it with its head)
 bodyDrawn : {e : HFunctor}
           -> {rg err : Type}
           -> {{bc : BOC.boc <: e}}
           -> {{nt : Net.net <: e}}
+          -> {{clock : Time.time <: e}}
           -> Connection e rg err
           -> BOC.Cown (Exchange e)
           -> Bytes
           -> Wire.BodyIs
           -> Stream.Source e Bytes (Either BodyError Unit)
-bodyDrawn cn ex have (Length n) = lengthDrawn cn ex have n
+bodyDrawn cn ex have (Length n) = lengthDrawn cn ex 0 have n
 bodyDrawn cn ex have Chunked =
   let none = Wire.chunks
-  in chunksDrawn cn ex (Wire.feedChunks { none | most = pulledMost } have)
+  in chunksDrawn cn ex 0 (Wire.feedChunks { none | most = pulledMost } have)
 bodyDrawn cn ex have (Refuse status) = pure (Done (Left BodyMalformed))
 
 -- (a request's body as its source, its client told to send it at the
@@ -1476,6 +1821,7 @@ bodyAsked : {e : HFunctor}
           -> {rg err : Type}
           -> {{bc : BOC.boc <: e}}
           -> {{nt : Net.net <: e}}
+          -> {{clock : Time.time <: e}}
           -> Connection e rg err
           -> BOC.Cown (Exchange e)
           -> Server.Request
@@ -1541,6 +1887,7 @@ closing : {e : HFunctor}
         -> {rg err : Type}
         -> {{bc : BOC.boc <: e}}
         -> {{nt : Net.net <: e}}
+        -> {{clock : Time.time <: e}}
         -> Connection e rg err
         -> Co e Unit
 closing cn = do
@@ -1561,21 +1908,42 @@ goneOf (Just ex) = do
 
 -- (the connection closed, by a behaviour on both its sides, where it is
 -- not yet: what comes back to either after does nothing)
-closer : {e : HFunctor}
-       -> {rg err : Type}
-       -> {{bc : BOC.boc <: e}}
-       -> {{nt : Net.net <: e}}
-       -> Connection e rg err
-       -> Co e Unit
-closer cn = do
+shut : {e : HFunctor}
+     -> {rg err : Type}
+     -> {{bc : BOC.boc <: e}}
+     -> {{nt : Net.net <: e}}
+     -> {{clock : Time.time <: e}}
+     -> Connection e rg err
+     -> Closed
+     -> Maybe Int
+     -> Int
+     -> Co e Unit
+shut cn why status sent = do
   with i := cn.inbox
        o := cn.outbox do
     if o.closed then pure ()
     else do
       closing cn
       goneOf i.exchange
+      endedBy
+          (Just (saidBy i.stopping why))
+          status
+          0
+          i.exchange
+          i.trace
+          (countedOn sent o.told)
       i := { i | closed = True }
       o := { o | queue = Nil, pending = 0, closed = True }
+
+closer : {e : HFunctor}
+       -> {rg err : Type}
+       -> {{bc : BOC.boc <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{clock : Time.time <: e}}
+       -> Connection e rg err
+       -> Closed
+       -> Co e Unit
+closer cn why = shut cn why Nothing 0
 
 -- (whether the writer has something to do: the connection closed, more
 -- than the most sent, or, no write awaited, something in the outbox)
@@ -1605,6 +1973,7 @@ afterWrite : {e : HFunctor}
            -> {rg err : Type}
            -> {{bc : BOC.boc <: e}}
            -> {{nt : Net.net <: e}}
+           -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> Int
            -> List (Co e Unit)
@@ -1615,11 +1984,16 @@ afterWrite cn n after o (Right u) =
   if o.closed then pure o
   else do
     ranAll after
-    pure { o | busy = False, pending = o.pending - n }
+    pure
+        { o
+        | busy = False
+        , pending = o.pending - n
+        , told = countedOn n o.told
+        }
 afterWrite cn n after o (Left why) =
   if o.closed then pure o
   else do
-    closer cn
+    closer cn WriteFailed
     pure o
 
 mutual
@@ -1629,6 +2003,7 @@ mutual
           -> {rg err : Type}
           -> {{bc : BOC.boc <: e}}
           -> {{nt : Net.net <: e}}
+          -> {{clock : Time.time <: e}}
           -> Connection e rg err
           -> Co e Unit
   writing cn = do
@@ -1642,6 +2017,7 @@ mutual
         -> {rg err : Type}
         -> {{bc : BOC.boc <: e}}
         -> {{nt : Net.net <: e}}
+        -> {{clock : Time.time <: e}}
         -> Connection e rg err
         -> Outbox e
         -> Co e (Outbox e)
@@ -1649,9 +2025,27 @@ mutual
     if o.closed then pure o
     else if o.over
     then do
-      closer cn
+      closer cn TooSlow
       pure o
-    else wroteAll cn { o | queue = Nil } (gathered o.queue Nil Nil)
+    else wroteTold cn o.told { o | queue = Nil } (gathered o.queue Nil Nil)
+
+  wroteTold : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
+            -> Connection e rg err
+            -> Maybe Told
+            -> Outbox e
+            -> (Bytes, List (Co e Unit))
+            -> Co e (Outbox e)
+  wroteTold cn Nothing o p = wroteAll cn o p
+  wroteTold cn (Just t) o (bytes, after) =
+    if Bytes.length bytes == 0 || t.firstWrite > 0 || t.status == Nothing
+    then wroteAll cn o (bytes, after)
+    else do
+      now <- millisecondsNow
+      wroteAll cn { o | told = Just { t | firstWrite = now } } (bytes, after)
 
   -- (`bytes` written, as much as the socket takes at once, then `after`
   -- done; the rest by a write awaited, `after` once it is done)
@@ -1659,6 +2053,7 @@ mutual
            -> {rg err : Type}
            -> {{bc : BOC.boc <: e}}
            -> {{nt : Net.net <: e}}
+           -> {{clock : Time.time <: e}}
            -> Connection e rg err
            -> Outbox e
            -> (Bytes, List (Co e Unit))
@@ -1669,21 +2064,26 @@ mutual
       else cn.channel.writeNow bytes
     case now of
       Left why -> do
-        closer cn
+        closer cn WriteFailed
         pure o
       Right n ->
         if n == Bytes.length bytes
         then do
           ranAll after
           writing cn
-          pure { o | pending = o.pending - n }
+          pure { o | pending = o.pending - n, told = countedOn n o.told }
         else do
           let rest = Bytes.slice n (Bytes.length bytes) bytes
           with p := cn.outbox
                w := BOC.await (cn.channel.write cn.server.idle rest) do
             p := (<- afterWrite cn (Bytes.length rest) after p w)
           writing cn
-          pure { o | busy = True, pending = o.pending - n }
+          pure
+              { o
+              | busy = True
+              , pending = o.pending - n
+              , told = countedOn n o.told
+              }
 
 -- (a refusal written, what the client still sends drained, then the
 -- connection closed)
@@ -1691,12 +2091,13 @@ refusing : {e : HFunctor}
          -> {rg err : Type}
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
+         -> {{clock : Time.time <: e}}
          -> Connection e rg err
          -> Int
          -> Co e Unit
 refusing cn status = do
-  with _ := BOC.await (refused cn.server.idle cn.channel status) do
-    closer cn
+  with sent := BOC.await (refused cn.server.idle cn.channel status) do
+    shut cn RefusedEarly (Just status) sent
 
 -- A socket's reads
 --------------------------------------------------------------------------------
@@ -1719,6 +2120,7 @@ heardOne : {e : HFunctor}
          -> {rg err : Type}
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
+         -> {{clock : Time.time <: e}}
          -> Connection e rg err
          -> BOC.Cown (Exchange e)
          -> Socket e err
@@ -1729,14 +2131,17 @@ heardOne cn ex s (PingMessage p) = do
   pure True
 heardOne cn ex s (PongMessage p) = pure True
 heardOne cn ex s (CloseMessage code why) = do
-  exchanged ex cn.outbox (closedBack (CloseMessage code "") (closer cn))
+  exchanged
+      ex
+      cn.outbox
+      (closedBack (CloseMessage code "") (closer cn AskedClose))
   pure True
 heardOne cn ex s m = do
   outcome <- attempt err (s.received (socketSender cn ex) m)
   case outcome of
     Right u -> pure True
     Left thrown -> do
-      closer cn
+      closer cn HandlerThrew
       pure False
 
 -- (the messages the client sent on a socket, in order, until the
@@ -1745,6 +2150,7 @@ heard : {e : HFunctor}
       -> {rg err : Type}
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
+      -> {{clock : Time.time <: e}}
       -> Connection e rg err
       -> BOC.Cown (Exchange e)
       -> Socket e err
@@ -1763,6 +2169,7 @@ mutual
                 -> {rg err : Type}
                 -> {{bc : BOC.boc <: e}}
                 -> {{nt : Net.net <: e}}
+                -> {{clock : Time.time <: e}}
                 -> Connection e rg err
                 -> BOC.Cown (Exchange e)
                 -> Socket e err
@@ -1772,7 +2179,10 @@ mutual
   socketReading cn ex s fr pinged = do
     with i := cn.inbox
          got := BOC.await (cn.channel.read cn.server.ping Wire.readSize) do
-      if i.closed then pure () else socketCame cn ex s fr pinged got
+      if i.closed then pure ()
+      else do
+        i := readOf got i
+        socketCame cn ex s fr pinged got
 
   -- (what a read of a socket came to: its frames' messages heard, and
   -- read on unless a close has come or the client broke the protocol;
@@ -1782,6 +2192,7 @@ mutual
              -> {rg err : Type}
              -> {{bc : BOC.boc <: e}}
              -> {{nt : Net.net <: e}}
+             -> {{clock : Time.time <: e}}
              -> Connection e rg err
              -> BOC.Cown (Exchange e)
              -> Socket e err
@@ -1790,14 +2201,14 @@ mutual
              -> Either Net.NetError Bytes
              -> Co e Unit
   socketCame cn ex s fr pinged (Right b) =
-    if Bytes.length b == 0 then closer cn
+    if Bytes.length b == 0 then closer cn ClientGone
     else fedTo cn ex s (WebSocket.feed fr b)
   socketCame cn ex s fr pinged (Left why) =
     if isTimeout why && not pinged
     then do
-      exchanged ex cn.outbox (silent cn.server.most (closer cn))
+      exchanged ex cn.outbox (silent cn.server.most (closer cn TimedOut))
       socketReading cn ex s fr True
-    else closer cn
+    else closer cn (failedBy why)
 
   -- (what the frames read came to: their messages heard, and the
   -- socket read on; or, the client having broken the protocol, closed)
@@ -1805,6 +2216,7 @@ mutual
         -> {rg err : Type}
         -> {{bc : BOC.boc <: e}}
         -> {{nt : Net.net <: e}}
+        -> {{clock : Time.time <: e}}
         -> Connection e rg err
         -> BOC.Cown (Exchange e)
         -> Socket e err
@@ -1816,7 +2228,10 @@ mutual
   fedTo cn ex s (Failing ms code why) = do
     go <- heard cn ex s ms
     if go
-    then exchanged ex cn.outbox (closedBack (CloseMessage code why) (closer cn))
+    then exchanged
+        ex
+        cn.outbox
+        (closedBack (CloseMessage code why) (closer cn RefusedEarly))
     else pure ()
 
 -- (a socket begun, its `101` written: the handler's `opened` run, then
@@ -1826,6 +2241,7 @@ socketOpening : {e : HFunctor}
               -> {rg err : Type}
               -> {{bc : BOC.boc <: e}}
               -> {{nt : Net.net <: e}}
+              -> {{clock : Time.time <: e}}
               -> Connection e rg err
               -> BOC.Cown (Exchange e)
               -> Socket e err
@@ -1834,7 +2250,7 @@ socketOpening : {e : HFunctor}
 socketOpening cn ex s rest = do
   outcome <- attempt err (s.opened (socketSender cn ex))
   case outcome of
-    Left thrown -> closer cn
+    Left thrown -> closer cn HandlerThrew
     Right u -> do
       with i := cn.inbox do
         if i.closed then pure ()
@@ -1897,21 +2313,54 @@ mutual
     if i.closed then pure i
     else if Bytes.length b == 0
     then do
-      closer cn
-      pure i
+      closer cn ClientGone
+      pure (unreadOn pg.parts i.trace i)
     else if unread pg.part pg.got
     then do
       ex <- BOC.newCown exchangeBegun
-      took cn { i | exchange = Just ex } { pg | by = after } pg.part b
-    else took cn i { pg | by = after } pg.part b
-  readCame cn i pg Failed = do
-    if i.closed then pure () else closer cn
-    pure i
-  readCame cn i pg Late = do
-    if i.closed then pure ()
-    else if inHead pg.part then closer cn
-    else refusing cn 408
-    pure i
+      firstRead
+          cn.server.tracing
+          cn
+          { i | exchange = Just ex }
+          { pg | by = after }
+          b
+    else took
+        cn
+        (readOn (Bytes.length b) i.trace i)
+        { pg | by = after }
+        pg.part
+        b
+  readCame cn i pg (Failed why) =
+    if i.closed then pure i
+    else do
+      closer cn why
+      pure (unreadOn pg.parts i.trace i)
+  readCame cn i pg Late =
+    if i.closed then pure i
+    else if inHead pg.part
+    then do
+      closer cn TimedOut
+      pure (unreadOn pg.parts i.trace i)
+    else do
+      refusing cn 408
+      pure i
+
+  firstRead : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
+            -> Maybe (Tracing e)
+            -> Connection e rg err
+            -> Inbox e
+            -> Progress
+            -> Bytes
+            -> Co e (Inbox e)
+  firstRead Nothing cn i pg b = took cn i pg pg.part b
+  firstRead (Just tr) cn i pg b = do
+    now <- millisecondsNow
+    let t = begunAt tr now i.trace
+    took cn (readOn (Bytes.length b) t { i | trace = t }) pg pg.part b
 
   -- (bytes `b` read, taken as far as they go, where the request is,
   -- `part`)
@@ -1972,7 +2421,7 @@ mutual
     else if read.got > Wire.headMost
     then do
       refusing cn 431
-      pure i
+      pure (unreadOn read.parts i.trace i)
     else do
       reading
           cn
@@ -1993,39 +2442,68 @@ mutual
          -> Progress
          -> Int
          -> Co e (Inbox e)
-  headed cn i pg at = do
-    let buf = leftOf pg.parts
-    case earlyIn cn.server.receiving cn.peer buf at of
-      Just (MkEarly r is from take) ->
-        handed
-          cn
-          i
-          r
-          RestLate
-          (\ex ->
-             take
-               (bodyAsked
-                  cn
-                  ex
-                  r
-                  (Bytes.slice from (Bytes.length buf) buf)
-                  is))
-          i.exchange
-      Nothing -> case Wire.requestIn
-          (from := at)
-          (most := cn.server.body)
-          cn.peer
-          buf of
-        Left wanted -> do
-          let more = wanting cn.server.bodyWithin pg buf at wanted
-          if expectsOf wanted && not pg.continued
-          then do
-            with o := cn.outbox do
-              o := piece b["HTTP/1.1 100 Continue\r\n\r\n"] o
-            reading cn (sizeFor more) { more | continued = True }
-          else reading cn (sizeFor more) more
-          pure i
-        Right g -> answered cn i g
+  headed cn i pg at = headedBy cn.server.tracing cn i pg (leftOf pg.parts) at
+
+  headedBy : {e : HFunctor}
+           -> {rg err : Type}
+           -> {{bc : BOC.boc <: e}}
+           -> {{nt : Net.net <: e}}
+           -> {{clock : Time.time <: e}}
+           -> Maybe (Tracing e)
+           -> Connection e rg err
+           -> Inbox e
+           -> Progress
+           -> Bytes
+           -> Int
+           -> Co e (Inbox e)
+  headedBy Nothing cn i pg buf at = headedIn cn i pg buf at
+  headedBy (Just tr) cn i pg buf at = do
+    j <-
+      headTraced tr buf (Wire.parseHead cn.peer (show (Bytes.slice 0 at buf))) i
+    headedIn cn j pg buf at
+
+  headedIn : {e : HFunctor}
+           -> {rg err : Type}
+           -> {{bc : BOC.boc <: e}}
+           -> {{nt : Net.net <: e}}
+           -> {{clock : Time.time <: e}}
+           -> Connection e rg err
+           -> Inbox e
+           -> Progress
+           -> Bytes
+           -> Int
+           -> Co e (Inbox e)
+  headedIn cn i pg buf at = case earlyIn cn.server.receiving cn.peer buf at of
+    Just (MkEarly r is from take) ->
+      handed
+        cn
+        i
+        r
+        RestLate
+        (\ex ->
+           take
+             (bodyAsked
+                cn
+                ex
+                r
+                (Bytes.slice from (Bytes.length buf) buf)
+                is))
+        i.exchange
+    Nothing -> case Wire.requestIn
+        (from := at)
+        (most := cn.server.body)
+        cn.peer
+        buf of
+      Left wanted -> do
+        let more = wanting cn.server.bodyWithin pg buf at wanted
+        if expectsOf wanted && not pg.continued
+        then do
+          with o := cn.outbox do
+            o := piece b["HTTP/1.1 100 Continue\r\n\r\n"] o
+          reading cn (sizeFor more) { more | continued = True }
+        else reading cn (sizeFor more) more
+        pure i
+      Right g -> answered cn i g
 
   -- (what is read of a request's body: more read, where too little is;
   -- else the request handed to the handler)
@@ -2086,7 +2564,7 @@ mutual
     refusing cn status
     pure i
   answered cn i Ended = do
-    closer cn
+    closer cn ClientGone
     pure i
 
   -- (request `r` handed to the handler, with a responder that answers
@@ -2117,16 +2595,16 @@ mutual
            (\a ->
               exchanged ex cn.outbox (answering cn ex r rest (dated date a))))
     case outcome of
-      Right u -> pure { i | asked = asked }
+      Right u -> pure (requestOn r i.trace { i | asked = asked })
       Left what -> do
         res <- cn.server.thrown r what
         exchanged
             ex
             cn.outbox
             (answering cn ex r rest (dated date (Whole res)))
-        pure { i | asked = asked }
+        pure (requestOn r i.trace { i | asked = asked })
   handed cn i r rest run Nothing = do
-    closer cn
+    closer cn ClientGone
     pure i
 
   -- (the handler's answer to `r` taken, where it is its first)
@@ -2175,7 +2653,7 @@ mutual
                (Wire.connectionWord r close)
                (not (r.method == "HEAD"))
                res)
-            o)
+            (statusOut res.status o.told o))
        )
   answerOf cn ex r rest (Streamed h s) (x, o) =
     let chunked = r.version == "HTTP/1.1"
@@ -2236,8 +2714,9 @@ mutual
            -> Bool
            -> (Exchange e, Outbox e)
            -> (Exchange e, Outbox e)
-  streamOf cn ex r rest h s chunked close (x, o) =
-    let head =
+  streamOf cn ex r rest h s chunked close (x, o0) =
+    let o = statusOut h.status o0.told o0
+    in let head =
       headOf
         (Wire.connectionWord r close)
         (chunked && not (Wire.bodiless h.status))
@@ -2310,19 +2789,20 @@ mutual
            -> (Exchange e, Outbox e)
            -> (Exchange e, Outbox e)
   upgraded cn ex r rest s (Refuse res) p = answerOf cn ex r rest (Whole res) p
-  upgraded cn ex r rest s (Accept key) (x, o) =
-    ( { x
-      | going = True
-      , halt = Just (frameBytes (CloseMessage 1001 ""))
-      , gone = goneWith s.gone (socketSender cn ex)
-      }
-    , thenDo
-      (socketOpening cn ex s (restKnown rest))
-      (piece
-         (Wire.takeoverHead
-            { status = 101, headers = WebSocket.upgradeHeaders key })
-         o)
-    )
+  upgraded cn ex r rest s (Accept key) (x, o0) =
+    let o = statusOut 101 o0.told o0
+    in ( { x
+         | going = True
+         , halt = Just (frameBytes (CloseMessage 1001 ""))
+         , gone = goneWith s.gone (socketSender cn ex)
+         }
+       , thenDo
+         (socketOpening cn ex s (restKnown rest))
+         (piece
+            (Wire.takeoverHead
+               { status = 101, headers = WebSocket.upgradeHeaders key })
+            o)
+       )
 
   -- (what comes once an answer is written: the connection closed, where
   -- it is to be; else, on the inbox, the request's exchange done with and
@@ -2339,8 +2819,20 @@ mutual
               -> Bool
               -> Bytes
               -> Co e Unit
-  afterAnswer cn True again rest = closer cn
-  afterAnswer cn False again rest = do
+  afterAnswer cn True again rest = closer cn AskedClose
+  afterAnswer cn False again rest = afterKept cn.server.tracing cn again rest
+
+  afterKept : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
+            -> Maybe (Tracing e)
+            -> Connection e rg err
+            -> Bool
+            -> Bytes
+            -> Co e Unit
+  afterKept Nothing cn again rest = do
     with i := cn.inbox do
       i :=
         (<- nextOf
@@ -2348,6 +2840,25 @@ mutual
           { i | exchange = Nothing, kept = Bytes.empty, asked = 0 }
           again
           (Bytes.append i.kept rest))
+  afterKept (Just tr) cn again rest = do
+    with i := cn.inbox
+         o := cn.outbox do
+      if i.closed then pure ()
+      else do
+        let left = Bytes.append i.kept rest
+        endedBy Nothing Nothing (Bytes.length left) i.exchange i.trace o.told
+        o := { o | told = toldAfresh o.told }
+        i :=
+          (<- nextOf
+            cn
+            { i
+            | exchange = Nothing
+            , kept = Bytes.empty
+            , asked = 0
+            , trace = afreshOn (Bytes.length left) i.trace
+            }
+            again
+            left)
 
   -- (what comes once an answer is written, `rest` read after its
   -- request: where that is known once the request's body is all pulled,
@@ -2370,7 +2881,7 @@ mutual
       if x.drawn then afterAnswer cn close True x.after
       else do
         with _ := BOC.await (shutDrained cn.server.idle cn.channel) do
-          closer cn
+          closer cn BodyLeft
 
   -- (what comes once a stream is finished: its connection's read, which
   -- waits, the next request's; or, its request's body pulled, as after
@@ -2406,22 +2917,38 @@ mutual
     if i.closed then pure i
     else if i.stopping
     then do
-      closer cn
+      closer cn Stopped
       pure i
     else if Bytes.length rest > 0
     then do
       ex <- BOC.newCown exchangeBegun
-      looked
-          cn
-          { i | exchange = Just ex }
-          (begun cn.server.headerWithin)
-          Bytes.empty
-          rest
+      restBegun cn.server.tracing cn { i | exchange = Just ex } rest
     else if again
     then do
       reading cn Wire.readSize (begun cn.server.headerWithin)
       pure i
     else pure i
+
+  restBegun : {e : HFunctor}
+            -> {rg err : Type}
+            -> {{bc : BOC.boc <: e}}
+            -> {{nt : Net.net <: e}}
+            -> {{clock : Time.time <: e}}
+            -> Maybe (Tracing e)
+            -> Connection e rg err
+            -> Inbox e
+            -> Bytes
+            -> Co e (Inbox e)
+  restBegun Nothing cn i rest =
+    looked cn i (begun cn.server.headerWithin) Bytes.empty rest
+  restBegun (Just tr) cn i rest = do
+    now <- millisecondsNow
+    looked
+        cn
+        { i | trace = begunAt tr now i.trace }
+        (begun cn.server.headerWithin)
+        Bytes.empty
+        rest
 
   -- (a stream begun, its head written: the handler's `opened` run, then
   -- what was read after its request kept for after it, else its
@@ -2439,9 +2966,9 @@ mutual
           -> Rest
           -> Co e Unit
   opening cn ex way s out rest = do
-    outcome <- bodyOpened ex cn.outbox way s out (closer cn)
+    outcome <- bodyOpened ex cn.outbox way s out (closer cn SourceCut)
     case outcome of
-      Left thrown -> closer cn
+      Left thrown -> closer cn HandlerThrew
       Right u -> do
         with i := cn.inbox do
           if i.closed || late rest then pure ()
@@ -2495,9 +3022,9 @@ mutual
     if i.closed then pure i
     else if Bytes.length b == 0
     then do
-      closer cn
+      closer cn ClientGone
       pure i
-    else pure { i | kept = b }
+    else pure (readOn (Bytes.length b) i.trace { i | kept = b })
   listened cn ex ms beat i (Just x) (Left why) =
     if i.closed then pure i
     else if isTimeout why
@@ -2508,7 +3035,7 @@ mutual
       listening cn ex ms beat
       pure i
     else do
-      closer cn
+      closer cn ClientGone
       pure i
   listened cn ex ms beat i Nothing (Right b) =
     readCame
@@ -2523,7 +3050,7 @@ mutual
       reading cn Wire.readSize (begun cn.server.headerWithin)
       pure i
     else do
-      closer cn
+      closer cn ClientGone
       pure i
 
 -- Stopping, and serving
@@ -2536,15 +3063,16 @@ stoppedIn : {e : HFunctor}
           -> {rg err : Type}
           -> {{bc : BOC.boc <: e}}
           -> {{nt : Net.net <: e}}
+          -> {{clock : Time.time <: e}}
           -> Connection e rg err
           -> Inbox e
           -> Maybe (BOC.Cown (Exchange e))
           -> Co e (Inbox e)
 stoppedIn cn i Nothing = do
-  closer cn
+  closer cn Stopped
   pure { i | closed = True }
 stoppedIn cn i (Just ex) = do
-  exchanged ex cn.outbox (halted (closer cn))
+  exchanged ex cn.outbox (halted (closer cn Stopped))
   pure { i | stopping = True }
 
 -- (... in a behaviour on its inbox)
@@ -2552,6 +3080,7 @@ stopping : {e : HFunctor}
          -> {rg err : Type}
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
+         -> {{clock : Time.time <: e}}
          -> Connection e rg err
          -> Co e Unit
 stopping cn = do
@@ -2579,7 +3108,7 @@ unanswered close (x, o) =
                "close"
                True
                (Server.plain 503 "no answer in time\n"))
-            o)
+            (statusOut 503 o.told o))
        )
 
 -- (a connection at `now`: the request in hand answered, where its
@@ -2588,6 +3117,7 @@ lateIn : {e : HFunctor}
        -> {rg err : Type}
        -> {{bc : BOC.boc <: e}}
        -> {{nt : Net.net <: e}}
+       -> {{clock : Time.time <: e}}
        -> Connection e rg err
        -> Int
        -> Co e Unit
@@ -2596,7 +3126,7 @@ lateIn cn now = do
     if i.closed || i.asked == 0 || now - i.asked < cn.server.answerWithin
     then pure ()
     else case i.exchange of
-      Just ex -> exchanged ex cn.outbox (unanswered (closer cn))
+      Just ex -> exchanged ex cn.outbox (unanswered (closer cn Unanswered))
       Nothing -> pure ()
 
 -- (each of the connections open looked at, at `now`)
@@ -2687,6 +3217,7 @@ accepting sg l = do
                , exchange = Nothing
                , kept = Bytes.empty
                , asked = 0
+               , trace = traceOf sg.tracing
                } :
                  Inbox e)
           outbox <-
@@ -2696,6 +3227,7 @@ accepting sg l = do
                , busy = False
                , over = False
                , closed = False
+               , told = toldOf sg.tracing
                } :
                  Outbox e)
           channel <- maybe pure (\over -> over) sg.secure (socketChannel sock)
@@ -2712,7 +3244,10 @@ accepting sg l = do
             | open =
                 OrdMap.insert
                   sv.next
-                  { stop = stopping cn, late = lateIn cn, cut = closer cn }
+                  { stop = stopping cn
+                  , late = lateIn cn
+                  , cut = closer cn Stopped
+                  }
                   sv.open
             , count = sv.count + 1
             , next = sv.next + 1
@@ -2824,7 +3359,8 @@ failed r what = pure (Server.plain 500 "internal server error\n")
 -- | behaviour the handler spawns is not the handler's: it is that
 -- | behaviour's abandon, said on stderr, its request never answered, so
 -- | a body that may throw hears it there (`attempt`) and answers.  A
--- | panic ends the program, as one anywhere does.
+-- | panic ends the program, as one anywhere does.  `begun` and `ended`,
+-- | where given, are told each request's start and end (`Exchanged`).
 serve : {e : HFunctor}
       -> {rg : Type}
       -> {idle : Int := 30000}
@@ -2844,6 +3380,9 @@ serve : {e : HFunctor}
       -> {secure : Maybe (Securing e) := Nothing}
       -> {hosts : List String := Nil}
       -> {origins : List String := Nil}
+      -> {kept : Type := Unit}
+      -> {begun : Maybe (Server.Request -> Co e kept) := Nothing}
+      -> {ended : Maybe (Maybe kept -> Exchanged -> Co e Unit) := Nothing}
       -> {{bc : BOC.boc <: e}}
       -> {{nt : Net.net <: e}}
       -> {{clock : Time.time <: e}}
@@ -2875,6 +3414,7 @@ serve err l handle = do
     , receiving = receivedFrom hosts receiving
     , secure = secure
     , origins = origins
+    , tracing = tracingOf begun ended
     }
   if answerWithin > 0 || stopWithin > 0 then watching sg else pure ()
   accepting sg l
@@ -2899,6 +3439,9 @@ servedOn : {e : HFunctor}
          -> (secure : Maybe (Securing e))
          -> (hosts : List String)
          -> (origins : List String)
+         -> (kept : Type)
+         -> (begun : Maybe (Server.Request -> Co e kept))
+         -> (ended : Maybe (Maybe kept -> Exchanged -> Co e Unit))
          -> {{bc : BOC.boc <: e}}
          -> {{nt : Net.net <: e}}
          -> {{clock : Time.time <: e}}
@@ -2909,7 +3452,7 @@ servedOn : {e : HFunctor}
                -> Co (exception err <+> e) Unit)
          -> With rg Net.TcpListener
          -> Co e (Either Net.NetError Net.Address)
-servedOn idle headerWithin bodyWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure hosts origins handle l = do
+servedOn idle headerWithin bodyWithin pending heartbeat ping connections body answerWithin stopWithin err thrown receiving secure hosts origins kept begun ended handle l = do
   serve
       (idle := idle)
       (headerWithin := headerWithin)
@@ -2927,6 +3470,9 @@ servedOn idle headerWithin bodyWithin pending heartbeat ping connections body an
       (secure := secure)
       (hosts := hosts)
       (origins := origins)
+      (kept := kept)
+      (begun := begun)
+      (ended := ended)
       l
       handle
   with signal := BOC.await (Signal.wait [Terminate, Interrupt]) do
@@ -2961,6 +3507,9 @@ served : {e : HFunctor}
        -> {secure : Maybe (Securing e) := Nothing}
        -> {hosts : List String := Nil}
        -> {origins : List String := Nil}
+       -> {kept : Type := Unit}
+       -> {begun : Maybe (Server.Request -> Co e kept) := Nothing}
+       -> {ended : Maybe (Maybe kept -> Exchanged -> Co e Unit) := Nothing}
        -> {{bc : BOC.boc <: e}}
        -> {{nt : Net.net <: e}}
        -> {{clock : Time.time <: e}}
@@ -2993,5 +3542,8 @@ served err address handle = do
          secure
          hosts
          origins
+         kept
+         begun
+         ended
          handle)
   pure (either Left (\at -> at) listened)
