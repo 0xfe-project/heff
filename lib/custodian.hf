@@ -51,7 +51,7 @@
 -- `under c` | a custodian under `c`: shut down with it
 -- `manage c stop` | `stop` given to `c`, to run at its shutdown; `False` where `c` is shut down already, `stop` not kept
 -- `shutdown c` | the things in `c`'s custody ended, every `stop` given to it run, once, in the order given, then those of the custodians under it; why each `stop` that failed did
--- `with k := until d do` | as `custody`, `k` shut down once `d` has passed; the `with` comes to `Just` what the body came to, or `Nothing` where the time came first
+-- `with k := limited (time := d) do` | as `custody`, `k` shut down once one of its limits runs out (`time`: once `d` has passed); the `with` comes to `Right` what the body came to, or `Left` which limit ran out
 --
 -- A wait started while a custodian is current -- a read or a write, an
 -- accept, a connection being made, a sleep, a command waited for -- is
@@ -62,13 +62,14 @@
 -- begun after the shutdown ends so at once.  A custodian manages no
 -- behaviour beyond that: one that computes without waiting goes on.
 --
--- A deadline is a custodian that shuts itself down at its time: its
--- things ended, its waits ended `ETIMEDOUT`, what it was given run.  One
--- under another is shut down with it, so the earlier of the two ends
--- both.  Its `with` comes to `Nothing` where it was shut down by its
--- time, or by the time of one above it, whatever the body did after:
--- what the body came to from waits cut short is not the answer it was
--- asked for.
+-- A custodian may have limits, `limited (time := d)`, and shuts itself down
+-- once one runs out: its things ended, its waits ended (`ETIMEDOUT`, for
+-- its time), what it was given run.  Time is the one limit there is
+-- now.  One under another is shut down with it, so of two times the
+-- earlier ends both.  Its `with` comes to `Left` the limit that ran
+-- out, `TimeUp`, where it was shut down so, or one above it was,
+-- whatever the body did after: what the body came to from waits cut
+-- short is not the answer it was asked for.
 --
 -- ```haskell
 -- import co
@@ -77,11 +78,11 @@
 -- import std.io
 -- import std.time
 --
--- -- | "Nothing": the sleep is cut short at the deadline
+-- -- | "Left (TimeUp)": the sleep is cut short at its time
 -- main : Co (Custodian.custodian <+> stdio <+> time) Unit
 -- main = do
 --   r <-
---     with k := Custodian.until (Duration.milliseconds 50) do
+--     with k := Custodian.limited (time := Duration.milliseconds 50) do
 --       sleep (Duration.seconds 10)
 --       pure "slept"
 --   print (debug r)
@@ -159,11 +160,14 @@ module custodian
   , contained
   , instanceBinderCustody
   , instanceHolderCustody
-  , Deadline
-  , until
-  , timeUp
-  , instanceBinderDeadline
-  , instanceHolderDeadline
+  , Limits
+  , limited
+  , Exceeded(..)
+  , instanceEqualityExceeded
+  , instanceDebugExceeded
+  , exceeded
+  , instanceBinderLimits
+  , instanceHolderLimits
   , Ticket
   , kept
   , dropped
@@ -213,18 +217,22 @@ runningBy : {m n : Type -> Type}
           -> Running n x a
 runningBy nt (MkRunning c k) = MkRunning (nt c) k
 
+-- | Which limit of a custodian's ran out: its time.
+data Exceeded = TimeUp
+  deriving (Equality, Debug)
+
 -- | The custodians' operations that are given no computation: one
 -- | made, under another -- `Nothing`, the one current -- whether a
 -- | failure stops at it, and in how many milliseconds it shuts itself
 -- | down, if it does; one shut down, why each `stop` that failed did;
--- | whether one was shut down by its time, or one above it was; a
+-- | which limit of one ran out, or of one above it, if one did; a
 -- | release kept dropped; a thing a `with` holds given the one current;
 -- | a failure of the one current's, why said; and which one is current,
 -- | `Nothing` the root's.
 data Asking x
   = Made (Maybe Custodian) Bool (Maybe Int) (Custodian -> x)
   | ShutDown Custodian (List String -> x)
-  | TimeUp Custodian (Bool -> x)
+  | Exceeding Custodian (Maybe Exceeded -> x)
   | Dropped Ticket x
   | Own (Some Owned) x
   | Failed String x
@@ -252,7 +260,7 @@ data CustodianF (m : Type -> Type) x
 askingThen : {x y : Type} -> (x -> y) -> Asking x -> Asking y
 askingThen g (Made p b d k) = Made p b d (\c -> g (k c))
 askingThen g (ShutDown c k) = ShutDown c (\ws -> g (k ws))
-askingThen g (TimeUp c k) = TimeUp c (\b -> g (k b))
+askingThen g (Exceeding c k) = Exceeding c (\b -> g (k b))
 askingThen g (Dropped t x) = Dropped t (g x)
 askingThen g (Own s x) = Own s (g x)
 askingThen g (Failed why x) = Failed why (g x)
@@ -454,61 +462,69 @@ instance instanceHolderCustody : {e : HFunctor}
 instanceHolderCustody =
   { held = \c written body -> heldCustody c (\k -> body (s := Unit) k) }
 
--- The `with` of a deadline
+-- The `with` of a custodian's limits
 --------------------------------------------------------------------------------
 
--- | What a `with k := until d do` makes: a custodian that shuts itself
--- | down once `d` has passed, in milliseconds, rounded up.
-data Deadline = Until Int
+-- | What a `with k := limited (time := d) do` makes: a custodian of
+-- | its limits, its time in milliseconds where it has one.
+data Limits = Limited (Maybe Int)
 
--- | `with k := until d do ss`: `ss` run with `k` a custodian, as
--- | `custody` makes, that shuts itself down once `d` has passed.  The
--- | `with` comes to `Just` what `ss` came to where `ss` ended in time,
--- | and to `Nothing` where `k` was shut down by its time, or by the time
--- | of one it is under.
-until : (d : Duration.Duration) -> Deadline
-until d =
-  let ns : Int = Duration.totalNanoseconds d
-  in Until (if ns <= 0 then 0 else (ns + 999999) / 1000000)
+-- | `with k := limited (time := d) do ss`: `ss` run with `k` a
+-- | custodian, as `custody` makes, that shuts itself down once a limit
+-- | runs out: `time`, once `d` has passed, to the millisecond, rounded
+-- | up; none where it is `zero`, as it is where not given.  The `with`
+-- | comes to `Right` what `ss` came to, or `Left` which limit ran out,
+-- | of `k`'s or of one it is under.
+limited : {time : Duration.Duration := Duration.zero} -> Limits
+limited =
+  let ns : Int = Duration.totalNanoseconds time
+  in Limited (if ns <= 0 then Nothing else Just ((ns + 999999) / 1000000))
 
--- | Whether `c` was shut down by its time, or by the time of one it is
--- | under: one whose time has passed is shut down here, if nothing
--- | shut it down before.
-timeUp : {e : HFunctor} -> {{cu : custodian <: e}} -> Custodian -> Co e Bool
-timeUp c = op (cu (Asked (TimeUp c (\b -> b)))) val
+-- | Which limit of `c`'s ran out, or of one it is under, if one did:
+-- | one run out not yet heard of shuts its custodian down here.
+exceeded : {e : HFunctor}
+         -> {{cu : custodian <: e}}
+         -> Custodian
+         -> Co e (Maybe Exceeded)
+exceeded c = op (cu (Asked (Exceeding c (\m -> m)))) val
 
--- (a custodian made with its deadline, the body run with it current, and
--- `Nothing` where its time came first)
-heldDeadline : {e : HFunctor}
-             -> {r : Type}
-             -> {{cu : custodian <: e}}
-             -> Deadline
-             -> (Custodian -> Co e (r, Custodian))
-             -> Co e (Maybe r)
-heldDeadline (Until ms) body = do
-  k <- op (cu (Asked (Made Nothing False (Just ms) (\c -> c)))) val
+-- (what the `with` comes to, given what ran out)
+answered : {r : Type} -> Maybe Exceeded -> r -> Either Exceeded r
+answered (Just x) v = Left x
+answered Nothing v = Right v
+
+-- (a custodian made with its limits, the body run with it current, and
+-- `Left` where one ran out)
+heldLimits : {e : HFunctor}
+           -> {r : Type}
+           -> {{cu : custodian <: e}}
+           -> Limits
+           -> (Custodian -> Co e (r, Custodian))
+           -> Co e (Either Exceeded r)
+heldLimits (Limited ms) body = do
+  k <- op (cu (Asked (Made Nothing False ms (\c -> c)))) val
   p <- custodied k (body k)
-  up <- timeUp k
-  pure (if up then Nothing else Just (fst p))
+  out <- exceeded k
+  pure (answered out (fst p))
 
--- | A `with` of a deadline: its name the custodian, its body in the
--- | world of the block around, and the `with` comes to `Maybe` what the
--- | body came to.
-instance instanceBinderDeadline : Binder Deadline
-instanceBinderDeadline =
-  { Contents = \w s -> Custodian, Result = \r -> Maybe r }
+-- | A `with` of a custodian's limits: its name the custodian, its body in
+-- | the world of the block around, and the `with` comes to `Right` what
+-- | the body came to, or `Left` which limit ran out.
+instance instanceBinderLimits : Binder Limits
+instanceBinderLimits =
+  { Contents = \w s -> Custodian, Result = \r -> Either Exceeded r }
 
--- | A custodian held by a `with` of a deadline (`heldDeadline`).
-instance instanceHolderDeadline : {e : HFunctor}
-                                -> {{cu : custodian <: e}}
-                                -> Holder
-                                  e
-                                  Deadline
-                                  (\s -> Custodian)
-                                  (\w -> w)
-                                  (\r -> Maybe r)
-instanceHolderDeadline =
-  { held = \d written body -> heldDeadline d (\k -> body (s := Unit) k) }
+-- | A custodian held by a `with` of its limits (`heldLimits`).
+instance instanceHolderLimits : {e : HFunctor}
+                              -> {{cu : custodian <: e}}
+                              -> Holder
+                                e
+                                Limits
+                                (\s -> Custodian)
+                                (\w -> w)
+                                (\r -> Either Exceeded r)
+instanceHolderLimits =
+  { held = \ls written body -> heldLimits ls (\k -> body (s := Unit) k) }
 
 -- (the releases kept by none, in the handler around; a thing given no
 -- custodian, the root's current, a computation run as it is; a failure
@@ -528,7 +544,7 @@ untendedAlg hd (Given (Under c s)) =
     MkRunning m k -> hd.bind m (\v -> hd.ret (k v)))
 untendedAlg hd (Asked (Failed why x)) = abandon
 untendedAlg hd (Asked (Made p b d k)) = abandon
-untendedAlg hd (Asked (TimeUp c k)) = abandon
+untendedAlg hd (Asked (Exceeding c k)) = abandon
 untendedAlg hd (Given (Managed c s k)) = abandon
 untendedAlg hd (Asked (ShutDown c k)) = abandon
 

@@ -14,7 +14,7 @@ boc. Which to reach for:
 | many waits at once, their answers in the order asked                | `with rs := BOC.awaitAll acts do ...`                                   |
 | a pure function of each of a list, on every core                    | `BOC.parMap f xs k`                                                     |
 | things ended together: connections, commands, files                 | custodian: `with k := Custodian.custody do ...`, `Custodian.shutdown k` |
-| a time limit on what a block waits for                              | `with k := Custodian.until d do ...`                                    |
+| a time limit on what a block waits for                              | `with k := Custodian.limited (time := d) do ...`                        |
 | values made one at a time, as they are asked for                    | stream: `Stream.yield`, `Stream.source`                                 |
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
@@ -128,8 +128,8 @@ it at once, on whichever thread it waits: the operation answers
 no error to answer and comes back early. A wait begun in a custodian
 already shut down ends at once.
 
-A deadline is a custodian that shuts itself down at its time, its waits
-ended `ETIMEDOUT`:
+A custodian may have limits, and shuts itself down once one runs out.
+Time is the one there is now, `time d`; its waits end `ETIMEDOUT`:
 
 ```haskell
 import co
@@ -138,22 +138,22 @@ import std.duration as Duration
 import std.io
 import std.time
 
--- | "Nothing": the sleep is cut short at the deadline
+-- | "Left (TimeUp)": the sleep is cut short at its time
 main : Co (Custodian.custodian <+> stdio <+> time) Unit
 main = do
   r <-
-    with k := Custodian.until (Duration.milliseconds 50) do
+    with k := Custodian.limited (time := Duration.milliseconds 50) do
       sleep (Duration.seconds 10)
       pure "slept"
   print (debug r)
 ```
 
-The `with` comes to `Just` what the body came to where it ended in time,
-else `Nothing`, whatever the body made of the errors it was given: that
-is no answer to what it was asked. One deadline inside another ends at
-the earlier, as the outer one's shutdown shuts down the inner. A body
-that computes without waiting is not stopped by its deadline; that is
-std.fuel's `limited`.
+The `with` comes to `Right` what the body came to where no limit ran
+out, else `Left` the one that did (`TimeUp`), whatever the body made of
+the errors it was given: that is no answer to what it was asked. A time
+limit inside another ends at the earlier, as the outer one's shutdown
+shuts down the inner. A body that computes without waiting is not
+stopped by its time limit; that is std.fuel's `limited`.
 
 ## The others
 

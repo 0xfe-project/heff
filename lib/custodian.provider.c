@@ -285,7 +285,7 @@ static V heff_provider_custodian(V p, V k) {
     x = heff_answer(g, l);
     break;
   }
-  case TAG_TimeUp: {
+  case TAG_Exceeding: {
     HeffCustody *c = heff_foreign_ptr(heff_field(p, 0));
     V g = heff_dup(heff_field(p, 1));
     HeffCustody *top = heff_custody_overdue_pinned(c, heff_now_ms());
@@ -298,7 +298,8 @@ static V heff_provider_custodian(V p, V k) {
     int up = c->shut && c->cut == ETIMEDOUT;
     HEFF_CUSTODY_UNLOCK();
     heff_drop(p);
-    x = heff_answer(g, NTAG(up ? TAG_True : TAG_False));
+    V t = NTAG(TAG_TimeUp);
+    x = heff_answer(g, up ? heff_tag_n(TAG_Just, 1, &t) : NTAG(TAG_Nothing));
     break;
   }
   case TAG_Own: {
