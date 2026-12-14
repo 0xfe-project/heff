@@ -101,7 +101,8 @@ Every module also has, without writing them:
 - [[3c688d71-2b7b-53c7-a91e-08bd20a4a9f6]], as `List`: `List.map`,
   `List.length`;
 - [[7d8b1c7a-acc0-55c3-87d7-a733b8921d01]], as `Either`: `Either.fold`,
-  `Either.run`.
+  `Either.run`;
+- [[060bb756-215c-51cc-957e-a094598becb9]], as `Pair`: `Pair.run`.
 
 Writing one of these again (`import prelude`) is an error, but
 `import prelude as P` is allowed. Importing the same module twice is an

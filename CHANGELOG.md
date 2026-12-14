@@ -17,7 +17,7 @@
 - Breaking: the prelude's `run` is `Id.run`: `Id.run do ...`.
 - Breaking: exception's `attempt` is `Either.run`, and state's `runState s0` is `Pair.run (initState := s0)`: each runs a block to the type it names, `Either.run String do parsed s`.
 - Breaking: the prelude's `either` is `Either.fold`, in the module `either` that every module has as `Either` without importing it: `Either.fold show (\s -> s) r`.
-- `Either.run` is the module `either`'s, beside `Either.fold`, and needs no import.
+- `Either.run` is the module `either`'s, beside `Either.fold`, and `Pair.run` the module `pair`'s: neither needs an import.
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
 - std.multipart: `fileName` keeps only what is after the last `/` or `\`, and gives `Nothing` for `.` and `..`.
