@@ -310,7 +310,7 @@ loses only that custodian when its file fails to close:
 import boc as BOC
 import co
 import custodian as Custodian
-import exception as Exception
+import exception as Exception using (Either.run)
 import std.file as File
 import std.filesystem
 import std.path
@@ -326,17 +326,16 @@ saved c path = do
   with k := Custodian.contained do
     with n := c do
       r <-
-        Exception.toEither
-          FileError (do
-            with f := File.open (access := Write { exists = Append }) path do
-              File.writeString f (debug n ^ "\n"))
+        Either.run FileError do
+          with f := File.open (access := Write { exists = Append }) path do
+            File.writeString f (debug n ^ "\n")
       pure ()
 ```
 
 What a custodian is given is higher-order. It is a computation of the
 world it was given in, with the handlers between there and the program's
 top level already applied, so it runs after their scope may have ended.
-An `Exception.toEither` there turns a throw into `abandon`, and the shutdown says
+An `Either.run` there turns a throw into `abandon`, and the shutdown says
 that in its list.
 
 A custodian the program no longer reaches, and that has no living thing
@@ -441,7 +440,7 @@ instanceHolderCounter =
   { held = \c written body -> case c of
       MkCounter k ->
         bind
-          (runState k (body (s := Unit) k))
+          (Pair.run (initState := k) (body (s := Unit) k))
           (\p -> pure (fst (fst p), snd p))
   }
 
@@ -459,7 +458,7 @@ tens = do
 The body of `with n := counter 5 do` runs in `state Int <+> e`: `n` is
 the count it starts from, and `get` and `put` are its own count's. The
 holder's `held` is given the body as a computation of that world, and
-handles what it has beyond `e`, here by `runState`; the `with` comes to
+handles what it has beyond `e`, here by `Pair.run`; the `with` comes to
 `("done", 60)`. The body's evidence is found in its world
 ([giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)):
 an effect the world adds is the body's own, even where `e` has it too,

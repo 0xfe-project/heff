@@ -47,11 +47,12 @@ in scope would do.
 
 A part of the world that is a world of its own, `e`, is reached through
 the evidence in scope that says where `h` is in `e`: in
-`Exception.toEither FileError c`, whose world is `exception FileError <+> e`, `c`'s
+`Either.run FileError do c`, whose world is
+`exception FileError <+> e`, `c`'s
 `fx : exception FileError <: exception FileError <+> e` is
 `\p -> InL p`, and its `io` is `\p -> InR (io p)`, through the `io` in
 scope. A place of `h` in the world as it is comes before one through the
-evidence in scope: in a world `state Int <+> e`, as `runState`'s
+evidence in scope: in a world `state Int <+> e`, as `Pair.run`'s
 computation's, `get` is the first's, whatever `e` has. An effect in no
 place of the world is E0355; in more than one, E0356 (give the evidence
 there); an argument that is no `h <: e`, given `(x := _)`, or a world
@@ -126,7 +127,7 @@ it, so the maps have work to do here:
 
 By `hmap`, a handler gets an operation's computations as its own: when
 it meets `Catch c h`, `c` and `h` are already of its `M`, handled, and
-it says how they run. `Exception.toEither` runs `c`, and `h` on a throw
+it says how they run. `Either.run` runs `c`, and `h` on a throw
 ([Handlers](#handlers)).
 
 ## Handlers
@@ -183,9 +184,9 @@ as `printed` asks for stdio.
 
 The library has handlers ready, such as
 [[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
-[`runState`](20ce0c1c-776f-502a-9ea9-e177b1715978#runState) and
+[`Pair.run`](20ce0c1c-776f-502a-9ea9-e177b1715978#Pair.run) and
 [[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
-[`toEither`](18021dfd-595d-5cde-90ae-316cf90ed1c8#toEither).
+[`Either.run`](18021dfd-595d-5cde-90ae-316cf90ed1c8#Either.run).
 
 ### Resuming more than once
 

@@ -52,7 +52,7 @@ alone, and `printTodos` asks for the evidence that stdio is part of
 
 ## Reading a file
 
-Add `import exception as Exception using (exception)`,
+Add `import exception as Exception using (exception, Either.run)`,
 `import std.filesystem` and `import std.path` to the imports, then:
 
 ```haskell
@@ -91,7 +91,8 @@ program = do
 
 main : Co (stdio <+> filesystem) Unit
 main = do
-  r <- Exception.toEither FileError program
+  r <- Either.run FileError do
+    program
   case r of
     Left err -> print (show err)
     Right _ -> pure MkUnit
@@ -102,15 +103,15 @@ main = do
 as the system the program runs on writes one.
 
 `program` needs all three. `main`'s world, `stdio <+> filesystem`, has
-stdio and the files; `Exception.toEither FileError` runs `program` in that world,
+stdio and the files; `Either.run FileError do` runs `program` in that world,
 as `main`'s type says it, with `exception FileError` added on its left,
 and gives back `Left` what was thrown, or `Right` what `program` gave
 (see [handlers](e4150f7b-35dd-4979-8a4d-431c99dd4174#handlers) and
-[`Exception.toEither`](18021dfd-595d-5cde-90ae-316cf90ed1c8#toEither)). Where
+[`Either.run`](18021dfd-595d-5cde-90ae-316cf90ed1c8#Either.run)). Where
 nothing heard a throw, `main` prints it.
 
 Here heff finds where each effect `program` and `print` ask for is in
-the world, `Exception.toEither`'s and `main`'s, and shows it so (see
+the world, `Either.run`'s and `main`'s, and shows it so (see
 [giving the evidence](e4150f7b-35dd-4979-8a4d-431c99dd4174#giving-the-evidence)).
 
 ```sh
