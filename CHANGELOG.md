@@ -15,7 +15,7 @@
 ### Standard library
 
 - Breaking: the prelude's `run` is `Id.run`: `Id.run do ...`.
-- Breaking: exception's `attempt` is `toEither`: `Exception.toEither String (parsed s)`.
+- Breaking: exception's `attempt` is `Either.run`, and state's `runState s0` is `Pair.run (initState := s0)`: each runs a block to the type it names, `Either.run String do parsed s`.
 - Breaking: the prelude's `either` is `Either.fold`, in the module `either` that every module has as `Either` without importing it: `Either.fold show (\s -> s) r`.
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
@@ -71,7 +71,7 @@
 - std.random: `randomInt lo hi` and `randomFloat`, seeded from the system.
 - `Array` has `Equality`, `Order` and `Debug` instances.
 - list: `dropIf`, `sortBy`, `groupOn`, `indexOf`, `minimumOn`, `maximumOn`, `generate`.
-- co: `nothing`, the world of no effects, and `valueOf c`, what a computation of it comes to: `valueOf (Exception.toEither String (parsed s))`.
+- co: `nothing`, the world of no effects, and `valueOf c`, what a computation of it comes to: `valueOf (Either.run String do parsed s)`.
 - std.cli: `readCommand k words` parses a single-command program's arguments, with `--help` and usage errors.
 - boc: `with rs := BOC.awaitAll acts do ...` awaits several acts at once.
 - std.http: `html`, `redirect`, `form`, `formValue`.
