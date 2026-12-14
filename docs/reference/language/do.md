@@ -121,8 +121,7 @@ total words = do
   return sum
 ```
 
-`try` runs its statements with the `exception` effect, and needs
-`import exception`.
+`try` runs its statements with the `exception` effect.
 
 - A throw inside is caught by the `catch` arm under it, which runs
   instead.
@@ -310,7 +309,6 @@ loses only that custodian when its file fails to close:
 import boc as BOC
 import co
 import custodian as Custodian
-import exception as Exception using (Either.run)
 import std.file as File
 import std.filesystem
 import std.path

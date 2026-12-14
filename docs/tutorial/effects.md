@@ -52,8 +52,8 @@ alone, and `printTodos` asks for the evidence that stdio is part of
 
 ## Reading a file
 
-Add `import exception as Exception using (exception, Either.run)`,
-`import std.filesystem` and `import std.path` to the imports, then:
+Add `import exception`, `import std.filesystem` and `import std.path`
+to the imports, then:
 
 ```haskell
 loadTodos : {e : HFunctor}
@@ -107,7 +107,7 @@ stdio and the files; `Either.run FileError do` runs `program` in that world,
 as `main`'s type says it, with `exception FileError` added on its left,
 and gives back `Left` what was thrown, or `Right` what `program` gave
 (see [handlers](e4150f7b-35dd-4979-8a4d-431c99dd4174#handlers) and
-[`Either.run`](18021dfd-595d-5cde-90ae-316cf90ed1c8#Either.run)). Where
+[`Either.run`](7d8b1c7a-acc0-55c3-87d7-a733b8921d01#run)). Where
 nothing heard a throw, `main` prints it.
 
 Here heff finds where each effect `program` and `print` ask for is in

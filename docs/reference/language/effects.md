@@ -185,8 +185,8 @@ as `printed` asks for stdio.
 The library has handlers ready, such as
 [[20ce0c1c-776f-502a-9ea9-e177b1715978]]'s
 [`Pair.run`](20ce0c1c-776f-502a-9ea9-e177b1715978#Pair.run) and
-[[18021dfd-595d-5cde-90ae-316cf90ed1c8]]'s
-[`Either.run`](18021dfd-595d-5cde-90ae-316cf90ed1c8#Either.run).
+[[7d8b1c7a-acc0-55c3-87d7-a733b8921d01]]'s
+[`Either.run`](7d8b1c7a-acc0-55c3-87d7-a733b8921d01#run).
 
 ### Resuming more than once
 
