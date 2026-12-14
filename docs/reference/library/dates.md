@@ -121,7 +121,7 @@ as `Period.months 1` is, gives the date itself.
 
 ```haskell
 import co
-import exception as Exception using (exception, Either.run)
+import exception
 import std.filesystem
 import std.io
 import std.instant as Instant
