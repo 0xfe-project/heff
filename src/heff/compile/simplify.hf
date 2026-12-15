@@ -849,32 +849,44 @@ innermostFirst p (q :: qs) =
 
 type Held = { free : List (Int, String), bound : List String }
 
-heldBound : List String -> Held -> Held
-heldBound xs h = { h | bound = List.append xs h.bound }
+heldBound : OrdMap.OrdMap String Int -> List String -> Held -> Held
+heldBound tk xs h =
+  { h
+  | bound =
+      List.append
+        (List.keepIf
+           (\x -> IR.isCont x || (OrdMap.size tk > 0 && OrdMap.member x tk))
+           xs)
+        h.bound
+  }
 
 ticketsOnto : OrdMap.OrdMap String Int -> Held -> List IR.Expr -> Held
 ticketsOnto tk acc [] = acc
-ticketsOnto tk acc (EVar x :: rest) = case OrdMap.lookup x tk of
-  Just i -> ticketsOnto tk { acc | free = innermostFirst (i, x) acc.free } rest
-  Nothing -> ticketsOnto tk acc rest
+ticketsOnto tk acc (EVar x :: rest) =
+  if IR.isCont x
+  then ticketsOnto tk { acc | free = innermostFirst (0 - 1, x) acc.free } rest
+  else if OrdMap.size tk == 0 then ticketsOnto tk acc rest
+  else case OrdMap.lookup x tk of
+    Just i ->
+      ticketsOnto tk { acc | free = innermostFirst (i, x) acc.free } rest
+    Nothing -> ticketsOnto tk acc rest
 ticketsOnto tk acc (ELam xs b :: rest) =
-  ticketsOnto tk (heldBound xs acc) (b :: rest)
+  ticketsOnto tk (heldBound tk xs acc) (b :: rest)
 ticketsOnto tk acc (ELet x a b :: rest) =
-  ticketsOnto tk (heldBound [x] acc) (a :: b :: rest)
+  ticketsOnto tk (heldBound tk [x] acc) (a :: b :: rest)
 ticketsOnto tk acc (EMatch sc arms :: rest) =
   ticketsOnto
     tk
-    (heldBound (List.concatMap IR.armVars arms) acc)
+    (heldBound tk (List.concatMap IR.armVars arms) acc)
     (IR.partsOnto (EMatch sc arms) rest)
 ticketsOnto tk acc (ESet xs a b :: rest) =
-  ticketsOnto tk (heldBound xs acc) (a :: b :: rest)
+  ticketsOnto tk (heldBound tk xs acc) (a :: b :: rest)
 ticketsOnto tk acc (e :: rest) = ticketsOnto tk acc (IR.partsOnto e rest)
 
 heldOf : OrdMap.OrdMap String Int -> List IR.Expr -> List (Int, String)
 heldOf tk es =
-  if OrdMap.size tk == 0 then Nil
-  else let h = ticketsOnto tk { free = Nil, bound = Nil } es
-       in List.keepIf (\p -> not (List.elem (snd p) h.bound)) h.free
+  let h = ticketsOnto tk { free = Nil, bound = Nil } es
+  in List.keepIf (\p -> not (List.elem (snd p) h.bound)) h.free
 
 holding : String -> Int -> M Unit
 holding x i = \s -> (MkUnit, { s | tickets = OrdMap.insert x i s.tickets })
@@ -891,7 +903,8 @@ heldBy : String -> IR.Expr -> M Unit
 heldBy x a = do
   s <- get
   if pinning s a then holding x (OrdMap.size s.tickets)
-  else case heldOf s.tickets [a] of
+  else if OrdMap.size s.tickets == 0 then pure MkUnit
+  else case List.keepIf (\p -> fst p >= 0) (heldOf s.tickets [a]) of
     [] -> pure MkUnit
     (p :: _) -> holding x (fst p)
 
@@ -1280,6 +1293,12 @@ eta kinds (ELam xs (EApp f argv)) =
   if paramsAre xs argv && etaHead kinds xs f then f else ELam xs (EApp f argv)
 eta kinds e = e
 
+releaseLater : String -> IR.Expr -> IR.Expr -> IR.Expr
+releaseLater y (EPrimCall Released [EVar t]) rest =
+  if occCountOf t rest > 0 then rest
+  else ELet y (EPrimCall Released [EVar t]) rest
+releaseLater y a rest = ELet y a rest
+
 -- | a binding of a binding, `x = (let y = a in b)`, is `y = a`, then
 -- | `x = b`: computed in the same order (names are the program's own,
 -- | so `y` is seen by nothing else) -- and `b` judged by itself, a
@@ -1288,7 +1307,7 @@ eta kinds e = e
 letFloat : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 letFloat r x (ELet y a1 a2) b = do
   rest <- letFloat r x a2 b
-  pure (ELet y a1 rest)
+  pure (releaseLater y a1 rest)
 letFloat r x (ESet ys a1 a2) b = do
   rest <- letFloat r x a2 b
   pure (ESet ys a1 rest)
@@ -1340,7 +1359,10 @@ simplifyExpr r (EApp f argv) = do
 simplifyExpr r (ELet x a b) = do
   a' <- r.simp a
   u <- heldBy x a'
-  letFloat r x a' b
+  case a' of
+    EPrimCall Released [EVar t] ->
+      if occCountOf t b > 0 then r.simp b else letFloat r x a' b
+    _ -> letFloat r x a' b
 simplifyExpr r (EProj e2 l sh t) = do
   e2' <- r.simp e2
   r.project l sh t e2'
