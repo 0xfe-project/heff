@@ -51,10 +51,42 @@
 -- `under c` | a custodian under `c`: shut down with it
 -- `manage c stop` | `stop` given to `c`, to run at its shutdown; `False` where `c` is shut down already, `stop` not kept
 -- `shutdown c` | the things in `c`'s custody ended, every `stop` given to it run, once, in the order given, then those of the custodians under it; why each `stop` that failed did
+-- `with k := limited (time := d) do` | as `custody`, `k` shut down once one of its limits runs out (`time`: once `d` has passed); the `with` comes to `Right` what the body came to, or `Left` which limit ran out
 --
--- A custodian manages no behaviour: a behaviour that took a thing in
--- its custody finds the thing ended at its next operation on it (a
--- socket's `EBADF`), and is the one to deal with that.
+-- A wait started while a custodian is current -- a read or a write, an
+-- accept, a connection being made, a sleep, a command waited for -- is
+-- in its custody too.  Its shutdown ends the wait at once: the
+-- operation answers `ECANCELED`, or `ETIMEDOUT` where a deadline shut
+-- it down, and the body goes on from there, through its own handlers.
+-- A sleep, which has no error to answer, comes back early.  A wait
+-- begun after the shutdown ends so at once.  A custodian manages no
+-- behaviour beyond that: one that computes without waiting goes on.
+--
+-- A custodian may have limits, `limited (time := d)`, and shuts itself down
+-- once one runs out: its things ended, its waits ended (`ETIMEDOUT`, for
+-- its time), what it was given run.  Time is the one limit there is
+-- now.  One under another is shut down with it, so of two times the
+-- earlier ends both.  Its `with` comes to `Left` the limit that ran
+-- out, `TimeUp`, where it was shut down so, or one above it was,
+-- whatever the body did after: what the body came to from waits cut
+-- short is not the answer it was asked for.
+--
+-- ```haskell
+-- import co
+-- import custodian as Custodian
+-- import std.duration as Duration
+-- import std.io
+-- import std.time
+--
+-- -- | "Left (TimeUp)": the sleep is cut short at its time
+-- main : Co (Custodian.custodian <+> stdio <+> time) Unit
+-- main = do
+--   r <-
+--     with k := Custodian.limited (time := Duration.milliseconds 50) do
+--       sleep (Duration.seconds 10)
+--       pure "slept"
+--   print (debug r)
+-- ```
 --
 -- Leaving a `with k := custody do` does not shut `k` down: what `k` is
 -- given (`manage`) runs at `shutdown k`, at the shutdown of the one it
@@ -128,6 +160,14 @@ module custodian
   , contained
   , instanceBinderCustody
   , instanceHolderCustody
+  , Limits
+  , limited
+  , Exceeded(..)
+  , instanceEqualityExceeded
+  , instanceDebugExceeded
+  , exceeded
+  , instanceBinderLimits
+  , instanceHolderLimits
   , Ticket
   , kept
   , dropped
@@ -135,6 +175,7 @@ module custodian
   )
 
 import co
+import std.duration as Duration
 
 -- | A custodian: the runtime's object.
 data Custodian
@@ -176,15 +217,22 @@ runningBy : {m n : Type -> Type}
           -> Running n x a
 runningBy nt (MkRunning c k) = MkRunning (nt c) k
 
+-- | Which limit of a custodian's ran out: its time.
+data Exceeded = TimeUp
+  deriving (Equality, Debug)
+
 -- | The custodians' operations that are given no computation: one
--- | made, under another -- `Nothing`, the one current -- and whether a
--- | failure stops at it; one shut down, why each `stop` that failed
--- | did; a release kept dropped; a thing a `with` holds given the one
--- | current; a failure of the one current's, why said; and which one
--- | is current, `Nothing` the root's.
+-- | made, under another -- `Nothing`, the one current -- whether a
+-- | failure stops at it, and in how many milliseconds it shuts itself
+-- | down, if it does; one shut down, why each `stop` that failed did;
+-- | which limit of one ran out, or of one above it, if one did; a
+-- | release kept dropped; a thing a `with` holds given the one current;
+-- | a failure of the one current's, why said; and which one is current,
+-- | `Nothing` the root's.
 data Asking x
-  = Made (Maybe Custodian) Bool (Custodian -> x)
+  = Made (Maybe Custodian) Bool (Maybe Int) (Custodian -> x)
   | ShutDown Custodian (List String -> x)
+  | Exceeding Custodian (Maybe Exceeded -> x)
   | Dropped Ticket x
   | Own (Some Owned) x
   | Failed String x
@@ -210,8 +258,9 @@ data CustodianF (m : Type -> Type) x
 
 -- (what comes after an operation given no computation, changed)
 askingThen : {x y : Type} -> (x -> y) -> Asking x -> Asking y
-askingThen g (Made p b k) = Made p b (\c -> g (k c))
+askingThen g (Made p b d k) = Made p b d (\c -> g (k c))
 askingThen g (ShutDown c k) = ShutDown c (\ws -> g (k ws))
+askingThen g (Exceeding c k) = Exceeding c (\b -> g (k b))
 askingThen g (Dropped t x) = Dropped t (g x)
 askingThen g (Own s x) = Own s (g x)
 askingThen g (Failed why x) = Failed why (g x)
@@ -266,14 +315,14 @@ custodian =
 -- | A custodian, under the one current: the root's, outside every
 -- | `with` of a custodian.
 make : {e : HFunctor} -> {{cu : custodian <: e}} -> Co e Custodian
-make = op (cu (Asked (Made Nothing False (\c -> c)))) val
+make = op (cu (Asked (Made Nothing False Nothing (\c -> c)))) val
 
 -- | A custodian managed by `parent`: shut down with it.
 under : {e : HFunctor}
       -> {{cu : custodian <: e}}
       -> (parent : Custodian)
       -> Co e Custodian
-under parent = op (cu (Asked (Made (Just parent) False (\c -> c)))) val
+under parent = op (cu (Asked (Made (Just parent) False Nothing (\c -> c)))) val
 
 -- | `stop` given to the custodian, to run at its shutdown, once: `True`;
 -- | `False` where it is shut down already, `stop` not kept (to run
@@ -388,7 +437,7 @@ heldCustody : {e : HFunctor}
             -> (Custodian -> Co e (r, Custodian))
             -> Co e r
 heldCustody (InCustody stops) body = do
-  k <- op (cu (Asked (Made Nothing stops (\c -> c)))) val
+  k <- op (cu (Asked (Made Nothing stops Nothing (\c -> c)))) val
   custodied k (bind (body k) (\p -> pure (fst p)))
 
 -- | A `with` of a custodian: its name the custodian, its body in the
@@ -413,6 +462,70 @@ instance instanceHolderCustody : {e : HFunctor}
 instanceHolderCustody =
   { held = \c written body -> heldCustody c (\k -> body (s := Unit) k) }
 
+-- The `with` of a custodian's limits
+--------------------------------------------------------------------------------
+
+-- | What a `with k := limited (time := d) do` makes: a custodian of
+-- | its limits, its time in milliseconds where it has one.
+data Limits = Limited (Maybe Int)
+
+-- | `with k := limited (time := d) do ss`: `ss` run with `k` a
+-- | custodian, as `custody` makes, that shuts itself down once a limit
+-- | runs out: `time`, once `d` has passed, to the millisecond, rounded
+-- | up; none where it is `zero`, as it is where not given.  The `with`
+-- | comes to `Right` what `ss` came to, or `Left` which limit ran out,
+-- | of `k`'s or of one it is under.
+limited : {time : Duration.Duration := Duration.zero} -> Limits
+limited =
+  let ns : Int = Duration.totalNanoseconds time
+  in Limited (if ns <= 0 then Nothing else Just ((ns + 999999) / 1000000))
+
+-- | Which limit of `c`'s ran out, or of one it is under, if one did:
+-- | one run out not yet heard of shuts its custodian down here.
+exceeded : {e : HFunctor}
+         -> {{cu : custodian <: e}}
+         -> Custodian
+         -> Co e (Maybe Exceeded)
+exceeded c = op (cu (Asked (Exceeding c (\m -> m)))) val
+
+-- (what the `with` comes to, given what ran out)
+answered : {r : Type} -> Maybe Exceeded -> r -> Either Exceeded r
+answered (Just x) v = Left x
+answered Nothing v = Right v
+
+-- (a custodian made with its limits, the body run with it current, and
+-- `Left` where one ran out)
+heldLimits : {e : HFunctor}
+           -> {r : Type}
+           -> {{cu : custodian <: e}}
+           -> Limits
+           -> (Custodian -> Co e (r, Custodian))
+           -> Co e (Either Exceeded r)
+heldLimits (Limited ms) body = do
+  k <- op (cu (Asked (Made Nothing False ms (\c -> c)))) val
+  p <- custodied k (body k)
+  out <- exceeded k
+  pure (answered out (fst p))
+
+-- | A `with` of a custodian's limits: its name the custodian, its body in
+-- | the world of the block around, and the `with` comes to `Right` what
+-- | the body came to, or `Left` which limit ran out.
+instance instanceBinderLimits : Binder Limits
+instanceBinderLimits =
+  { Contents = \w s -> Custodian, Result = \r -> Either Exceeded r }
+
+-- | A custodian held by a `with` of its limits (`heldLimits`).
+instance instanceHolderLimits : {e : HFunctor}
+                              -> {{cu : custodian <: e}}
+                              -> Holder
+                                e
+                                Limits
+                                (\s -> Custodian)
+                                (\w -> w)
+                                (\r -> Either Exceeded r)
+instanceHolderLimits =
+  { held = \ls written body -> heldLimits ls (\k -> body (s := Unit) k) }
+
 -- (the releases kept by none, in the handler around; a thing given no
 -- custodian, the root's current, a computation run as it is; a failure
 -- the program's, which a world with no runtime has as an abandon; a
@@ -430,7 +543,8 @@ untendedAlg hd (Given (Under c s)) =
   s (hd.M a) (\b r -> case r of
     MkRunning m k -> hd.bind m (\v -> hd.ret (k v)))
 untendedAlg hd (Asked (Failed why x)) = abandon
-untendedAlg hd (Asked (Made p b k)) = abandon
+untendedAlg hd (Asked (Made p b d k)) = abandon
+untendedAlg hd (Asked (Exceeding c k)) = abandon
 untendedAlg hd (Given (Managed c s k)) = abandon
 untendedAlg hd (Asked (ShutDown c k)) = abandon
 

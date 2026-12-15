@@ -190,6 +190,7 @@ static V heff_provider_signals(V p, V k) {
     s->w.fd = s->fds[0];
     s->w.events = POLLIN;
     s->w.step = sg_step; s->w.answer = sg_answer; s->w.cancel = sg_cancel;
+    s->w.outlives = 1;
     SgWait **at = &sg_waits;
     while (*at) at = &(*at)->next;
     *at = s;

@@ -896,6 +896,11 @@ static void http_transfer_free(HttpTransfer *t) {
 
 static V http_transfer_answer(HeffWait *w) {
   HttpTransfer *t = (HttpTransfer *)w;
+  if (w->err) {
+    http_lc.multi_remove(http_m.multi, t->h);
+    t->result = w->err == ETIMEDOUT ? 28 : 42;
+    snprintf(t->err, sizeof t->err, "%s", w->err == ETIMEDOUT ? "Operation timed out: its deadline passed" : "Operation cancelled: its custodian shut down");
+  }
   http_ended(&t->g, t->result, t->err);
   V r = http_answer(&t->g, t->q.url);
   http_transfer_free(t);
@@ -1401,7 +1406,9 @@ static void http_pull_off(HttpPull *u) {
 static V http_pull_answer(HeffWait *w) {
   HttpPull *u = (HttpPull *)w;
   HttpStream *s = u->s;
-  if (w->err == ETIMEDOUT && !http_stream_has(s, u->head)) http_stream_silent(s);
+  if (w->cut && !http_stream_has(s, u->head))
+    http_stream_cut(s, w->cut == ETIMEDOUT ? 28 : 42, w->cut == ETIMEDOUT ? "Operation timed out: its deadline passed" : "Operation cancelled: its custodian shut down");
+  else if (w->err == ETIMEDOUT && !http_stream_has(s, u->head)) http_stream_silent(s);
   V r;
   if (u->head) {
     // (the response, not yet the program's, may be let go of here)

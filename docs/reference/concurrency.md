@@ -14,6 +14,7 @@ boc. Which to reach for:
 | many waits at once, their answers in the order asked                | `with rs := BOC.awaitAll acts do ...`                                   |
 | a pure function of each of a list, on every core                    | `BOC.parMap f xs k`                                                     |
 | things ended together: connections, commands, files                 | custodian: `with k := Custodian.custody do ...`, `Custodian.shutdown k` |
+| a time limit on what a block waits for                              | `with k := Custodian.limited (time := d) do ...`                        |
 | values made one at a time, as they are asked for                    | stream: `Stream.yield`, `Stream.source`                                 |
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
@@ -119,6 +120,40 @@ A behaviour, and an act it awaits, runs with the custodian current where
 it was spawned. Shutting a custodian down gives up the acts awaited in
 it, so a server is stopped by shutting down the custody its acts were
 awaited in. No shutdown stops a behaviour.
+
+A wait begun while a custodian is current (a read, a write, an accept, a
+sleep, a command waited for) is in its custody as well. A shutdown ends
+it at once, on whichever thread it waits: the operation answers
+`ECANCELED`, and the body goes on through its own handlers. A sleep has
+no error to answer and comes back early. A wait begun in a custodian
+already shut down ends at once.
+
+A custodian may have limits, and shuts itself down once one runs out.
+Time is the one there is now, `time d`; its waits end `ETIMEDOUT`:
+
+```haskell
+import co
+import custodian as Custodian
+import std.duration as Duration
+import std.io
+import std.time
+
+-- | "Left (TimeUp)": the sleep is cut short at its time
+main : Co (Custodian.custodian <+> stdio <+> time) Unit
+main = do
+  r <-
+    with k := Custodian.limited (time := Duration.milliseconds 50) do
+      sleep (Duration.seconds 10)
+      pure "slept"
+  print (debug r)
+```
+
+The `with` comes to `Right` what the body came to where no limit ran
+out, else `Left` the one that did (`TimeUp`), whatever the body made of
+the errors it was given: that is no answer to what it was asked. A time
+limit inside another ends at the earlier, as the outer one's shutdown
+shuts down the inner. A body that computes without waiting is not
+stopped by its time limit; that is std.fuel's `limited`.
 
 ## The others
 

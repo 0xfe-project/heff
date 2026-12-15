@@ -1438,9 +1438,15 @@ static V pw_answer(HeffWait *w) {
   ProcWait *p = (ProcWait *)w;
   V r;
   switch (p->what) {
-  case PW_WAIT: r = heff_sub_ran(p->s); break;
-  case PW_READ: r = p->result; break;
-  default: r = heff_bool(p->s->fin >= 0); break;
+  case PW_WAIT:
+    if (w->err && !heff_sub_done(p->s)) {
+      heff_sub_cut(p->s);
+      p->s->timed = 1;
+    }
+    r = heff_sub_ran(p->s);
+    break;
+  case PW_READ: r = p->result ? p->result : NTAG(TAG_Timeout); break;
+  default: r = heff_bool(!w->err && p->s->fin >= 0); break;
   }
   pw_free(p);
   return r;

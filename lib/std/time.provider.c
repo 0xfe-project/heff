@@ -77,7 +77,7 @@ static V heff_provider_time(V p, V k) {
     int64_t ms = INT_OF(heff_field(p, 0));
     V x = heff_dup(heff_field(p, 1));
     heff_drop(p);
-    if (ms > 0 && heff_group) {
+    if (ms > 0) {
       TmSleep *s = heff_alloc(sizeof *s);
       memset(s, 0, sizeof *s);
       s->w.fd = -1;
@@ -85,14 +85,6 @@ static V heff_provider_time(V p, V k) {
       s->w.step = tm_step; s->w.answer = tm_answer; s->w.cancel = tm_cancel;
       s->x = x;
       return heff_outside(&s->w, heff_clo(tm_then, 1, 0, NULL), k);
-    }
-    if (ms > 0) {
-#ifdef _WIN32
-      Sleep((DWORD)ms);
-#else
-      struct timespec t = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
-      while (nanosleep(&t, &t) != 0) {}
-#endif
     }
     return heff_tail(k, 1, &x);
   }
