@@ -25,6 +25,7 @@ module app.web.main
 import boc as BOC
 import bytes as Bytes
 import co
+import custodian as Custodian
 import exception
 import hello.todo
 import json as JSON
@@ -502,6 +503,7 @@ served : {e : HFunctor}
        -> {{io : stdio <: e}}
        -> {{web : HTTP.http <: e}}
        -> {{nt : Net.net <: e}}
+       -> {{cu : Custodian.custodian <: e}}
        -> {{clock : Time.time <: e}}
        -> {{sg : Signal.signals <: e}}
        -> Board
@@ -528,6 +530,7 @@ main : Co
         <+> stdio
         <+> HTTP.http
         <+> Net.net
+        <+> Custodian.custodian
         <+> Time.time
         <+> Signal.signals
         <+> process)

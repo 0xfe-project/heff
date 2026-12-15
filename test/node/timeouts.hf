@@ -7,10 +7,10 @@
 -- nothing it began is left behind.
 --
 --   main          no scheduler: a connection to an address nothing
---                 answers (10.255.255.1) given 300 ms, ETIMEDOUT; a read
---                 of a connection whose other side writes nothing given
---                 300 ms, ETIMEDOUT, and the connection read again after,
---                 as it was
+--                 answers (10.255.255.1) given 300 ms by a custodian,
+--                 TimeUp; a read of a connection whose other side writes
+--                 nothing given 300 ms, TimeUp, and the connection read
+--                 again after, as it was
 --   threads       the same, an act awaited by boc, in a worker's
 --                 reactor, the behaviour after it saying so; and a
 --                 client that sends nothing to a server of
@@ -75,6 +75,13 @@ showRead : Either Net.NetError Bytes -> String
 showRead (Left err) = err.name
 showRead (Right b) = debug b
 
+showLimited : {a : Type}
+            -> (a -> String)
+            -> Either Custodian.Exceeded a
+            -> String
+showLimited f (Left x) = debug x
+showLimited f (Right v) = f v
+
 -- (the value of a `Right`; where there is none, the program abandoned:
 -- the test's own sockets, which do not fail)
 must : {a : Type} -> Either Net.NetError a -> a
@@ -100,8 +107,23 @@ sameFds before after =
 -- std.net
 --------------------------------------------------------------------------------
 
--- | A connection to an address nothing answers, given 300 ms: thrown,
--- | ETIMEDOUT, in about that time.
+connectWithin : {e : HFunctor}
+              -> {{nt : Net.net <: e}}
+              -> {{ex : exception Net.NetError <: e}}
+              -> {{cu : Custodian.custodian <: e}}
+              -> Co e (Either Custodian.Exceeded String)
+connectWithin = do
+  r <-
+    with k := Custodian.limited (time := Duration.milliseconds 300) do
+      recover
+          (bind
+             (Net.withConnection nowhere (\c -> (pure MkUnit : Co e Unit)))
+             (\u -> pure "connected"))
+          (\(err : Net.NetError) -> pure err.name)
+  pure r
+
+-- | A connection to an address nothing answers, given 300 ms: TimeUp,
+-- | in about that time.
 connectLimited : {e : HFunctor}
                -> {{io : stdio <: e}}
                -> {{nt : Net.net <: e}}
@@ -110,37 +132,46 @@ connectLimited : {e : HFunctor}
                -> {{cu : Custodian.custodian <: e}}
                -> Co e Unit
 connectLimited = do
-  (ms, r) <-
-    timed
-      (recover
-         (bind
-            (Net.withConnection
-               (timeout := 300)
-               nowhere
-               (\c -> (pure MkUnit : Co e Unit)))
-            (\u -> pure "connected"))
-         (\(err : Net.NetError) -> pure err.name))
-  print ("a connection given 300 ms: " ^ r ^ ", " ^ inTime 300 ms)
+  (ms, r) <- timed connectWithin
+  print
+      ("a connection given 300 ms: "
+       ^ showLimited (\x -> x) r
+       ^ ", "
+       ^ inTime 300 ms)
+
+readWithin : {e : HFunctor}
+           -> {s : Type}
+           -> {{nt : Net.net <: e}}
+           -> {{cu : Custodian.custodian <: e}}
+           -> With s Net.TcpStream
+           -> Co e (Either Custodian.Exceeded (Either Net.NetError Bytes))
+readWithin c = do
+  r <-
+    with k := Custodian.limited (time := Duration.milliseconds 300) do
+      Net.read c 100
+  pure r
 
 -- (the client's side `c` read, nothing written to it, given 300 ms:
--- ETIMEDOUT; then the server's side `s` writes, and `c` read again)
+-- TimeUp; then the server's side `s` writes, and `c` read again)
 silentRead : {e : HFunctor}
            -> {s t : Type}
            -> {{io : stdio <: e}}
            -> {{nt : Net.net <: e}}
            -> {{clock : time <: e}}
+           -> {{cu : Custodian.custodian <: e}}
            -> With s Net.TcpStream
            -> With t Net.TcpStream
            -> Co e Unit
 silentRead c s = do
-  (ms, r) <- timed (Net.read (timeout := 300) c 100)
-  print ("a read given 300 ms: " ^ showRead r ^ ", " ^ inTime 300 ms)
-  w <- Net.write (timeout := 5000) s b["late"]
-  again <- Net.read (timeout := 5000) c 100
+  (ms, r) <- timed (readWithin c)
+  print
+      ("a read given 300 ms: " ^ showLimited showRead r ^ ", " ^ inTime 300 ms)
+  w <- Net.write s b["late"]
+  again <- Net.read c 100
   print ("read again: " ^ showRead again)
 
 -- | A read of a connection whose other side writes nothing, given 300
--- | ms: ETIMEDOUT, the connection read again after.
+-- | ms: TimeUp, the connection read again after.
 readLimited : {e : HFunctor}
             -> {{io : stdio <: e}}
             -> {{nt : Net.net <: e}}
@@ -182,7 +213,7 @@ idleClosed = do
         timed
           (Net.withConnection
              (here (must at).port)
-             (\c -> Net.read (timeout := 5000) c 100))
+             (\c -> Net.read c 100))
       print
           ("a silent client, the server's idle limit 300 ms: "
            ^ showRead r
@@ -204,6 +235,14 @@ unheard : {e : HFunctor}
 unheard (Left err) = print ("not heard: " ^ show err)
 unheard (Right u) = pure MkUnit
 
+cutPipeMade : {e : HFunctor}
+            -> {{cu : Custodian.custodian <: e}}
+            -> {{clock : time <: e}}
+            -> Co e Unit
+cutPipeMade = do
+  with k := Custodian.custody do
+    sleep (Duration.milliseconds 1)
+
 main : Co
        (stdio
         <+> Net.net
@@ -214,6 +253,7 @@ main : Co
         <+> Custodian.custodian)
        Unit
 main = do
+  cutPipeMade (cu := _) (clock := _)
   before <- openFds (disk := _)
   r <- Either.run Net.NetError do
     (bind

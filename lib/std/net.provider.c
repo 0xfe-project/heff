@@ -15,10 +15,9 @@
 // program waiting with it; in a group of std.reactor's, the op
 // pending, the other threads going on, and its own once it is done.
 // The heff side is the same either way: each operation gives its
-// answer to a function.  A connection made, a read and a write may have
-// a time limit: their wait's deadline, kept either way (the reactor's,
-// or the poll's where there is none), the op done `ETIMEDOUT` where it
-// passes first.  A name resolved by getaddrinfo waits with no
+// answer to a function.  A wait under a custodian with a time limit has
+// its deadline, kept either way (the reactor's, or the poll's where there
+// is none), the op done `ETIMEDOUT` where it passes first.  A name resolved by getaddrinfo waits with no
 // descriptor: under a scheduler, a host that is no address is resolved
 // by a thread of its own, which says it is done by a descriptor written;
 // without one, it is resolved where the program is, not cut short.
@@ -294,14 +293,11 @@ struct NetOp {
                        //  as a failure names them: malloc'd)
 };
 
-// (an op, done within `ms` milliseconds from now where they are more
-// than 0)
-static NetOp *net_op(int what, int64_t ms) {
+static NetOp *net_op(int what) {
   NetOp *o = heff_alloc(sizeof *o);
   memset(o, 0, sizeof *o);
   o->what = what;
   o->w.fd = -1;
-  o->w.until = ms > 0 ? heff_now_ms() + ms : 0;
   o->n = -1;
   return o;
 }
@@ -724,12 +720,11 @@ static V net_closed(V p, NetSock *s, V f, V k) {
 static V heff_provider_net(V p, V k) {
   switch (heff_tag_of(p)) {
   case TAG_Connect: {
-    V f = heff_dup(heff_field(p, 3));
+    V f = heff_dup(heff_field(p, 2));
     V host = heff_dup(heff_field(p, 0));
     int64_t port = net_int(heff_field(p, 1));
-    int64_t ms = net_int(heff_field(p, 2));
     heff_drop(p);
-    NetOp *o = net_op(NET_CONNECT, ms);
+    NetOp *o = net_op(NET_CONNECT);
     V r = net_made(o, host, port, 0, net_connect_step, f, k);
     heff_drop(host);
     return r;
@@ -740,7 +735,7 @@ static V heff_provider_net(V p, V k) {
     int64_t port = net_int(heff_field(p, 1));
     int64_t backlog = net_int(heff_field(p, 2));
     heff_drop(p);
-    NetOp *o = net_op(NET_LISTEN, 0);
+    NetOp *o = net_op(NET_LISTEN);
     o->backlog = backlog < 1 ? 1 : backlog > 65535 ? 65535 : (int)backlog;
     V r = net_made(o, host, port, 1, net_listen_step, f, k);
     heff_drop(host);
@@ -752,7 +747,7 @@ static V heff_provider_net(V p, V k) {
     NetSock *s = net_sock(heff_field(p, 0));
     V f = heff_dup(heff_field(p, 1));
     if (s->fd < 0) return net_closed(p, s, f, k);
-    NetOp *o = net_op(NET_ACCEPT, 0);
+    NetOp *o = net_op(NET_ACCEPT);
     o->address = heff_strdup(s->address);
     o->held = p;
     o->w.fd = s->fd;
@@ -763,15 +758,14 @@ static V heff_provider_net(V p, V k) {
   case TAG_Read: {
     NetSock *s = net_sock(heff_field(p, 0));
     int64_t n = net_int(heff_field(p, 1));
-    int64_t ms = net_int(heff_field(p, 2));
-    V f = heff_dup(heff_field(p, 3));
+    V f = heff_dup(heff_field(p, 2));
     if (s->fd < 0) return net_closed(p, s, f, k);
     if (n <= 0) {
       heff_drop(p);
       V x = heff_answer(f, net_right(heff_bytes_in("", 0)));
       return heff_tail(k, 1, &x);
     }
-    NetOp *o = net_op(NET_READ, ms);
+    NetOp *o = net_op(NET_READ);
     o->address = heff_strdup(s->address);
     o->n = n > NET_READ_MAX ? NET_READ_MAX : n;
     o->buf = heff_big_alloc((size_t)o->n);
@@ -782,10 +776,9 @@ static V heff_provider_net(V p, V k) {
   }
   case TAG_Write: {
     NetSock *s = net_sock(heff_field(p, 0));
-    int64_t ms = net_int(heff_field(p, 2));
-    V f = heff_dup(heff_field(p, 3));
+    V f = heff_dup(heff_field(p, 2));
     if (s->fd < 0) return net_closed(p, s, f, k);
-    NetOp *o = net_op(NET_WRITE, ms);
+    NetOp *o = net_op(NET_WRITE);
     o->address = heff_strdup(s->address);
     // (the bytes are `p`'s, held until they are written)
     o->data = heff_bytes_data(heff_field(p, 1), &o->n);

@@ -196,6 +196,21 @@ static void heff_ticket_let_go(void *p) {
   free(t);
 }
 
+static int heff_custody_idle(V kv) {
+  HeffCustody *k = heff_foreign_ptr(kv);
+  return HEFF_COUNT(heff_rc(OBJ(kv))) == 1 && !k->n && !k->nt && !k->nk && !k->waits && !k->pins;
+}
+
+static int64_t heff_custody_pruned(HeffCustody *c, V *dead) {
+  int64_t kept = 0, nd = 0;
+  for (int64_t i = 0; i < c->nk; i++) {
+    if (heff_custody_idle(c->kids[i])) dead[nd++] = c->kids[i];
+    else c->kids[kept++] = c->kids[i];
+  }
+  c->nk = kept;
+  return nd;
+}
+
 static V heff_provider_custodian(V p, V k) {
   V x;
   // (an operation, taken out of its `Asked` or `Given`)
@@ -225,12 +240,27 @@ static V heff_provider_custodian(V p, V k) {
     V pv = heff_tag_of(at) == TAG_Just ? heff_field(at, 0) : heff_custody_current();
     HeffCustody *parent = pv ? heff_foreign_ptr(pv) : NULL;
     if (parent) {
+      V *dead = NULL;
+      int64_t nd = 0;
       HEFF_CUSTODY_LOCK();
       c->shut = parent->shut;
       c->cut = parent->cut;
       c->parent = parent;
+      if (parent->nk && parent->nk == parent->capk) {
+        dead = heff_alloc((size_t)parent->nk * sizeof(V));
+        nd = heff_custody_pruned(parent, dead);
+        if (parent->nk * 2 > parent->capk) {
+          parent->capk *= 2;
+          V *grown = heff_alloc((size_t)parent->capk * sizeof(V));
+          memcpy(grown, parent->kids, (size_t)parent->nk * sizeof(V));
+          free(parent->kids);
+          parent->kids = grown;
+        }
+      }
       heff_custody_put(&parent->kids, &parent->nk, &parent->capk, sizeof(V), &(V){ heff_dup(cv) });
       HEFF_CUSTODY_UNLOCK();
+      for (int64_t i = 0; i < nd; i++) heff_drop(dead[i]);
+      free(dead);
     }
     heff_drop(p);
     x = heff_answer(g, cv);
