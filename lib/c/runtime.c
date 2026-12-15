@@ -2909,6 +2909,13 @@ static inline V heff_keep(V x) {
   return x;
 }
 
+static inline V heff_pinned(V t) { return t; }
+
+static inline V heff_released(V t) {
+  heff_drop(t);
+  return NTAG(TAG_MkUnit);
+}
+
 // An integer's operation (`heff_intAdd` and the others) is inlined
 // where it is used, as far as both are words and so is what it makes:
 // there it is done on the words as they are, `2x + 1` each -- their

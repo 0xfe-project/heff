@@ -102,6 +102,7 @@ type St =
   , unrolled : OrdMap.OrdMap String Int
   , inlined : Int
   , shallow : Bool
+  , tickets : OrdMap.OrdMap String Int
   }
 
 withSafe : String -> St -> St
@@ -277,6 +278,8 @@ primFails FuelTick = True
 primFails FuelTicks = True
 primFails CustodianDue = True
 primFails CustodyIn = True
+primFails Pinned = True
+primFails Released = True
 primFails ArrayIndexIn = True
 primFails _ = False
 
@@ -833,10 +836,117 @@ calledFew x (ELam ys body) b o =
      == o
 calledFew x a b o = False
 
+freshName : String -> M String
+freshName base = \s -> case IR.fresh base s.supply of
+  (x, n) -> (x, { s | supply = n })
+
+innermostFirst : (Int, String) -> List (Int, String) -> List (Int, String)
+innermostFirst p [] = [p]
+innermostFirst p (q :: qs) =
+  if snd p == snd q then q :: qs
+  else if fst p > fst q then p :: q :: qs
+  else q :: innermostFirst p qs
+
+type Held = { free : List (Int, String), bound : List String }
+
+heldBound : OrdMap.OrdMap String Int -> List String -> Held -> Held
+heldBound tk xs h =
+  { h
+  | bound =
+      List.append
+        (List.keepIf
+           (\x -> IR.isCont x || (OrdMap.size tk > 0 && OrdMap.member x tk))
+           xs)
+        h.bound
+  }
+
+ticketsOnto : OrdMap.OrdMap String Int -> Held -> List IR.Expr -> Held
+ticketsOnto tk acc [] = acc
+ticketsOnto tk acc (EVar x :: rest) =
+  if IR.isCont x
+  then ticketsOnto tk { acc | free = innermostFirst (0 - 1, x) acc.free } rest
+  else if OrdMap.size tk == 0 then ticketsOnto tk acc rest
+  else case OrdMap.lookup x tk of
+    Just i ->
+      ticketsOnto tk { acc | free = innermostFirst (i, x) acc.free } rest
+    Nothing -> ticketsOnto tk acc rest
+ticketsOnto tk acc (ELam xs b :: rest) =
+  ticketsOnto tk (heldBound tk xs acc) (b :: rest)
+ticketsOnto tk acc (ELet x a b :: rest) =
+  ticketsOnto tk (heldBound tk [x] acc) (a :: b :: rest)
+ticketsOnto tk acc (EMatch sc arms :: rest) =
+  ticketsOnto
+    tk
+    (heldBound tk (List.concatMap IR.armVars arms) acc)
+    (IR.partsOnto (EMatch sc arms) rest)
+ticketsOnto tk acc (ESet xs a b :: rest) =
+  ticketsOnto tk (heldBound tk xs acc) (a :: b :: rest)
+ticketsOnto tk acc (e :: rest) = ticketsOnto tk acc (IR.partsOnto e rest)
+
+heldOf : OrdMap.OrdMap String Int -> List IR.Expr -> List (Int, String)
+heldOf tk es =
+  let h = ticketsOnto tk { free = Nil, bound = Nil } es
+  in List.keepIf (\p -> not (List.elem (snd p) h.bound)) h.free
+
+holding : String -> Int -> M Unit
+holding x i = \s -> (MkUnit, { s | tickets = OrdMap.insert x i s.tickets })
+
+pinning : St -> IR.Expr -> Bool
+pinning s (EPrimCall Pinned _) = True
+pinning s (EApp (EPrim Pinned) _) = True
+pinning s (EApp (EGlobal g) _) = case OrdMap.lookup g s.defs of
+  Just (EPrim Pinned) -> True
+  _ -> False
+pinning s _ = False
+
+heldBy : String -> IR.Expr -> M Unit
+heldBy x a = do
+  s <- get
+  if pinning s a then holding x (OrdMap.size s.tickets)
+  else if OrdMap.size s.tickets == 0 then pure MkUnit
+  else case List.keepIf (\p -> fst p >= 0) (heldOf s.tickets [a]) of
+    [] -> pure MkUnit
+    (p :: _) -> holding x (fst p)
+
+heldParams : IR.Expr -> List IR.Expr -> M Unit
+heldParams (ELam (x :: xs) b) (a :: argv) = do
+  u <- heldBy x a
+  heldParams (ELam xs b) argv
+heldParams _ _ = pure MkUnit
+
+releasedBefore : List String -> IR.Expr -> M IR.Expr
+releasedBefore [] b = pure b
+releasedBefore (t :: ts) b = do
+  rest <- releasedBefore ts b
+  x <- freshName "released"
+  pure (ELet x (EPrimCall Released [EVar t]) rest)
+
+discarding : List IR.Expr -> IR.Expr -> M IR.Expr
+discarding gone kept = do
+  s <- get
+  releasedBefore
+      (List.keepIf
+         (\t -> occCountOf t kept == 0)
+         (List.map snd (heldOf s.tickets gone)))
+      kept
+
+releasedOf : IR.Expr -> M IR.Expr
+releasedOf (EVar t) = pure (EPrimCall Released [EVar t])
+releasedOf a = do
+  s <- get
+  if pureIn s.safe s.total a
+  then releasedBefore
+      (List.map snd (heldOf s.tickets [a]))
+      (ETag "MkUnit" Nil Nil)
+  else pure (EPrimCall Released [a])
+
 letPure : SK -> String -> IR.Expr -> IR.Expr -> Int -> M IR.Expr
 letPure r x a b o = do
   s <- get
-  if o == 0 then r.simp b
+  if o == 0
+  then do
+    b' <- r.simp b
+    discarding [a] b'
   else if atomic a || (o == 1 && not (heldPast s x a b))
   then r.simp (IR.subst (OrdMap.singleton x a) b)
   else if IR.isValue a
@@ -852,10 +962,6 @@ letPure r x a b o = do
   else do
     b' <- r.simp b
     pure (bindOrSet x a b')
-
-freshName : String -> M String
-freshName base = \s -> case IR.fresh base s.supply of
-  (x, n) -> (x, { s | supply = n })
 
 -- | arguments, those that compute bound to names of their own, in order
 type Split = { binds : List (String, IR.Expr), args : List IR.Expr }
@@ -1187,6 +1293,12 @@ eta kinds (ELam xs (EApp f argv)) =
   if paramsAre xs argv && etaHead kinds xs f then f else ELam xs (EApp f argv)
 eta kinds e = e
 
+releaseLater : String -> IR.Expr -> IR.Expr -> IR.Expr
+releaseLater y (EPrimCall Released [EVar t]) rest =
+  if occCountOf t rest > 0 then rest
+  else ELet y (EPrimCall Released [EVar t]) rest
+releaseLater y a rest = ELet y a rest
+
 -- | a binding of a binding, `x = (let y = a in b)`, is `y = a`, then
 -- | `x = b`: computed in the same order (names are the program's own,
 -- | so `y` is seen by nothing else) -- and `b` judged by itself, a
@@ -1195,7 +1307,7 @@ eta kinds e = e
 letFloat : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
 letFloat r x (ELet y a1 a2) b = do
   rest <- letFloat r x a2 b
-  pure (ELet y a1 rest)
+  pure (releaseLater y a1 rest)
 letFloat r x (ESet ys a1 a2) b = do
   rest <- letFloat r x a2 b
   pure (ESet ys a1 rest)
@@ -1240,12 +1352,17 @@ simplifyExpr r (EApp (EGlobal g) argv) = do
   argv' <- traverseS (\a -> r.simp a) argv
   r.applyTo (EGlobal g) argv'
 simplifyExpr r (EApp f argv) = do
+  u <- heldParams f argv
   f' <- r.simp f
   argv' <- traverseS (\a -> r.simp a) argv
   r.applyTo f' argv'
 simplifyExpr r (ELet x a b) = do
   a' <- r.simp a
-  letFloat r x a' b
+  u <- heldBy x a'
+  case a' of
+    EPrimCall Released [EVar t] ->
+      if occCountOf t b > 0 then r.simp b else letFloat r x a' b
+    _ -> letFloat r x a' b
 simplifyExpr r (EProj e2 l sh t) = do
   e2' <- r.simp e2
   r.project l sh t e2'
@@ -1253,6 +1370,9 @@ simplifyExpr r (EMatch s arms) = do
   s' <- r.simp s
   arms' <- armsS (\a -> r.simp a) arms
   r.match s' arms'
+simplifyExpr r (EPrimCall Released [a]) = do
+  a' <- r.simp a
+  releasedOf a'
 simplifyExpr r (EPrimCall p argv) = do
   argv' <- traverseS (\a -> r.simp a) argv
   pure (foldPrim p argv')
@@ -3166,7 +3286,11 @@ simplifyProject : SK
 simplifyProject r l sh t (ERecord fs ts) = case findField l fs of
   Just v -> do
     others <- othersPure l fs
-    pure (if others then v else EProj (ERecord fs ts) l sh t)
+    if others
+    then discarding
+        (List.map snd (List.keepIf (\f -> not (fst f == l)) fs))
+        v
+    else pure (EProj (ERecord fs ts) l sh t)
   Nothing -> pure (EProj (ERecord fs ts) l sh t)
 simplifyProject r l sh t (ELet x a b) = do
   b' <- r.project l sh t b
@@ -3222,6 +3346,10 @@ caseOfCase r s2 arms2 arms =
            (EMatch (EMatch s2 arms2) arms)
            (givenSet g (EMatch s2 arms2) (EMatch (EVar g) arms)))
 
+otherArms : String -> List IR.Arm -> List IR.Expr
+otherArms t arms =
+  List.map IR.armBody (List.keepIf (\a -> not (IR.armTag a == t)) arms)
+
 matchOn : SK -> IR.Expr -> List IR.Arm -> M IR.Expr
 matchOn r (EMatch s2 arms2) arms = caseOfCase r s2 arms2 arms
 matchOn r s@(ETag t argv _) arms = case IR.armFor t arms of
@@ -3229,8 +3357,11 @@ matchOn r s@(ETag t argv _) arms = case IR.armFor t arms of
     if t2 == IR.defaultTag && not (List.null argv)
     then do
       x <- freshName "matched"
-      r.simp (ELet x s b)
-    else r.simp (letsOf (List.zip vs argv) b)
+      chosen <- r.simp (ELet x s b)
+      discarding (otherArms t2 arms) chosen
+    else do
+      chosen <- r.simp (letsOf (List.zip vs argv) b)
+      discarding (otherArms t2 arms) chosen
   Nothing -> pure (EMatch s arms)
 matchOn r (ELet x a b) arms = do
   b' <- r.match b arms
@@ -3870,6 +4001,7 @@ initSt n0 sg kp =
   , unrolled = OrdMap.empty
   , inlined = 0
   , shallow = False
+  , tickets = OrdMap.empty
   }
 
 -- | each definition, in order, simplified; what is inlined is taken
