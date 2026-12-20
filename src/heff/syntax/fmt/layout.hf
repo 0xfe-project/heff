@@ -419,6 +419,7 @@ theory Lay where
           -> CST.Expr
           -> Doc
   letLink : Tokens.Env
+          -> Int
           -> Token
           -> CST.Pat
           -> Maybe (Token, CST.Expr)
@@ -615,12 +616,13 @@ lay =
         tok env kw
         <> items env CST.firstE CST.lastE (\e s -> lay.stmtDoc e s) stmts
       ESBind x arrow e -> patDoc env x <+> lay.rhsAfter env arrow e
-      -- (`in` under `let`, if it does not fit on the line; a `let` after
-      -- `in` goes on at the same depth, a chain, not a staircase)
+      -- (`in` at the end of a binding on one line, else on a line of its
+      -- own under `let`; the body under `let` too, a chain of them not a
+      -- staircase)
       ELet kw p ann eq e body ->
         (case body of
          Nothing -> lay.letHead env kw p ann eq e
-         Just (i, b) -> align (group (lay.letLink env kw p ann eq e i b)))
+         Just (i, b) -> align (group (lay.letLink env 0 kw p ann eq e i b)))
       -- (one statement written on the `else`'s line stays there)
       ELetElse kw p ann eq e el ss ->
         lay.letHead env kw p ann eq e
@@ -762,14 +764,18 @@ lay =
             Just (cc, ty) -> text " " <> tok env cc <+> lay.pE env ty
             Nothing -> emptyDoc)
            <+> lay.rhsAfter env eq e
-  , letLink = \env kw p ann eq e i b ->
-        nest 2 (lay.letHead env kw p ann eq e)
-        <> breakIf (i.first || startsLine b) line
-        <> tok env i
-           <+> (case b of
-                ELet kw2 p2 ann2 eq2 e2 (Just (i2, b2)) ->
-                  lay.letLink env kw2 p2 ann2 eq2 e2 i2 b2
-                _ -> lay.pE env b)
+  , letLink = \env deeper kw p ann eq e i b ->
+        group (nest 2 (lay.letHead env kw p ann eq e) <> line <> tok env i)
+        <> nest
+          deeper
+          (breakIf (i.first || startsLine b) line
+           <> (case b of
+               ELet kw2 p2 ann2 eq2 e2 (Just (i2, b2)) ->
+                 leadOut
+                   env
+                   kw2
+                   (\env2 -> lay.letLink env2 0 kw2 p2 ann2 eq2 e2 i2 b2)
+               _ -> lay.hungOn env b))
   -- (`else if` goes on at the same depth: a chain, not a staircase, and
   -- each link holds `if ... then ...` on one line while it fits; a
   -- broken `then` is under `if`, as `else` is, and a broken condition
@@ -911,11 +917,17 @@ lay =
       EAlt p arrow body -> patDoc env p <+> lay.rhsAfter env arrow body
       _ -> lay.pE env a
   -- (a broken `then` and `else` under the `if`, as outside a block: not
-  -- indented as the rest of a statement is)
+  -- indented as the rest of a statement is; what is after a `let`'s `in`
+  -- deeper than it, as at its column would be the next statement)
   , stmtDoc = \env s -> case s of
       ESBind x arrow e -> patDoc env x <+> lay.rhsAfter env arrow e
       If _ _ _ _ _ _ -> nest (0 - 2) (lay.pE env s)
       IfThen _ _ _ _ -> nest (0 - 2) (lay.pE env s)
+      ELet kw p ann eq e (Just (i, b)) ->
+        leadOut
+          env
+          kw
+          (\env2 -> align (group (lay.letLink env2 2 kw p ann eq e i b)))
       _ -> lay.pE env s
   -- (a block in a field is indented past the commas: the `nest 4` is at
   -- the use)
@@ -1269,8 +1281,8 @@ topLevelFrom env i above eof (d :: ds) =
       else if skipped env above d
       then asWritten env (CST.firstD d) (CST.lastD (defLast (defName d) d ds))
         <> topLevelFrom env (i + 1) False eof (afterDef (defName d) ds)
-      else let expect = blockExpect env d
-           in item env (CST.firstD d) (CST.lastD d) (\e -> declDoc e d)
+      else let expect = blockExpect env d in
+           item env (CST.firstD d) (CST.lastD d) (\e -> declDoc e d)
            <> expectDocs expect
            <> topLevelFrom
              (leadLaid env ((CST.lastD d).ix + 1) (List.length expect))
@@ -1304,13 +1316,14 @@ eofOf ts = case Array.index (Array.length ts - 1) ts of
 -- | what it means not checked: the caller checks
 formatUncheckedIn : Fixity.Fixities -> String -> Either String String
 formatUncheckedIn f src =
-  let claim = Import.readImports src
-  in let l = Lex.lex claim.text
-  in if not (List.null l.errors) then Left "the file does not lex"
+  let claim = Import.readImports src in
+  let l = Lex.lex claim.text in
+  if not (List.null l.errors) then Left "the file does not lex"
   else (let withComments =
           Tokens.attach src (Imports.withImports claim l.tokens) l.comments
-        in let unfixed = withComments.env
-        in case CST.parseToks withComments.toks of
+        in
+        let unfixed = withComments.env in
+        case CST.parseToks withComments.toks of
         Left e -> Left e
         Right ds ->
           Right
