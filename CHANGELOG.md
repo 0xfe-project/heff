@@ -5,6 +5,7 @@
 ### Compiler and tools
 
 - A loop carrying a tag round, called with it whole, writes the arrays in it in place: its first write copied them.
+- `heff explain --in-place FILE` says of each function whether, compiled to C and given arguments held only there, it runs in place, allocating and freeing nothing; and if not, what stops it.
 
 ## 0.8.3
 
