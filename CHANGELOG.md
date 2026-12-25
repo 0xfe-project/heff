@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+Released 2026-12-25.
+
+### Compiler and tools
+
+- The tree-sitter grammar has a version of its own, no longer heff's: `tree-sitter.json` and `parser.c` say the same one again.
+
 ## 0.8.0
 
 Released 2026-12-25.
