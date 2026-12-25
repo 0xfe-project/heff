@@ -1,0 +1,128 @@
+-- What runs in place: `heff explain --in-place` on functions known to and
+-- known not to, each verdict and its reason held to the golden text; and
+-- the verdicts held to what the C does -- the functions built into a
+-- program whose allocations and frees are counted, a function in place run
+-- once and a hundred times more making and freeing as much, one not in
+-- place more.
+--
+--   heff test --run inplace/counted test/inplace.hf
+--   heff test --update test/inplace.hf
+
+module test.inplace
+
+import check
+import co
+import exception
+import std.filesystem
+import std.path as Path
+import std.process
+import string as String
+
+given : {e : HFunctor}
+      -> {{chk : check <: e}}
+      -> {{sys : process <: e}}
+      -> String
+      -> Co e String
+given name = do
+  v <- getEnv name
+  case v of
+    Just s -> pure s
+    Nothing -> failure (name ^ " is not set: `heff test` sets it")
+
+functions : String
+functions = "test/inplace/functions.hf"
+
+heffSaid : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> List String
+         -> Co e Ran
+heffSaid arguments = do
+  heff <- given "HEFF"
+  root <- given "HEFF_TEST_ROOT"
+  run { command = heff, args = arguments, dir = root, timeout = 120000 }
+
+verdicts : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> Co e Unit
+verdicts = do
+  r <- heffSaid ["explain", "--in-place", functions]
+  golden "verdicts.txt" (r.out ^ r.err)
+
+succeeds : {e : HFunctor} -> {{chk : check <: e}} -> Ran -> Co e Unit
+succeeds r = assert (r.out ^ r.err) (succeeded r)
+
+built : {e : HFunctor}
+      -> {{chk : check <: e}}
+      -> {{sys : process <: e}}
+      -> {{disk : filesystem <: e}}
+      -> {{fx : exception FileError <: e}}
+      -> Co e String
+built = do
+  here <- workingDir
+  root <- given "HEFF_TEST_ROOT"
+  compiled <- heffSaid ["compile", functions, show (here / "out.c"), "--backend=c"]
+  succeeds compiled
+  zig <- run { command = "zig", args = ["version"] }
+  flags <-
+    pure
+      [ "-O1"
+      , "-w"
+      , "-DSMALL_MAX=0"
+      , "-include"
+      , root ^ "/test/inplace/count.h"
+      , "out.c"
+      , "-o"
+      , "counted"
+      , "-lm"
+      , "-lpthread"
+      ]
+  cc <-
+    if succeeded zig then run { command = "zig", args = "cc" :: flags, timeout = 300000 }
+    else run { command = "cc", args = flags, timeout = 300000 }
+  succeeds cc
+  pure (show (here / "counted"))
+
+counts : {e : HFunctor}
+       -> {{chk : check <: e}}
+       -> {{sys : process <: e}}
+       -> String
+       -> String
+       -> Int
+       -> Co e String
+counts program name n = do
+  r <- run { command = program, args = [name, debug n] }
+  succeeds r
+  pure r.err
+
+sameCounts : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> String
+           -> Bool
+           -> List String
+           -> Co e Unit
+sameCounts program same [] = pure MkUnit
+sameCounts program same (name :: rest) = do
+  subtest name $ do
+    first <- counts program name 1
+    more <- counts program name 101
+    assert (first ^ more) ((first == more) == same)
+  sameCounts program same rest
+
+counted : {e : HFunctor}
+        -> {{chk : check <: e}}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
+        -> Co e Unit
+counted = do
+  program <- built
+  sameCounts program True ["rev", "map", "scale", "spin"]
+  sameCounts program False ["greet"]
+
+inPlace : Test
+inPlace = group "inplace" [integration "verdicts" verdicts, integration "counted" counted]

@@ -12,6 +12,7 @@
 - A record with a type written in place (`T = data { ... }`) and fields left to their defaults compiles: the compiler gave up on it.
 - An arm or an equation whose constructor the type does not have is an error, E0315; it was dropped unchecked.
 - A function that calls itself twice (a tree's recursion) is copied for the handler it is run by, its operations done in the copy: `get` and `put` at each leaf under `stateful` take a seventh of the instructions.
+- `heff explain --in-place FILE` says of each function whether, compiled to C and given arguments held only there, it runs in place, allocating and freeing nothing; and if not, what stops it.
 
 ## 0.8.3
 

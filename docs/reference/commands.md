@@ -20,6 +20,7 @@ title: Commands
 | `heff promote FILE`                                  | write each doc test's and watch's value as its expectation                                                                         |
 | `heff compile FILE OUT --backend=MODE [--name NAME]` | compile a file to `page`, `esm` or `c`; `page` and `c` run `main`, or NAME                                                         |
 | `heff explain FILE`                                  | print the type checker's trace                                                                                                     |
+| `heff explain --in-place FILE`                       | print which functions run in place, allocating nothing, and what stops the others                                                  |
 | `heff type-at FILE OFFSET...`                        | print what the name at each offset is, and its type                                                                                |
 | `heff lsp`                                           | run the language server on stdin and stdout                                                                                        |
 | `heff version`                                       | print heff's version                                                                                                               |
