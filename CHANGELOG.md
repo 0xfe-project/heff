@@ -9,6 +9,7 @@
 ### Compiler and tools
 
 - A loop carrying a tag round, called with it whole, writes the arrays in it in place: its first write copied them.
+- An arm or an equation whose constructor the type does not have is an error, E0315; it was dropped unchecked.
 
 ## 0.8.3
 
