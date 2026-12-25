@@ -1,30 +1,239 @@
 module test.node.tree-handled
 
+import bench as Bench
 import co
+import exception
 import state
 import std.io
 
 data Tree
   = Leaf Int
   | Node Tree Tree
+  | Under Tree
+  | Many (List Tree)
 
 build : Int -> Int -> Tree
 build 0 n = Leaf n
 build d n = Node (build (d - 1) (2 * n)) (build (d - 1) (2 * n + 1))
 
+mixed : Int -> Int -> Tree
+mixed 0 n = Leaf n
+mixed d n = case n % 3 of
+  0 -> Node (mixed (d - 1) (2 * n)) (Under (mixed (d - 1) (2 * n + 1)))
+  1 -> Many [mixed (d - 1) (n + 1), Leaf n, mixed (d - 1) (n + 2)]
+  _ -> Under (Node (Many Nil) (mixed (d - 1) (n + 1)))
+
+step : Int -> Int -> Int
+step s n = (s * 31 + n) % 1000003
+
 folded : Tree -> Co (state Int <+> nothing) Unit
 folded (Leaf n) = do
   s <- get
-  put ((s * 31 + n) % 1000003)
+  put (step s n)
 folded (Node a b) = do
   folded a
   folded b
+folded (Under a) = folded a
+folded (Many ts) = pure MkUnit
 
 direct : Tree -> Int -> Int
-direct (Leaf n) s = (s * 31 + n) % 1000003
+direct (Leaf n) s = step s n
 direct (Node a b) s = direct b (direct a s)
+direct (Under a) s = direct a s
+direct (Many ts) s = s
+
+data Counted a = MkCounted a Int
+
+counting : Handler (state Int)
+counting =
+  { M = \a -> Int -> Counted a
+  , ret = \x s -> MkCounted x s
+  , bind = \m k s -> case m s of
+      MkCounted x s2 -> k x s2
+  , malg = \p s -> case p of
+      Get k -> MkCounted (k s) s
+      Put s2 x -> MkCounted x s2
+  }
+
+summed : Tree -> Co (state Int) Int
+summed (Leaf n) = do
+  s <- get
+  put (step s n)
+  pure n
+summed (Node a b) = do
+  x <- summed a
+  y <- summed b
+  pure (x - 2 * y)
+summed (Under a) = summed a
+summed (Many ts) = pure 0
+
+stepped : Tree -> Co (state Int) Unit
+stepped (Leaf n) = do
+  s <- get
+  put (step s n)
+stepped (Node a b) = do
+  stepped a
+  stepped b
+stepped (Under a) = stepped a
+stepped (Many ts) = pure MkUnit
+
+steppedFrom : Tree -> Int -> Int
+steppedFrom t s = case handle counting (stepped t) s of
+  MkCounted x s2 -> s2
+
+directSum : Tree -> Int -> Counted Int
+directSum (Leaf n) s = MkCounted n (step s n)
+directSum (Node a b) s = case directSum a s of
+  MkCounted x s2 -> case directSum b s2 of
+    MkCounted y s3 -> MkCounted (x - 2 * y) s3
+directSum (Under a) s = directSum a s
+directSum (Many ts) s = MkCounted 0 s
+
+countedEq : Counted Int -> Counted Int -> Bool
+countedEq (MkCounted a s) (MkCounted b t) = a == b && s == t
+
+mutual
+  walked : Tree -> Co (state Int <+> nothing) Int
+  walked (Leaf n) = do
+    s <- get
+    put (step s n)
+    pure s
+  walked (Node a b) = do
+    x <- walked a
+    y <- walked b
+    pure (x + y)
+  walked (Under a) = do
+    x <- walked a
+    pure (x + 1)
+  walked (Many ts) = do
+    xs <- walkedAll ts
+    pure (List.sum xs)
+
+  walkedAll : List Tree -> Co (state Int <+> nothing) (List Int)
+  walkedAll [] = pure Nil
+  walkedAll (t :: ts) = do
+    x <- walked t
+    xs <- walkedAll ts
+    pure (x :: xs)
+
+mutual
+  directWalk : Tree -> Int -> (Int, Int)
+  directWalk (Leaf n) s = (s, step s n)
+  directWalk (Node a b) s = case directWalk a s of
+    (x, s2) -> case directWalk b s2 of
+      (y, s3) -> (x + y, s3)
+  directWalk (Under a) s = case directWalk a s of
+    (x, s2) -> (x + 1, s2)
+  directWalk (Many ts) s = directWalkAll ts s
+
+  directWalkAll : List Tree -> Int -> (Int, Int)
+  directWalkAll [] s = (0, s)
+  directWalkAll (t :: ts) s = case directWalk t s of
+    (x, s2) -> case directWalkAll ts s2 of
+      (y, s3) -> (x + y, s3)
+
+numbered : List Int -> Co (state Int <+> nothing) (List Int)
+numbered [] = pure Nil
+numbered (x :: xs) = do
+  s <- get
+  put (s + x)
+  rest <- numbered xs
+  pure (s :: rest)
+
+twice : Handler (state Int)
+twice =
+  { M = \a -> (a -> List Int) -> List Int
+  , ret = \x c -> c x
+  , bind = \m k c -> m (\x -> k x c)
+  , malg = \p c -> case p of
+      Get k -> c (k 1) ++ c (k 2)
+      Put s x -> c x
+  }
+
+leavesTwice : Tree -> Co (state Int) Int
+leavesTwice (Leaf n) = do
+  s <- get
+  pure (s * n)
+leavesTwice (Node a b) = do
+  x <- leavesTwice a
+  y <- leavesTwice b
+  pure (10 * x + y)
+leavesTwice (Under a) = leavesTwice a
+leavesTwice (Many ts) = pure 0
+
+directTwice : Tree -> List Int
+directTwice (Leaf n) = [n, 2 * n]
+directTwice (Node a b) =
+  List.concatMap
+    (\x -> List.map (\y -> 10 * x + y) (directTwice b))
+    (directTwice a)
+directTwice (Under a) = directTwice a
+directTwice (Many ts) = [0]
+
+checked : Int -> Tree -> Co (exception Int <+> (state Int <+> nothing)) Unit
+checked most (Leaf n) = do
+  s <- get
+  put (s + 1)
+  if n > most then throw n else pure MkUnit
+checked most (Node a b) = do
+  checked most a
+  checked most b
+checked most (Under a) = checked most a
+checked most (Many ts) = pure MkUnit
+
+checkedTo : Int -> Tree -> (Either Int Unit, Int)
+checkedTo most t =
+  valueOf
+    (handle
+       (stateful Int nothing)
+       (handle (attempted Int (state Int <+> nothing)) (checked most t))
+       0)
+
+run : {a : Type} -> Co (state Int <+> nothing) a -> Int -> (a, Int)
+run c s = valueOf (handle (stateful Int nothing) c s)
+
+grown : Tree
+grown = build 10 1
+
+folding : Bench.Bench
+folding =
+  Bench.group
+    "tree"
+    [ Bench.bench
+      "stateful"
+      (\n ->
+         Bench.times
+           n
+           (\i ->
+              snd
+                (valueOf
+                   (handle
+                      (stateful Int nothing)
+                      (folded (Bench.keep grown))
+                      i))))
+    , Bench.bench
+      "of its own"
+      (\n ->
+         Bench.times
+           n
+           (\i -> steppedFrom grown i))
+    ]
 
 main : Co stdio Unit
 main = do
   let t = build 10 1
+  let m = mixed 9 1
   print (debug (snd (valueOf (handle (stateful Int nothing) (folded t) 7)) == direct t 7))
+  print
+      (debug
+         (steppedFrom t 7 == direct t 7))
+  print (debug (countedEq (handle counting (summed t) 7) (directSum t 7)))
+  print (debug (countedEq (handle counting (summed m) 7) (directSum m 7)))
+  print (debug (run (walked m) 7 == directWalk m 7))
+  print (debug (fst (run (numbered (List.range 1 5)) 0)))
+  print
+      (debug
+         (handle twice (leavesTwice (build 3 1)) (\x -> [x])
+          == directTwice (build 3 1)))
+  print (debug (checkedTo 2000 (build 3 1)))
+  print (debug (checkedTo 10 (build 3 1)))
