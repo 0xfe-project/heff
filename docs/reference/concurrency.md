@@ -22,8 +22,7 @@ boc. Which to reach for:
 | an HTTP server                                                      | std.http.bocserver's `served`, its requests routed by std.http.router   |
 
 boc is the runtime's: the others are libraries, and a program picks what
-it needs. boc, std.http.bocserver and std.http.broadcast are marked
-unstable: what they offer may change in a release.
+it needs.
 
 ## boc
 
