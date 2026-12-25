@@ -137,7 +137,7 @@ printed written now. The standard error keeps nothing.
 [`readBytes`](191ebf47-c40a-557b-8bb4-55519c829b30#readBytes) gives its
 `Bytes`, as they are. A string is written as its bytes are, so
 `write (Bytes.asString b)` writes the bytes `b` to the output unchanged,
-and so does std.file's `withStdout` with `writeBytes`. `show` of bytes
+and so does std.port's `withStdout` with `writeBytes`. `show` of bytes
 is for text: it reads them as UTF-8, and what is not UTF-8 becomes
 U+FFFD, which is not what a PNG wants.
 

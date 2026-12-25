@@ -312,6 +312,7 @@ import custodian as Custodian
 import std.file as File
 import std.filesystem
 import std.path
+import std.port as Port
 
 saved : {e : HFunctor}
       -> {{bc : BOC.boc <: e}}
@@ -326,7 +327,7 @@ saved c path = do
       r <-
         Either.run FileError do
           with f := File.open (access := Write { exists = Append }) path do
-            File.writeString f (debug n ^ "\n")
+            Port.write f (debug n ^ "\n")
       pure ()
 ```
 

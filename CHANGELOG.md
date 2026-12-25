@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Library
+
+- What is open is a `Port`, once `File`, and its reads and writes moved from std.file to std.port: `File.writeString f s` is `Port.write p s`, `File.copyOpen` is `Port.copy`, and `readLine`, `close`, `seek`, `withStdout` and the rest keep their names. std.file keeps `open` and `stat`.
+
 ### Compiler and tools
 
 - A loop carrying a tag round, called with it whole, writes the arrays in it in place: its first write copied them.
