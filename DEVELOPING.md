@@ -93,8 +93,12 @@ first) and of mode 755 or 644.  `make version V=X.Y.Z` writes the
 version into every file that holds it, points Zed at the grammar's last
 commit, and dates CHANGELOG's Unreleased section.  A tag `vX.Y.Z` pushed
 to GitHub runs `.github/workflows/release.yml`, which checks all of
-that against the tag, makes the release and the VS Code extension, tries
-each archive where there is a runner for it, and publishes them.
+that against the tag and publishes the release: the VS Code extension,
+`SHA256SUMS`, and the archive no runner tries (`linux-arm64`).  Each
+other archive is tried on its platform and added to the release once it
+passes, so a platform that fails holds up no other: `gh run rerun ID
+--failed` tries it again and adds its archive, or `gh release upload
+vX.Y.Z FILE` adds one by hand.
 
 `make clean` removes what the builds and the tests made under `.heff/`,
 keeping the caches (`cache/`, the parts zig built in `out/heff.o/`
