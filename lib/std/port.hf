@@ -1,7 +1,9 @@
--- A block whose output goes to a file: `with _ := Port.output opening
--- do ...` runs its body with a `stdio` of its own, whose output is
--- written into the file `opening` opens, and closes the file as the
--- body ends.  Use it by a name, `import std.port as Port`.
+-- Ports: what is open to be read and written, a file std.file opened or
+-- a standard stream.  One is read a chunk or a line at a time, written,
+-- sought in, and closed.  `with _ := Port.output opening do ...` runs its
+-- body with a `stdio` of its own, whose output is written into the port
+-- `opening` opens, closed as the body ends.  Use it by a name, `import
+-- std.port as Port`, as its names are short.
 --
 -- ```haskell
 -- import co
@@ -12,6 +14,27 @@
 -- import std.io
 -- import std.path
 -- import std.port as Port
+--
+-- -- | the words of the standard input, read a line at a time
+-- wordsIn : {e : HFunctor}
+--         -> {{disk : filesystem <: e}}
+--         -> {{ex : exception FileError <: e}}
+--         -> {{cu : custodian <: e}}
+--         -> Co e Int
+-- wordsIn = Port.foldStdinLines 0 (\n line -> pure (n + List.length (String.words line)))
+--
+-- -- | a file's lines, printed one at a time as they are read: the file
+-- -- | held a chunk at a time, closed when the `with` ends
+-- printed : {e : HFunctor}
+--         -> {{io : stdio <: e}}
+--         -> {{disk : filesystem <: e}}
+--         -> {{ex : exception FileError <: e}}
+--         -> {{cu : custodian <: e}}
+--         -> Path
+--         -> Co e Unit
+-- printed path = do
+--   with p := File.open path do
+--     Port.foldLines p () (\u l -> print l)
 --
 -- -- | a report written in place of `path`, whole or not at all
 -- reported : {e : HFunctor}
@@ -42,31 +65,404 @@
 --     print line
 -- ```
 --
--- What the body writes is kept until 64 kibibytes are, `flush` is
+-- A port is the host's own thing, a `Port` (std.filesystem's, as its
+-- effect's operations take it).  It is closed once: an operation on it
+-- after is `EBADF`, never one on a file opened since, and a second
+-- `close` does nothing.  One not closed is closed where the program drops
+-- its last reference to it: at once, in C, as it is counted.  An
+-- operation that fails -- a write the disk did not take, a read of a
+-- closed port -- throws why, a `FileError`, over the `exception` effect.
+--
+-- The standard streams are had by `withStdin`, `withStdout` and
+-- `withStderr`: they are always there, and left open when their body
+-- ends, so that a program reads its input a line at a time (`foldLines`),
+-- in as little memory as a chunk and a line take.
+--
+-- A regular file is read and written there and then: the system has it
+-- ready at once, as far as poll can tell, so even where green threads are
+-- scheduled by std.reactor, a read of a file waits for the disk, the other
+-- threads with it -- but on Linux, where the reactor has io_uring and the
+-- file's system can say a read or a write would wait (ext4, XFS, btrfs;
+-- not tmpfs): what the page cache has is read there and then, and the
+-- rest by io_uring, the other threads going on.  A pipe, a terminal or a
+-- socket -- the standard streams, most often -- waits in std.reactor's
+-- reactor, as std.net's sockets do: the other threads go on while it
+-- waits.
+--
+-- What the body of a `Port.output` writes is kept until 64 kibibytes are, `flush` is
 -- asked, or an effect of the block around is done, and then written.
 -- What it writes to the error stream, and what it reads, is the block's.
 -- Where the body is left by a throw, the file is `discard`ed, as a
 -- `with` of `File.open` does.
 
-module std.port (Output, output, instanceBinderOutput, instanceHolderOutput)
+module std.port
+  ( write
+  , writeBytes
+  , readChunk
+  , readLine
+  , lines
+  , foldLines
+  , foldLinesBy
+  , foldStdinLines
+  , From(..)
+  , seek
+  , tell
+  , sync
+  , copy
+  , close
+  , discard
+  , withStdin
+  , withStdout
+  , withStderr
+  , Output
+  , output
+  , instanceBinderOutput
+  , instanceHolderOutput
+  )
 
+import bytes as Bytes
 import co
 import custodian
 import exception
-import std.file as File
+import resource
 import std.filesystem
 import std.io
+import stream as Stream
 import string as String
+
+-- (what an operation answered, or what it failed with thrown)
+answered : {e : HFunctor}
+         -> {a : Type}
+         -> {{ex : exception FileError <: e}}
+         -> Either FileError a
+         -> Co e a
+answered (Left err) = throw err
+answered (Right x) = pure x
+
+-- | Where a seek counts from.
+data From = FromStart | FromCurrent | FromEnd
+
+-- | The port closed; where it does not close -- a write the disk did not
+-- | take -- why is thrown.  A standard stream is left open.
+close : {e : HFunctor}
+      -> {{ev : filesystem <: e}}
+      -> {{ex : exception FileError <: e}}
+      -> Port
+      -> Co e Unit
+close f = bind (op (ev (CloseFile f (\r -> r))) val) answered
+
+-- | The file closed, but not put in place: one opened `replacing` is
+-- | removed, `path` left as it was.  Whether it closed is not said.
+discard : {e : HFunctor} -> {{ev : filesystem <: e}} -> Port -> Co e Unit
+discard f = bind (op (ev (DiscardFile f (\r -> r))) val) (\r -> pure ())
+
+-- (a port of its own on standard stream `i`: a copy of its descriptor,
+-- what the stream read ahead handed to it, and back as it is closed)
+standard : {e : HFunctor} -> {{ev : filesystem <: e}} -> Int -> Co e Port
+standard i = op (ev (StandardPort i (\h -> h))) val
+
+-- (a port closed, or the program failed: one not closed is a failure of
+-- the runtime's, as any release that fails)
+portClosedAs : {e : HFunctor} -> Either FileError Unit -> Co e Unit
+portClosedAs (Right u) = pure u
+portClosedAs (Left err) = abandon
+
+portClosed : {e : HFunctor} -> {{ev : filesystem <: e}} -> Port -> Co e Unit
+portClosed f = bind (op (ev (CloseFile f (\r -> r))) val) portClosedAs
+
+-- | The standard input, as a port of its own held by `body`: read it
+-- | so, a line at a time, or by std.io's `readStdin`, not both (what one
+-- | has read ahead the other does not see).  The port is closed as the
+-- | block is left, the stream itself left open, what was read ahead
+-- | kept for the next `withStdin`.
+withStdin : {e : HFunctor}
+          -> {a : Type}
+          -> {{ev : filesystem <: e}}
+          -> {{cu : custodian <: e}}
+          -> (body : Port -> Co e a)
+          -> Co e a
+withStdin body = held (standard 0) portClosed (\f -> body (inside f))
+
+-- | The standard output, as a port of its own held by `body` (what
+-- | std.io wrote before is written out first), closed as the block is
+-- | left: std.io's `print` and the stream itself go on as before.
+withStdout : {e : HFunctor}
+           -> {a : Type}
+           -> {{ev : filesystem <: e}}
+           -> {{cu : custodian <: e}}
+           -> (body : Port -> Co e a)
+           -> Co e a
+withStdout body = held (standard 1) portClosed (\f -> body (inside f))
+
+-- | The standard error, as a port of its own held by `body`, closed as
+-- | the block is left.
+withStderr : {e : HFunctor}
+           -> {a : Type}
+           -> {{ev : filesystem <: e}}
+           -> {{cu : custodian <: e}}
+           -> (body : Port -> Co e a)
+           -> Co e a
+withStderr body = held (standard 2) portClosed (\f -> body (inside f))
+
+-- | Up to `n` bytes of the file, from where it is: as many as there are,
+-- | waiting for one at least (from a pipe or a terminal, as many as have
+-- | come); none at its end.  At most 16 mebibytes at a time.  After the
+-- | file is closed, `EBADF` is thrown, as by each operation below.
+readChunk : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> {{ex : exception FileError <: e}}
+          -> Port
+          -> (n : Int)
+          -> Co e Bytes
+readChunk f n = bind (op (ev (ReadChunk f n (\r -> r))) val) answered
+
+-- | The next line of the file, without its `\n` (or `\r\n`); the last
+-- | one too where no `\n` ends it; `Nothing` at its end.  Its bytes as
+-- | they are, UTF-8 or not.
+readLine : {e : HFunctor}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> Port
+         -> Co e (Maybe String)
+readLine f = bind (op (ev (ReadLine f (\r -> r))) val) answered
+
+-- | All the bytes written, where the file is (at its end, appending),
+-- | waiting until the system has taken them.
+writeBytes : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> {{ex : exception FileError <: e}}
+           -> Port
+           -> Bytes
+           -> Co e Unit
+writeBytes f b = bind (op (ev (WriteBytes f b (\r -> r))) val) answered
+
+-- | A string's bytes written, as they are.
+write : {e : HFunctor}
+      -> {{ev : filesystem <: e}}
+      -> {{ex : exception FileError <: e}}
+      -> Port
+      -> String
+      -> Co e Unit
+write f str = bind (op (ev (WriteString f str (\r -> r))) val) answered
+
+-- (where a seek counts from, as the provider has it)
+fromCode : From -> Int
+fromCode FromStart = 0
+fromCode FromCurrent = 1
+fromCode FromEnd = 2
+
+-- | Where the file is read and written next, moved by `n` bytes from its
+-- | start, from where it is, or from its end: where it is now, from its
+-- | start.  (A pipe or a terminal cannot be sought in: `ESPIPE`.)
+seek : {e : HFunctor}
+     -> {{ev : filesystem <: e}}
+     -> {{ex : exception FileError <: e}}
+     -> Port
+     -> From
+     -> (n : Int)
+     -> Co e Int
+seek f from n = bind (op (ev (Seek f (fromCode from) n (\r -> r))) val) answered
+
+-- | Where the file is read and written next, from its start.
+tell : {e : HFunctor}
+     -> {{ev : filesystem <: e}}
+     -> {{ex : exception FileError <: e}}
+     -> Port
+     -> Co e Int
+tell f = seek f FromCurrent 0
+
+-- | What was written to the file, on the disk itself, not only taken by
+-- | the system: kept through a crash or a power cut (on macOS, past the
+-- | drive's own cache too, `F_FULLFSYNC`).
+sync : {e : HFunctor}
+     -> {{ev : filesystem <: e}}
+     -> {{ex : exception FileError <: e}}
+     -> Port
+     -> Co e Unit
+sync f = bind (op (ev (SyncFile f (\r -> r))) val) answered
+
+-- Streams
+--------------------------------------------------------------------------------
+
+-- (how much a copy, or a fold of lines, reads at a time)
+chunkSize : Int
+chunkSize = 65536
+
+-- (where the line of `s` from `i` to its newline at `j` ends: before
+-- the `\r` before the newline, where there is one)
+lineEnd : String -> Int -> Int -> Int
+lineEnd s i j = if j > i && String.byteAt (j - 1) s == 13 then j - 1 else j
+
+-- (`rest`, the start of a line, gone on with by `s`)
+goneOn : String -> String -> String
+goneOn "" s = s
+goneOn rest s = rest ^ s
+
+-- (the lines of `s`, its last `n` bytes a chunk just read, each given to
+-- `step`: what is before them has no newline, so is not looked through
+-- again; `rest` is not had past `goneOn`, so that it grows in place)
+gathered : {e : HFunctor}
+         -> {a : Type}
+         -> (String -> a -> Co e a)
+         -> (a -> String -> Co e a)
+         -> String
+         -> Int
+         -> a
+         -> Co e a
+gathered again step s n acc = linesFrom 0 (String.length s - n) acc
+  where
+  -- (the lines of `s` from `i`, each given to `step`, the next newline
+  -- looked for from `k`; then `again` with what is left after the last
+  -- newline, the start of a line the next chunk goes on with)
+  linesFrom : Int -> Int -> a -> Co e a
+  linesFrom i k acc =
+    let j = fromMaybe (-1) (String.indexOf "\n" k s) in
+    if j < 0 then again (leftFrom i) acc
+    else bind
+        (step acc (String.slice i (lineEnd s i j) s))
+        (\next -> linesFrom (j + 1) (j + 1) next)
+    where
+    -- (what is left of `s` from `i`: `s` itself from its start, so that
+    -- what a long line has gathered grows in place)
+    leftFrom : Int -> String
+    leftFrom 0 = s
+    leftFrom i = String.slice i (String.length s) s
+
+-- (the last line, where no newline ends it, given to `step`)
+lastLine : {e : HFunctor}
+         -> {a : Type}
+         -> (a -> String -> Co e a)
+         -> String
+         -> a
+         -> Co e a
+lastLine step "" acc = pure acc
+lastLine step rest acc = step acc rest
+
+-- (a chunk read: its lines given to `step`, the first going on from
+-- `rest`, then `again`; at the file's end, the last line)
+chunkRead : {e : HFunctor}
+          -> {a : Type}
+          -> (String -> a -> Co e a)
+          -> (a -> String -> Co e a)
+          -> String
+          -> a
+          -> Bytes
+          -> Co e a
+chunkRead again step rest acc b =
+  if bytesLength b == 0 then lastLine step rest acc
+  else gathered again step (goneOn rest (Bytes.asString b)) (bytesLength b) acc
+
+-- (the lines of the file after `rest`, read `n` bytes at a time)
+linesAfter : {e : HFunctor}
+           -> {{ev : filesystem <: e}}
+           -> {{ex : exception FileError <: e}}
+           -> {a : Type}
+           -> Int
+           -> Port
+           -> (a -> String -> Co e a)
+           -> String
+           -> a
+           -> Co e a
+linesAfter n f step rest acc =
+  bind
+    (readChunk f n)
+    (chunkRead (\left next -> linesAfter n f step left next) step rest acc)
+
+-- | `foldLines`, the file read `n` bytes at a time (as `readChunk`
+-- | reads them): however few, each line is given whole.
+foldLinesBy : {e : HFunctor}
+            -> {{ev : filesystem <: e}}
+            -> {{ex : exception FileError <: e}}
+            -> {a : Type}
+            -> (n : Int)
+            -> Port
+            -> a
+            -> (a -> String -> Co e a)
+            -> Co e a
+foldLinesBy n f acc step = linesAfter n f step "" acc
+
+-- | Each line of the file, from where it is to its end, given to
+-- | `step` with what the lines before it came to: what they all come
+-- | to.  A line is as `readLine` gives it: without its `\n` (or
+-- | `\r\n`), the last one too where no `\n` ends it.  The file is read
+-- | 64 kibibytes at a time (from a pipe or a terminal, as much as has
+-- | come), so that a chunk and a line are held, however long the file;
+-- | should the fold be left before its end, what it read past the line
+-- | it was at is not read again.
+foldLines : {e : HFunctor}
+          -> {{ev : filesystem <: e}}
+          -> {{ex : exception FileError <: e}}
+          -> {a : Type}
+          -> Port
+          -> a
+          -> (step : a -> String -> Co e a)
+          -> Co e a
+foldLines f acc step = foldLinesBy chunkSize f acc step
+
+-- | Each line of the standard input given to `step`, as `foldLines`
+-- | gives them: what they all come to.
+foldStdinLines : {e : HFunctor}
+               -> {{ev : filesystem <: e}}
+               -> {{ex : exception FileError <: e}}
+               -> {a : Type}
+               -> {{cu : custodian <: e}}
+               -> a
+               -> (step : a -> String -> Co e a)
+               -> Co e a
+foldStdinLines acc step = withStdin (\i -> foldLines i acc step)
+
+-- | The lines of `f`, as `readLine` gives them, to pull one at a time
+-- | (stream's `Source`): each read as it is pulled.
+lines : {e : HFunctor}
+      -> {{ev : filesystem <: e}}
+      -> {{ex : exception FileError <: e}}
+      -> (f : Port)
+      -> Stream.Source e String Unit
+lines f =
+  bind (readLine f) (\l -> case l of
+    Nothing -> val (Done MkUnit)
+    Just s -> val (Next s (lines f)))
+
+-- (a chunk read written, then `again` with how many bytes were; at the
+-- end, how many were in all)
+copyNext : {e : HFunctor}
+         -> {{ev : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> (Int -> Co e Int)
+         -> Port
+         -> Int
+         -> Bytes
+         -> Co e Int
+copyNext again to n b =
+  if bytesLength b == 0 then pure n
+  else bind (writeBytes to b) (\u -> again (n + bytesLength b))
+
+-- | What is left of one port written to another, a chunk at a time:
+-- | how many bytes.
+copy : {e : HFunctor}
+     -> {{ev : filesystem <: e}}
+     -> {{ex : exception FileError <: e}}
+     -> Port
+     -> Port
+     -> Co e Int
+copy from to = copyFrom 0
+  where
+  -- (what is left of `from` written to `to`, after `n` bytes)
+  copyFrom : Int -> Co e Int
+  copyFrom n = bind (readChunk from chunkSize) (copyNext (\m -> copyFrom m) to n)
+
+-- A block's output
+--------------------------------------------------------------------------------
 
 -- | What a `with _ := Port.output opening` holds: the opening of the
 -- | file its body's output is written to.
-data Output (e : HFunctor) = MkOutput (Co e File)
+data Output (e : HFunctor) = MkOutput (Co e Port)
 
 -- | The body's output written to the file `opening` opens.
-output : {e : HFunctor} -> (opening : Co e File) -> Output e
+output : {e : HFunctor} -> (opening : Co e Port) -> Output e
 output opening = MkOutput opening
 
-opening : {e : HFunctor} -> Output e -> Co e File
+opening : {e : HFunctor} -> Output e -> Co e Port
 opening (MkOutput o) = o
 
 pieceMost : Int
@@ -75,27 +471,23 @@ pieceMost = 65536
 writtenOut : {e : HFunctor}
            -> {{ev : filesystem <: e}}
            -> {{ex : exception FileError <: e}}
-           -> File
+           -> Port
            -> String
            -> Co e Unit
 writtenOut f "" = pure ()
-writtenOut f s = File.writeString f s
-
-goneOn : String -> String -> String
-goneOn "" s = s
-goneOn before s = before ^ s
+writtenOut f s = write f s
 
 pending : {e : HFunctor}
         -> {a : Type}
         -> {{ev : filesystem <: e}}
         -> {{ex : exception FileError <: e}}
-        -> File
+        -> Port
         -> a
         -> String
         -> Co e (a, String)
 pending f x s =
   if String.length s < pieceMost then val (x, s)
-  else bind (File.writeString f s) (\u -> val (x, ""))
+  else bind (write f s) (\u -> val (x, ""))
 
 bufferedFunctor : (e : HFunctor) -> RawFunctor
 bufferedFunctor e =
@@ -109,7 +501,7 @@ written : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{ev : filesystem <: e}}
         -> {{ex : exception FileError <: e}}
-        -> File
+        -> Port
         -> StdioF m a
         -> String
         -> Co e (a, String)
@@ -122,7 +514,7 @@ passedOn : {e : HFunctor}
          -> {a : Type}
          -> {{ev : filesystem <: e}}
          -> {{ex : exception FileError <: e}}
-         -> File
+         -> Port
          -> e.f (bufferedFunctor e).f a
          -> String
          -> Co e (a, String)
@@ -146,7 +538,7 @@ handled : {e : HFunctor}
         -> {{io : stdio <: e}}
         -> {{ev : filesystem <: e}}
         -> {{ex : exception FileError <: e}}
-        -> File
+        -> Port
         -> SumF StdioF e.f (bufferedFunctor e).f a
         -> String
         -> Co e (a, String)
@@ -157,7 +549,7 @@ buffered : {e : HFunctor}
          -> {{io : stdio <: e}}
          -> {{ev : filesystem <: e}}
          -> {{ex : exception FileError <: e}}
-         -> File
+         -> Port
          -> Handler (stdio <+> e)
 buffered f =
   { M = \x -> String -> Co e (x, String)
@@ -173,14 +565,14 @@ writtenInto : {e : HFunctor}
             -> {{ex : exception FileError <: e}}
             -> {{cu : custodian <: e}}
             -> (Unit -> Co (stdio <+> e) (r, Unit))
-            -> File
+            -> Port
             -> Co e r
 writtenInto body f = do
-  t <- kept (File.discard f)
+  t <- kept (discard f)
   p <- handle (buffered f) (body MkUnit) ""
   writtenOut f (snd p)
   dropped t
-  File.close f
+  close f
   pure (fst (fst p))
 
 -- | A `with _ := Port.output opening do ...`: its body in a world of its
