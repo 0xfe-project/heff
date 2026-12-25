@@ -23,7 +23,6 @@ const textual = [
   { file: 'editors/vscode/package.json', pattern: /^(  "version": ")([^"]*)(")/gm },
   { file: 'editors/vscode/package-lock.json', pattern: /^(  "version": ")([^"]*)(")/gm },
   { file: 'editors/vscode/package-lock.json', pattern: /("": \{\n      "name": "heff",\n      "version": ")([^"]*)(")/g },
-  { file: `${grammarDir}/tree-sitter.json`, pattern: /("metadata": \{\n    "version": ")([^"]*)(")/g },
 ];
 
 const revPattern = /^(rev = ")([0-9a-f]*)(")/m;
