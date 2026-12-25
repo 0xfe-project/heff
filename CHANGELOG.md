@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- A loop carrying a tag round, called with it whole, writes the arrays in it in place: its first write copied them.
+
 ## 0.8.3
 
 Released 2026-12-25.

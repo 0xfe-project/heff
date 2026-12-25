@@ -52,6 +52,7 @@
 
 module heff.compile.scalars
 
+import heff.compile.borrow as Borrow
 import heff.compile.ir as IR
 import heff.compile.repr as Repr
 import heff.compile.supply
@@ -657,26 +658,42 @@ foundOf kind d =
     pure (moreKept found { def = d2, slots = slotsOf kind d2 })
   else pure found
 
-keptProgram : Kind -> IR.Supply -> List IR.Def -> (List IR.Def, IR.Supply)
+keptProgram : Kind -> IR.Supply -> List IR.Def -> (List Found, List IR.Def, IR.Supply)
 keptProgram kind supply defs = case traverseS (foundOf kind) defs supply of
   (fs, n) -> case traverseS
       (\(f : Found) -> defWith kind f.def f.slots)
       fs
       n of
-    (dss, n2) -> (callersIn kind fs (List.concat dss), n2)
+    (dss, n2) -> (fs, callersIn kind fs (List.concat dss), n2)
 
 -- | the program, each loop carrying a record round given a worker
 -- | carrying its fields; fresh names from `supply` on
 -- | >>> List.map (\(d : IR.Def) -> d.key) (fst (scalarsProgram 0 [IR.mkDef "f" "f" (ELam ["k", "a"] (EMatch (EVar "k") [MkArm "True" Nil (EProj (EVar "a") "s" ["s"] FtFloat), MkArm "False" Nil (ECall "f" [EVar "k", ERecord [("s", EProj (EVar "a") "s" ["s"] FtFloat)] [FtFloat]])]))]))
 -- | ["f$scalars", "f"]
 scalarsProgram : IR.Supply -> List IR.Def -> (List IR.Def, IR.Supply)
-scalarsProgram supply defs = keptProgram OfRecords supply defs
+scalarsProgram supply defs = case keptProgram OfRecords supply defs of
+  (_, ds, n) -> (ds, n)
+
+-- | a program unboxed; and, of each loop given a worker, the parameters
+-- | it built a tag in the cell of: its worker builds none, and the loop
+-- | is given them still (heff.compile.facts's `given`)
+type Unboxed = { defs : List IR.Def, supply : IR.Supply, given : OrdMap.OrdMap String (List Int) }
+
+reusedIn : OrdMap.OrdMap String (List Int)
+         -> Found
+         -> OrdMap.OrdMap String (List Int)
+reusedIn m f = case f.def of
+  d@{ body = ELam xs b } ->
+    if List.null f.slots then m
+    else OrdMap.insert d.key (Borrow.reusedParams xs b) m
+  d -> m
 
 -- | the program, each loop carrying a tag round given a worker carrying
 -- | its fields, and called so where it is given its tags built; fresh
 -- | names from `supply` on: not where the parameter
 -- | is not taken apart before anything else
--- | >>> List.length (fst (unboxProgram 0 [IR.mkDef "f" "f" (ELam ["k", "c"] (EMatch (EVar "k") [MkArm "True" Nil (EVar "c"), MkArm "False" Nil (EMatch (EVar "c") [MkArm "MkPair" ["a", "i"] (ECall "f" [EVar "k", ETag "MkPair" [EVar "i", EVar "a"] [FtAny, FtAny]])])]))]))
+-- | >>> List.length ((unboxProgram 0 [IR.mkDef "f" "f" (ELam ["k", "c"] (EMatch (EVar "k") [MkArm "True" Nil (EVar "c"), MkArm "False" Nil (EMatch (EVar "c") [MkArm "MkPair" ["a", "i"] (ECall "f" [EVar "k", ETag "MkPair" [EVar "i", EVar "a"] [FtAny, FtAny]])])]))]).defs)
 -- | 1
-unboxProgram : IR.Supply -> List IR.Def -> (List IR.Def, IR.Supply)
-unboxProgram supply defs = keptProgram OfTags supply defs
+unboxProgram : IR.Supply -> List IR.Def -> Unboxed
+unboxProgram supply defs = case keptProgram OfTags supply defs of
+  (fs, ds, n) -> { defs = ds, supply = n, given = List.foldl reusedIn OrdMap.empty fs }
