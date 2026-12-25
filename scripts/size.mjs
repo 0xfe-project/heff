@@ -73,7 +73,7 @@ const kindOf = (name) =>
   /_entry$/.test(name) ? "entry (wrapper)"
   : /_lam\d+$/.test(name) ? "lambda"
   : /_24dps$/.test(name) ? "$dps"
-  : /_24cpr(_str\d+)?$/.test(name) ? "$cpr"
+  : /_24tuple(_str\d+)?$/.test(name) ? "$tuple"
   : /_24f$/.test(name) ? "$f"
   : "plain";
 

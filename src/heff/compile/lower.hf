@@ -3,8 +3,8 @@
 --
 --   core ─[Erase]→ IR ─[Lift]→ ─[Worlds]→ ─[Shake]→ ─[Simplify]→ ─[Shake]→
 --        ─[Once]→ ─[Fuse]→ ─[Shake]→ ─[Defun]→ ─[Call arity]→ ─[Arity]→
---        ─[Operands]→ ─[TRMC]→ ─[Cycles]→ ─[Scalars]→ ─[Unbox]→ ─[CPR]→
---        ─[Records]→ ─[Shake]→ ─[Fuel]→ IR
+--        ─[Operands]→ ─[TRMC]→ ─[Cycles]→ ─[Scalars]→ ─[Unbox]→
+--        ─[Tuple returns]→ ─[Records]→ ─[Shake]→ ─[Fuel]→ IR
 --
 -- (Operands, heff.compile.monadic's `operandsBound`: each operand that
 -- computes bound first, in the order it is computed -- after the
@@ -44,7 +44,6 @@ module heff.compile.lower
 
 import heff.compile.arrayloops as ArrayLoops
 import heff.compile.bounds as Bounds
-import heff.compile.cpr as CPR
 import heff.compile.callarity as CallArity
 import heff.compile.components as Components
 import heff.compile.captures as Captures
@@ -79,6 +78,7 @@ import heff.compile.tokens as Tokens
 import heff.compile.simplify as Simplify
 import heff.compile.tested as Tested
 import heff.compile.trmc as TRMC
+import heff.compile.tuplereturns as TupleReturns
 import heff.compile.worlds as Worlds
 import heff.elab.effect as Effect
 import std.ordmap as OrdMap
@@ -99,28 +99,30 @@ type Lowered =
 -- | what could not be lowered
 type Rest = List String -> Int -> List IR.Def -> List String -> Lowered
 
-asTrmced : (List IR.Def, Int) -> TRMC.Trmced
-asTrmced (defs, n) = { defs = defs, supply = n }
-
 -- | what both backends are given, of the definitions kept: the stages
 -- | from Defun to Fuel above; where fresh names go on from, and the
 -- | workers giving back tuples
-shared : Bool -> List String -> Int -> List IR.Def -> CPR.Cprd
+shared : Bool -> List String -> Int -> List IR.Def -> TupleReturns.Program
 shared fuel roots supply kept =
   let called : CallArity.Called = case Defun.defunProgram supply kept of
     (defs, n) -> CallArity.callArity n defs
   in
   let arities = CallArity.arities called.defs in
-  let looped : TRMC.Trmced = case Monadic.operandsBound
+  let (bound, n1) =
+    Monadic.operandsBound
       called.supply
-      (List.map (\d -> CallArity.saturate arities d) called.defs) of
-    (defs, n) -> TRMC.trmcProgram n defs
+      (List.map (\d -> CallArity.saturate arities d) called.defs)
   in
-  let cycled = asTrmced (Cycles.cyclesProgram looped.supply looped.defs) in
-  let scalared = asTrmced (Scalars.scalarsProgram cycled.supply cycled.defs) in
-  let unboxed : Scalars.Unboxed = Scalars.unboxProgram scalared.supply scalared.defs in
-  let cprd : CPR.Cprd = CPR.cprProgram unboxed.supply unboxed.given unboxed.defs in
-  let shaken : CPR.Cprd = { cprd | defs = Shake.shake roots (Records.recordsProgram cprd.defs) } in
+  let (looped, n2) = TRMC.trmcProgram n1 bound in
+  let (cycled, n3) = Cycles.cyclesProgram n2 looped in
+  let (scalared, n4) = Scalars.scalarsProgram n3 cycled in
+  let unboxed : Scalars.Unboxed = Scalars.unboxProgram n4 scalared in
+  let returning : TupleReturns.Program =
+    TupleReturns.returningTuples unboxed.supply unboxed.given unboxed.defs
+  in
+  let shaken : TupleReturns.Program =
+    { returning | defs = Shake.shake roots (Records.recordsProgram returning.defs) }
+  in
   if fuel
   then case Fuel.fuelProgram shaken.supply shaken.defs of
     (defs, n) -> { shaken | defs = defs, supply = n }
@@ -414,7 +416,7 @@ lentOf tk bor =
 -- | components taken as it keeps it (`works`)
 cKept : Bool -> List String -> OrdMap.OrdMap String Components.Kept -> Rest
 cKept fuel direct works roots supply kept errors =
-  let t : CPR.Cprd = case Direct.directProgram
+  let t : TupleReturns.Program = case Direct.directProgram
       direct
       (ArrayLoops.loopsProgram supply kept) of
     (defs, n) -> shared fuel roots n defs
