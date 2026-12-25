@@ -1183,17 +1183,17 @@ recordSplit r x a b = do
 -- called: computed in the same order, and the call seen whole (Calls
 -- handed a handler, below).
 
-calledFirst : OrdMap.OrdMap String IR.Expr -> String -> IR.Expr -> Bool
-calledFirst all x (EApp (EVar y) argv) =
+calledFirst : St -> String -> IR.Expr -> Bool
+calledFirst s x (EApp (EVar y) argv) =
   x == y
-  && List.any (handlerOf all) argv
-  && List.all IR.isValue argv
-calledFirst all x (ELet _ a b) = calledFirst all x a || (IR.isValue a && calledFirst all x b)
-calledFirst all x (EMatch sc _) = calledFirst all x sc
-calledFirst all x _ = False
+  && List.any (handlerOf s.sp.all) argv
+  && List.all (pureIn s.safe s.total) argv
+calledFirst s x (ELet _ a b) = calledFirst s x a || (IR.isValue a && calledFirst s x b)
+calledFirst s x (EMatch sc _) = calledFirst s x sc
+calledFirst s x _ = False
 
 calledFirstAny : (IR.Expr -> Bool) -> String -> IR.Expr -> Bool
-calledFirstAny pure x (EApp (EVar y) argv) = x == y && List.all IR.isValue argv
+calledFirstAny pure x (EApp (EVar y) argv) = x == y && List.all pure argv
 calledFirstAny pure x (ELet _ a b) = calledFirstAny pure x a || (pure a && calledFirstAny pure x b)
 calledFirstAny pure x (EMatch sc _) = calledFirstAny pure x sc
 calledFirstAny pure x _ = False
@@ -1239,7 +1239,7 @@ letIn r x a b = do
     pure (letsOf (fst bound) e)
   else if p then letPure r x a b (occCountOf x b)
   else if partialApp s a then letSplit r x a b
-  else if calledFirst s.sp.all x b && occCountOf x b == 1
+  else if calledFirst s x b && occCountOf x b == 1
   then r.simp (IR.subst (OrdMap.singleton x a) b)
   -- `c = ping a b (n - 1)`, then `c hd k`: the global's call given them
   -- all, computed in the same order (`Spec.statics` sees the handler
@@ -1628,30 +1628,53 @@ telling (ETag _ _ _) = True
 telling (ERecord _ _) = True
 telling _ = False
 
-apartInWorklist : String -> List IR.Expr -> Bool
-apartInWorklist x [] = False
-apartInWorklist x (EMatch sc arms :: rest) =
-  isVar x sc || apartInWorklist x (sc :: IR.pushArms arms rest)
-apartInWorklist x (EApp f argv :: rest) = isVar x f || apartInWorklist x (f :: argv ++ rest)
-apartInWorklist x (EProj e _ _ _ :: rest) = isVar x e || apartInWorklist x (e :: rest)
-apartInWorklist x (EBool c :: rest) = testsOf x c > 0 || apartInWorklist x (IR.condOnto c rest)
-apartInWorklist x (e :: rest) = apartInWorklist x (IR.partsOnto e rest)
+matchesFirst : String -> IR.Expr -> Bool
+matchesFirst x (EMatch sc _) = isVar x sc
+matchesFirst x (ELet _ _ b) = matchesFirst x b
+matchesFirst x _ = False
 
-toldTo : IR.Expr -> List String -> List IR.Expr -> Bool
-toldTo b (x :: xs) (a :: argv) = (telling a && apartInWorklist x [b]) || toldTo b xs argv
-toldTo b _ _ = False
+fieldLambda : Maybe IR.Expr -> String -> Maybe IR.Expr
+fieldLambda (Just (ERecord fs _)) l = List.lookup l fs
+fieldLambda _ l = Nothing
+
+matchedAt : String -> List IR.Expr -> Maybe IR.Expr -> Bool
+matchedAt x argv (Just (ELam xs b)) =
+  List.any
+    (\p -> isVar x (snd p) && matchesFirst (fst p) b)
+    (List.zip xs argv)
+matchedAt x argv _ = False
+
+apartInWorklist : OrdMap.OrdMap String IR.Expr -> String -> List IR.Expr -> Bool
+apartInWorklist all x [] = False
+apartInWorklist all x (EMatch sc arms :: rest) =
+  isVar x sc || apartInWorklist all x (sc :: IR.pushArms arms rest)
+apartInWorklist all x (EApp (EProj (EGlobal h) l _ _) argv :: rest) =
+  matchedAt x argv (fieldLambda (OrdMap.lookup h all) l)
+  || apartInWorklist all x (argv ++ rest)
+apartInWorklist all x (EApp f argv :: rest) = isVar x f || apartInWorklist all x (f :: argv ++ rest)
+apartInWorklist all x (EProj e _ _ _ :: rest) = isVar x e || apartInWorklist all x (e :: rest)
+apartInWorklist all x (EBool c :: rest) =
+  testsOf x c > 0 || apartInWorklist all x (IR.condOnto c rest)
+apartInWorklist all x (e :: rest) = apartInWorklist all x (IR.partsOnto e rest)
+
+toldTo : OrdMap.OrdMap String IR.Expr
+       -> IR.Expr
+       -> List String
+       -> List IR.Expr
+       -> Bool
+toldTo all b (x :: xs) (a :: argv) =
+  (telling a && apartInWorklist all x [b]) || toldTo all b xs argv
+toldTo all b _ _ = False
 
 -- | a copy is inlined where it is given something to compute with: an
 -- | argument that tells, for a parameter it takes apart (`op`, made for
 -- | a handler, given `Catch c h`, matches on it)
-worthIt : OrdMap.OrdMap String Unit
-        -> List IR.Expr
-        -> Maybe IR.Expr
-        -> Maybe IR.Expr
-worthIt kinds argv (Just (ELam xs b)) =
-  if toldTo b xs argv || handedPast kinds (ELam xs b) argv then Just (ELam xs b)
+worthIt : Specs -> List IR.Expr -> Maybe IR.Expr -> Maybe IR.Expr
+worthIt sp argv (Just (ELam xs b)) =
+  if toldTo sp.all b xs argv || handedPast sp.kinds (ELam xs b) argv
+  then Just (ELam xs b)
   else Nothing
-worthIt kinds argv _ = Nothing
+worthIt sp argv _ = Nothing
 
 copyInlined : SK -> Int -> IR.Expr -> List IR.Expr -> Maybe IR.Expr -> M IR.Expr
 copyInlined r more f argv (Just b) = attemptBy more (mkApp f argv) (r.applyTo b argv)
@@ -1662,7 +1685,7 @@ copyInlined r more f argv Nothing = pure (mkApp f argv)
 copyCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
 copyCall r f g argv = do
   s <- get
-  mb <- copyIfFueled (worthIt s.sp.kinds argv (knownCopy s g argv))
+  mb <- copyIfFueled (worthIt s.sp argv (knownCopy s g argv))
   copyInlined r (copyBudget s.sp.kinds mb argv) f argv mb
 
 -- Unrolling: a definition calling itself is not inlined, but given a tag
@@ -1680,11 +1703,6 @@ unrollMax = 40
 
 unrollsEach : Int
 unrollsEach = 8
-
-matchesFirst : String -> IR.Expr -> Bool
-matchesFirst x (EMatch sc _) = isVar x sc
-matchesFirst x (ELet _ _ b) = matchesFirst x b
-matchesFirst x _ = False
 
 tagMatched : IR.Expr -> List String -> List IR.Expr -> Bool
 tagMatched b (x :: xs) (a :: argv) = (tagged a && matchesFirst x b) || tagMatched b xs argv

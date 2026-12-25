@@ -5,6 +5,7 @@
 ### Compiler and tools
 
 - A loop carrying a tag round, called with it whole, writes the arrays in it in place: its first write copied them.
+- A function that calls itself twice (a tree's recursion) is copied for the handler it is run by, its operations done in the copy: `get` and `put` at each leaf under `stateful` take a seventh of the instructions.
 
 ## 0.8.3
 
