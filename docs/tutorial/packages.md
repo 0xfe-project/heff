@@ -23,7 +23,7 @@ package a `package.hf`:
 import manifest
 
 package : Package
-package = { module = "github.com/you/zipper", heff = "0.8.2" }
+package = { module = "github.com/you/zipper", heff = "0.8.3" }
 ```
 
 `module` is where the package lives, and its last part, `zipper`, is the
@@ -39,7 +39,7 @@ import manifest
 package : Package
 package =
   { module = "hello"
-  , heff = "0.8.2"
+  , heff = "0.8.3"
   , require =
       [{ name = "zipper", path = "github.com/you/zipper", version = "0.1.0" }]
   , replace = [{ name = "zipper", dir = "../zipper" }]

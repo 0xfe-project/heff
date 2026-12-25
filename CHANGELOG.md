@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.3
+
+Released 2026-12-25.
+
+### Compiler and tools
+
+- The first of 0.8 with archives to download: 0.8.0, 0.8.1 and 0.8.2 are tags alone.
+
 ## 0.8.2
 
 Released 2026-12-25.
