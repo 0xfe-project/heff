@@ -209,7 +209,9 @@ be bumped when the backend changes.  A compiler knows itself by the
 hash of the C it is built of and of what built it, which `zig build`
 gives the part that asks (`src/heff/build/identity.provider.c`): the
 first stage and the heff it compiles, of the same C, are one compiler.
-A compiler built without it keeps no backend cache.
+A compiler built without it keeps no cache.  The elaboration cache's
+entries are kept the same way, by the compiler that wrote them: nothing
+is to be bumped when elaboration changes.
 
 ## The editors
 

@@ -3,35 +3,47 @@ module heff.build.session
 import co
 import heff.build.cache as Cache
 import heff.build.driver as Driver
+import heff.build.identity as Identity
 import heff.build.load as Load
 import heff.build.store as Store
 import std.ordmap as OrdMap
 import std.filesystem
 
--- | `namespaces`: each module done, the hash of what a module that
--- | imports it reads by (`Cache.namespaceHash`), made once
 type CacheAcc =
-  { done : List Driver.Checked
+  { compiler : String
+  , done : List Driver.Checked
   , hashes : OrdMap.OrdMap String String
   , namespaces : OrdMap.OrdMap String String
   }
 
-noCache : CacheAcc
-noCache = { done = Nil, hashes = OrdMap.empty, namespaces = OrdMap.empty }
+noCache : (compiler : String) -> CacheAcc
+noCache compiler =
+  { compiler = compiler, done = Nil, hashes = OrdMap.empty, namespaces = OrdMap.empty }
 
 storeDir : Load.Paths -> String
 storeDir ps = Load.under ps (Load.under ps ps.root ".heff") "cache"
 
--- | how many bytes `.heff/cache/` may hold, 1 GiB: past it, the oldest
--- | segments are removed until half is left (`Store.trim`)
 cacheBudget : Int
 cacheBudget = 1024 * 1024 * 1024
 
-elabKey : (module : String) -> String
-elabKey m = "elab " ^ Cache.version ^ " " ^ m
+elabKey : (compiler : String) -> (module : String) -> String
+elabKey compiler m = "elab " ^ compiler ^ " " ^ m
 
-elabKeys : List Driver.Source -> List String
-elabKeys sources = List.map (\(s : Driver.Source) -> elabKey s.module) sources
+elabKeys : (compiler : String) -> List Driver.Source -> List String
+elabKeys compiler sources = List.map (\(s : Driver.Source) -> elabKey compiler s.module) sources
+
+storedText : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> Store.Store
+           -> (compiler : String)
+           -> (module : String)
+           -> Co e (Maybe String)
+storedText store "" m = pure Nothing
+storedText store compiler m = Store.lookup store (elabKey compiler m)
+
+storing : (compiler : String) -> (module : String) -> String -> Store.Store -> Store.Store
+storing "" m text store = store
+storing compiler m text store = Store.insert store (elabKey compiler m) text
 
 thawFromStore : {e : HFunctor}
               -> {{disk : filesystem <: e}}
@@ -40,7 +52,7 @@ thawFromStore : {e : HFunctor}
               -> CacheAcc
               -> Co e (Maybe Driver.Thawed)
 thawFromStore store s acc = do
-  mtxt <- Store.lookup store (elabKey s.module)
+  mtxt <- storedText store acc.compiler s.module
   pure (case mtxt of
     Just txt -> Cache.melt acc.hashes acc.namespaces s txt
     Nothing -> Nothing)
@@ -51,7 +63,8 @@ cacheKeep acc th c =
     Just t -> Cache.thawedHashesInto acc.hashes t c
     Nothing -> Cache.defHashesInto acc.hashes c
   in
-  { done = List.append acc.done [c]
+  { compiler = acc.compiler
+  , done = List.append acc.done [c]
   , hashes = hashes
   , namespaces = OrdMap.insert c.module (Cache.namespaceHash hashes c) acc.namespaces
   }
@@ -59,15 +72,9 @@ cacheKeep acc th c =
 cacheStep : CacheAcc -> Driver.Source -> Maybe Driver.Thawed -> CacheAcc
 cacheStep acc s th = cacheKeep acc th (Driver.elabNext acc.done s th)
 
--- | an imported module is made lean at once: only the file asked for is
--- | asked for its names' types and its trace, which, kept, hold on to
--- | every environment they were found in
 cacheStepLean : CacheAcc -> Driver.Source -> Maybe Driver.Thawed -> CacheAcc
 cacheStepLean acc s th = cacheKeep acc th (Driver.lean (Driver.elabNext acc.done s th))
 
--- | what a command reads of the file asked for. `InFull`: its watches,
--- | tests, spans and trace too, which only elaborating it gives.
--- | `AsImported`: no more than of a module it imports
 data Entry = InFull | AsImported
 
 entryStep : {e : HFunctor}
@@ -102,25 +109,28 @@ frozenOne : CacheAcc
 frozenOne acc store (s, c) =
   if c.cached || not (List.null c.diags) then store
   else case Cache.freeze acc.hashes acc.namespaces s c of
-    Just out -> Store.insert store (elabKey c.module) out
+    Just out -> storing acc.compiler c.module out store
     Nothing -> store
 
 type Cached = { acc : CacheAcc, store : Store.Store }
 
 cachedAcc : {e : HFunctor}
+          -> {{self : Identity.identity <: e}}
           -> {{ev : filesystem <: e}}
           -> Entry
           -> Store.Store
           -> Load.Loaded
           -> Co e Cached
 cachedAcc entry store l = do
-  acc <- elaborateThroughCache entry store l.sources noCache
+  compiler <- Identity.compilerIdentity
+  acc <- elaborateThroughCache entry store l.sources (noCache compiler)
   flushed <-
     Store.flush
       (List.foldl (frozenOne acc) store (List.zip l.sources acc.done))
   pure { acc = acc, store = flushed }
 
 cachedProgram : {e : HFunctor}
+              -> {{self : Identity.identity <: e}}
               -> {{ev : filesystem <: e}}
               -> Entry
               -> Load.Loaded
@@ -128,7 +138,7 @@ cachedProgram : {e : HFunctor}
 cachedProgram entry l = do
   store <- Store.open (storeDir l.paths)
   c <- cachedAcc entry store l
-  trimmed <- Store.trim c.store cacheBudget (elabKeys l.sources)
+  trimmed <- Store.trim c.store cacheBudget (elabKeys c.acc.compiler l.sources)
   pure c.acc.done
 
 type Kept = { checked : Driver.Checked, frozen : String }
@@ -177,8 +187,6 @@ elaborateWhere full kept store (s :: rest) w =
 
 type Fresh = { kept : OrdMap.OrdMap String Kept, store : Store.Store }
 
--- a text `full` takes may be one not on disk, a renaming tried: it is
--- kept, not written to the cache
 keepFresh : (Driver.Source -> Bool)
           -> CacheAcc
           -> Fresh
@@ -192,10 +200,11 @@ keepFresh full acc f (s, c) =
       then { f
            | kept = OrdMap.insert s.path { checked = c, frozen = out } f.kept
            }
-      else { f | store = Store.insert f.store (elabKey c.module) out }
+      else { f | store = storing acc.compiler c.module out f.store }
     Nothing -> f
 
 cachedWhere : {e : HFunctor}
+            -> {{self : Identity.identity <: e}}
             -> {{ev : filesystem <: e}}
             -> (Driver.Source -> Bool)
             -> OrdMap.OrdMap String Kept
@@ -203,13 +212,14 @@ cachedWhere : {e : HFunctor}
             -> List Driver.Source
             -> Co e Elaborated
 cachedWhere full kept store sources = do
+  compiler <- Identity.compilerIdentity
   w <-
     elaborateWhere
       full
       kept
       store
       sources
-      { acc = noCache, fresh = Nil }
+      { acc = noCache compiler, fresh = Nil }
   let more : Fresh =
     List.foldl
       (keepFresh full w.acc)
