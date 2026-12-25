@@ -12,6 +12,7 @@
 - `import m as M using (x, y)` has `m` by the name `M` and the names listed unqualified too: `import exception as Exception using (throw, recover)`.
 - A type's name is a namespace: a top-level `T.f` puts `f` in the namespace of the type `T`, exported and imported as any name, and searched together with a module imported as `T`; `Id.run : {a : Type} -> Id a -> a`.
 - A `Bytes` pattern with a segment that is not whole bytes, `b[0::1, n::7, rest::binary]`, no longer copies the value each time it is tried: `rest` is a view, as with whole bytes.
+- In C, a slice of a long `Bits` is a view of it, at any bit: a loop on `b[x::1, rest::bits]` is linear, where it was quadratic.
 
 ### Standard library
 
