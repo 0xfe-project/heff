@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+Released 2026-12-25.
 
 ### Language
 
@@ -24,7 +26,7 @@
 - json: `parse` refuses an integer of more than `integerDigitsMost` (4300) digits, and `int` gives `Nothing` for a float that is not a whole number or is past 2^53, where it rounded `3.5` down and read `1e400` as 0. wire: `readNatural` gives `Nothing` past `naturalBytesMost` (2048) bytes.
 - std.csv: `render` writes a record of one empty field `""`, which `parse` reads back, where it wrote an empty line `parse` skipped.
 - std.multipart: `fileName` keeps only what is after the last `/` or `\`, and gives `Nothing` for `.` and `..`.
-- Breaking: std.filesystem's `writeFile`, `appendFile` and `writeFileBytes` are removed. std.port's `with _ := Port.output (File.open path (replacing := True)) do print s` writes what its body prints into the file; `File.open path (replacing := True)` makes the file beside `path`, and `close` moves it there at once, while a `with` left by a throw, or a file dropped unclosed, removes it.
+- Breaking: std.filesystem's `writeFile` is removed. std.port's `with _ := Port.output (File.open path (replacing := True)) do print s` writes what its body prints into the file; `File.open path (replacing := True)` makes the file beside `path`, and `close` moves it there at once, while a `with` left by a throw, or a file dropped unclosed, removes it.
 - In C, every descriptor the program makes (pipes, sockets, accepted connections, files) is closed in a program it runs from the moment it is made, so one `run` no longer holds another's pipes open and makes it wait for, or time out on, a command not its own.
 - std.filesystem, in C: `remove` goes into a directory by what it opened, so a link put in place of one as it is removed is removed, not followed; `copy` makes each file itself, never through a link, readable by its owner alone until it is written; `move` checks that nothing is at `to` and moves in one step on Linux and macOS.
 - Breaking: std.http.bocserver's `serve` and `served` have limits unless given: 1024 `connections` at once, 60 seconds for a handler to answer (`answerWithin`, `503`), and 60 seconds for a body the server reads (`bodyWithin`, `408`, counted from its first read). `0` is still no limit.
@@ -71,7 +73,7 @@
 - boc, std.http.bocserver and std.http.broadcast are stable.
 - std.tzdb: `today`, `localNow`.
 - std.instant: `unixSeconds`, `fromUnixSeconds`, `unixMilliseconds`, `fromUnixMilliseconds`. std.duration: `toSeconds`, `toMilliseconds`.
-- std.filesystem: `readLines`, `appendFile`, `writeFileBytes`.
+- std.filesystem: `readLines`.
 - std.ordmap, std.hashmap, std.hashtable: `null`, `singleton`, `lookupOr`, `mapValues`, `keepIf`, `union`; `Equality` and `Debug` instances. std.deque and std.heap: `Iterate`, `Equality`, `Debug`.
 - std.math: `logBase`, `truncate`, `isInfinite`, `power`.
 - std.random: `randomInt lo hi` and `randomFloat`, seeded from the system.
