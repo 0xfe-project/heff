@@ -6242,25 +6242,20 @@ HEFF_FN V heff_bytesFind(V n, V a, V i) { return heff_strFind_lent(n, a, i, 3); 
 // Bits
 // ---------------------------------------------------------------------
 
-// (`Bits`, a bitstring, never changed once made: a
-// string's `Str`, of the kind `K_BIT`, its `len` bytes holding its bits
-// the first the most significant of the first byte; `h.tag` says how
-// many bits of the last byte are none of them, each 0 -- so that two of
-// the same bits are the same bytes.  Dropped and shared with a thread as
-// a string is, and shown as a binary, `b[...]`)
-#define HEFF_BITS_LEN(x) ((x)->len * 8 - (int64_t)(x)->h.tag)
+#define HEFF_BITS_TAG(start, pad) ((uint16_t)((start) << 3 | (pad)))
+#define HEFF_BITS_PAD(x) ((int64_t)((x)->h.tag & 7))
+#define HEFF_BITS_START(x) ((int64_t)((x)->h.tag >> 3))
+#define HEFF_BITS_LEN(x) ((x)->len * 8 - HEFF_BITS_START(x) - HEFF_BITS_PAD(x))
 
 HEFF_FN Str *heff_bits_new(int64_t n) {
   int64_t len = (n + 7) >> 3;
   Str *s = heff_str_new(len);
   s->h.kind = K_BIT;
-  s->h.tag = (uint16_t)((8 - (n & 7)) & 7);
+  s->h.tag = HEFF_BITS_TAG(0, -n & 7);
   if (len) memset(s->s, 0, (size_t)len);
   return s;
 }
 
-// (the `n` bits of `src` from bit `from`, put at bit `at` of `dst`,
-// whose bits there are 0)
 HEFF_FN void heff_bits_copy(uint8_t *dst, int64_t at, const uint8_t *src, int64_t from, int64_t n) {
   if ((at & 7) == 0 && (from & 7) == 0) {
     int64_t k = n >> 3;
@@ -6273,6 +6268,43 @@ HEFF_FN void heff_bits_copy(uint8_t *dst, int64_t at, const uint8_t *src, int64_
   if (i < n) heff_bits_write(dst, at + i, heff_bits_read(src, from + i, n - i), n - i);
 }
 
+HEFF_FN Str *heff_bits_packed(Str *x) {
+  int64_t n = HEFF_BITS_LEN(x);
+  Str *s = heff_bits_new(n);
+  heff_bits_copy(s->s, 0, x->p, HEFF_BITS_START(x), n);
+  return s;
+}
+
+HEFF_FN Str *heff_bits_piece(Str *x, int64_t from, int64_t bytes, unsigned kind, uint16_t tag) {
+  Str *s;
+  if (bytes >= HEFF_VIEW_MIN) s = heff_str_slice_long(x, from, bytes);
+  else {
+    s = heff_str_new(bytes);
+    memcpy(s->s, x->p + from, (size_t)bytes);
+  }
+  s->h.kind = kind;
+  s->h.tag = tag;
+  return s;
+}
+
+HEFF_FN int heff_bits_same(Str *x, Str *y) {
+  int64_t n = HEFF_BITS_LEN(x), i = HEFF_BITS_START(x), j = HEFF_BITS_START(y), k = 0;
+  if (n != HEFF_BITS_LEN(y)) return 0;
+  if (i == j) {
+    k = -i & 7;
+    if (k > n) k = n;
+    if (heff_bits_read(x->p, i, k) != heff_bits_read(y->p, j, k)) return 0;
+    int64_t whole = (n - k) >> 3;
+    if (memcmp(x->p + ((i + k) >> 3), y->p + ((j + k) >> 3), (size_t)whole) != 0) return 0;
+    k += whole * 8;
+  }
+  for (; k < n; k += 64) {
+    int64_t m = n - k < 64 ? n - k : 64;
+    if (heff_bits_read(x->p, i + k, m) != heff_bits_read(y->p, j + k, m)) return 0;
+  }
+  return 1;
+}
+
 HEFF_FN V heff_bitsLength(V a) {
   int64_t n = HEFF_BITS_LEN((Str *)a);
   heff_drop(a);
@@ -6283,12 +6315,11 @@ HEFF_FN V heff_bitsIntAt(V a, V o, V n, V f) {
   Str *x = (Str *)a;
   int64_t at = INT_OF(o), bits = INT_OF(n);
   if (!IS_INT(o) || !IS_INT(n) || at < 0 || bits < 0 || bits > 64 || at + bits > HEFF_BITS_LEN(x)) return heff_bits_out("bitsIntAt", o, n, HEFF_BITS_LEN(x));
-  V r = heff_bits_int(x->p, at, bits, INT_OF(f));
+  V r = heff_bits_int(x->p, HEFF_BITS_START(x) + at, bits, INT_OF(f));
   heff_drop(a);
   return r;
 }
 
-// (the integer `v`, its low `n` bits, 0 to 64, as bits)
 HEFF_FN V heff_bitsOfInt(V n, V f, V v) {
   int64_t bits = INT_OF(n);
   if (!IS_INT(n) || bits < 0 || bits > 64) return heff_width_out("bitsOfInt", n, "out of range 0 to 64");
@@ -6299,7 +6330,6 @@ HEFF_FN V heff_bitsOfInt(V n, V f, V v) {
   return (V)s;
 }
 
-// (a list's bits, one after another, made at once)
 HEFF_FN V heff_bitsConcat(V l) {
   int64_t n = 0;
   for (V c = l; heff_tag_of(c) == TAG_Cons; c = heff_field(c, 1)) n += HEFF_BITS_LEN((Str *)heff_field(c, 0));
@@ -6307,48 +6337,48 @@ HEFF_FN V heff_bitsConcat(V l) {
   int64_t k = 0;
   for (V c = l; heff_tag_of(c) == TAG_Cons; c = heff_field(c, 1)) {
     Str *x = (Str *)heff_field(c, 0);
-    heff_bits_copy(s->s, k, x->p, 0, HEFF_BITS_LEN(x));
+    heff_bits_copy(s->s, k, x->p, HEFF_BITS_START(x), HEFF_BITS_LEN(x));
     k += HEFF_BITS_LEN(x);
   }
   heff_drop(l);
   return (V)s;
 }
 
-// (the `n` bits from bit `o`; out of them, abandoned)
 HEFF_FN V heff_bitsSlice(V a, V o, V n) {
   Str *x = (Str *)a;
   int64_t at = INT_OF(o), m = INT_OF(n);
   if (!IS_INT(o) || !IS_INT(n) || at < 0 || m < 0 || at + m > HEFF_BITS_LEN(x)) return heff_slice_out(o, n, HEFF_BITS_LEN(x));
-  Str *s = heff_bits_new(m);
-  heff_bits_copy(s->s, 0, x->p, at, m);
+  int64_t from = HEFF_BITS_START(x) + at, start = from & 7, bytes = (start + m + 7) >> 3;
+  Str *s = heff_bits_piece(x, from >> 3, bytes, K_BIT, HEFF_BITS_TAG(start, bytes * 8 - start - m));
   heff_drop(a);
   return (V)s;
 }
 
-// (bytes as bits, and bits that are whole bytes as bytes (others,
-// abandoned): the same buffer where it is the last reference)
 HEFF_FN V heff_bitsOfBytes(V a) {
   Str *x = (Str *)a;
   if (heff_alone(&x->h)) { x->h.kind = K_BIT; x->h.tag = 0; return a; }
-  Str *s = heff_bits_new(x->len * 8);
-  if (x->len) memcpy(s->s, x->p, (size_t)x->len);
+  Str *s = heff_bits_piece(x, 0, x->len, K_BIT, 0);
   heff_drop(a);
   return (V)s;
 }
 
 HEFF_FN V heff_bitsBytes(V a) {
   Str *x = (Str *)a;
-  if (x->h.tag) return heff_width_out("bitsBytes", MK_INT(HEFF_BITS_LEN(x)), "not whole bytes");
-  if (heff_alone(&x->h)) { x->h.kind = K_BYT; return a; }
-  Str *s = heff_bytes_new(x->len);
-  if (x->len) memcpy(s->s, x->p, (size_t)x->len);
+  if (HEFF_BITS_LEN(x) & 7) return heff_width_out("bitsBytes", MK_INT(HEFF_BITS_LEN(x)), "not whole bytes");
+  Str *s;
+  if (HEFF_BITS_START(x)) {
+    s = heff_bits_packed(x);
+    s->h.kind = K_BYT;
+  } else {
+    if (heff_alone(&x->h)) { x->h.kind = K_BYT; return a; }
+    s = heff_bits_piece(x, 0, x->len, K_BYT, 0);
+  }
   heff_drop(a);
   return (V)s;
 }
 
 HEFF_FN V heff_bitsEq(V a, V b) {
-  Str *x = (Str *)a, *y = (Str *)b;
-  int r = x->len == y->len && x->h.tag == y->h.tag && (x->len == 0 || memcmp(x->p, y->p, (size_t)x->len) == 0);
+  int r = heff_bits_same((Str *)a, (Str *)b);
   heff_drop(a);
   heff_drop(b);
   return heff_bool(r);
@@ -9990,11 +10020,15 @@ HEFF_FN void heff_show_bytes(Buf *b, V v) {
   buf_str(b, "]");
 }
 
-// (bits as the prelude's `showBits` writes them: their whole bytes as
-// bytes are, then the bits left, `v::k`, or, none left, `b[]::bits`)
 HEFF_FN void heff_show_bits(Buf *b, V v) {
   Str *s = (Str *)v;
-  int64_t k = (8 - (int64_t)s->h.tag) & 7, whole = k ? s->len - 1 : s->len;
+  if (HEFF_BITS_START(s)) {
+    Str *packed = heff_bits_packed(s);
+    heff_show_bits(b, (V)packed);
+    heff_drop((V)packed);
+    return;
+  }
+  int64_t k = -HEFF_BITS_PAD(s) & 7, whole = k ? s->len - 1 : s->len;
   char tmp[32];
   buf_str(b, "b[");
   int any = heff_show_byte_pieces(b, s->p, whole);
