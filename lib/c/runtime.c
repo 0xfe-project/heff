@@ -72,9 +72,6 @@ extern char **environ;
 #endif
 #endif
 #endif
-#if defined(HEFF_KQUEUE) || defined(HEFF_EPOLL)
-#define HEFF_EVQ 1
-#endif
 #endif
 #include <errno.h>
 #include <limits.h>
@@ -7366,15 +7363,10 @@ struct HeffWait {
                                  //  by any thread, when it began to wait)
   int marked;                    // (the descriptor its reactor is marked
                                  //  as waiting on, for it, or -1)
-  int kfd;                       // (where there is an event queue: the
-  short kway;                    //  descriptor it is waiting on there, and
-                                 //  which way --
-                                 //  1 reading, 2 writing -- or 0, on none;
-                                 //  3, polled instead; 4 and 5, an
-                                 //  operation of the ring's that way, 6
-                                 //  and 7, one being taken back, the
-                                 //  wait done meanwhile, 8, one whose wait
-                                 //  is let go of)
+  int kstate;                    // (where it is with the event queue, one
+                                 //  of `HEFF_Q_OUT` on; and its slot
+  int kfd;                       //  there: the descriptor, and the way, 1
+  short kway;                    //  reading, 2 writing)
   int32_t ring_res;              // (that operation's result, where it has
   int ring_got;                  //  come and is not yet looked at)
   HeffWait *prev, *next;
@@ -7575,37 +7567,98 @@ HEFF_FN void heff_mark_off(int fd) {
 }
 #endif
 
-#ifdef HEFF_EVQ
-// (where the system has an event queue -- kqueue, or Linux's epoll --
-// each thread's reactor keeps its waits' descriptors in one of its own,
-// each added as its wait begins and taken out as it ends, so that a
-// turn asks the kernel for those ready alone -- a poll of every pending
-// wait's descriptor, every turn, costs as many as are pending, and a
-// server's many quiet connections made each turn as dear as they are
-// many.  A descriptor waited on one way by two waits of the thread at
-// once, or one the queue refuses, is polled as before, the later
-// wait's.  The queue, made with the thread's first group, as its pipe
-// is, is polled with the others, and read, not waiting, where it is
-// ready; and each wait in it has its descriptor and its way kept, by
-// both, at `heff_evq_owner`, which says whose an event is.  The two
-// differ in what the kernel is told alone: kqueue keeps each way of a
-// descriptor apart, epoll the two together, as one)
+// The event queue
+// ---------------------------------------------------------------------
+//
+// Each thread's reactor keeps its waits' descriptors in a queue of the
+// kernel's of its own, so that a turn asks for those ready alone: a
+// poll of every pending wait's descriptor, every turn, costs as many as
+// are pending, and a server's many quiet connections made each turn as
+// dear as they are many.  A kind of queue is a `HeffQueue`, what it does
+// its functions; `heff_queues` has the system's, the one to try first
+// first, and `heff_queue` is this thread's, opened with its first group
+// and closed with its last, or NULL where none could be made.  What is
+// above it -- the waits, the groups, the turn -- asks nothing of which it
+// is.
+//
+// A wait is in the queue at a slot, its descriptor's and its way's,
+// `heff_evq_owner` saying whose an event is.  One whose slot another
+// wait of the thread has, one of both ways at once, or one the queue
+// refuses is polled by the turn instead.
+
+// (where a wait is with the queue: not in it; in it, at its slot; polled
+// by the turn; an operation of the queue's own, the kernel's to do; one
+// done meanwhile, its operation being taken back; or let go of, its
+// operation still to come back)
+enum { HEFF_Q_OUT, HEFF_Q_IN, HEFF_Q_POLLED, HEFF_Q_OP, HEFF_Q_ENDING, HEFF_Q_LEFT };
+
+#ifndef _WIN32
+typedef struct {
+  int (*open)(void);             // (made: its descriptor, or -1)
+  void (*close)(void);           // (let go of, its descriptor closed after)
+  int (*tell)(int fd, short way, int on);
+                                 // (`fd` waited on `way` -- 1 reading, 2
+                                 //  writing -- or, not `on`, no longer:
+                                 //  whether it took it)
+  void (*ready)(void);           // (what is ready read, not waiting, each
+                                 //  one's wait stepped)
+  // (of a queue that is told by writing to it, and keeps a descriptor's
+  // file while it waits on it; NULL in the others)
+  void (*give)(void);            // (what it was told given to the kernel)
+  void (*drain)(void);           // (every operation come back)
+  void (*room)(size_t from, size_t to);
+                                 // (slots from `from` to `to` made)
+  void (*again)(HeffWait *w);    // (a wait stepped, waiting on as it was)
+  int (*has)(HeffWait *w);       // (whether the kernel has its operation)
+  void (*take_back)(HeffWait *w);
+  void (*free_slot)(HeffWait *w);
+} HeffQueue;
+
+HEFF_VAR(HEFF_TLS const HeffQueue *heff_queue);
 HEFF_VAR(HEFF_TLS int heff_evq);
-HEFF_VAR(HEFF_TLS int heff_evq_made);
 HEFF_VAR(HEFF_TLS HeffWait **heff_evq_owner);
 HEFF_VAR(HEFF_TLS size_t heff_capevq_owner);
 
-// (the wait waiting on `fd` the way `way` -- 1 reading, 2 writing -- in
-// the queue, or NULL)
+HEFF_FN void heff_wait_ready(HeffWait *w);
+HEFF_FN void heff_wait_ready_put(HeffWait *w);
+
+static inline size_t heff_evq_at(int fd, short way) { return (size_t)fd * 2 + (size_t)(way - 1); }
+
 static inline HeffWait *heff_evq_whose(int fd, short way) {
-  size_t at = (size_t)fd * 2 + (size_t)(way - 1);
+  size_t at = heff_evq_at(fd, way);
   return at < heff_capevq_owner ? heff_evq_owner[at] : NULL;
 }
 
+// (`fd` ready `way`: its wait stepped -- not one an earlier step of this
+// read took out)
+static inline void heff_evq_fire(int fd, short way) {
+  HeffWait *w = heff_evq_whose(fd, way);
+  if (w && w->kstate == HEFF_Q_IN && w->kway == way && w->kfd == fd) heff_wait_ready(w);
+}
+
+HEFF_FN void heff_evq_room(size_t at) {
+  if (at < heff_capevq_owner) return;
+  size_t from = heff_capevq_owner, cap = from ? from : 512;
+  while (cap <= at) cap *= 2;
+  HeffWait **m = heff_alloc(cap * sizeof *m);
+  if (from) memcpy(m, heff_evq_owner, from * sizeof *m);
+  memset(m + from, 0, (cap - from) * sizeof *m);
+  free(heff_evq_owner);
+  heff_evq_owner = m;
+  if (heff_queue && heff_queue->room) heff_queue->room(from, cap);
+  heff_capevq_owner = cap;
+}
+#endif
+
 #ifdef HEFF_KQUEUE
-// (the kernel told: `fd` waited on `way`, or, not `on`, no longer --
-// whether it took it)
-HEFF_FN int heff_evq_tell(int fd, short way, int on) {
+// kqueue, which keeps each way of a descriptor apart
+HEFF_FN int heff_kqueue_open(void) {
+  int fd = kqueue();
+  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+
+HEFF_FN int heff_kqueue_tell(int fd, short way, int on) {
   struct kevent ch, got;
   struct timespec zero = { 0, 0 };
   short filter = way == 1 ? EVFILT_READ : EVFILT_WRITE;
@@ -7618,11 +7671,73 @@ HEFF_FN int heff_evq_tell(int fd, short way, int on) {
   int r = kevent(heff_evq, &ch, 1, &got, 1, &zero);
   return !(r < 0 || (r == 1 && (got.flags & EV_ERROR) && got.data != 0));
 }
-#else
+
+HEFF_FN void heff_kqueue_ready(void) {
+  for (;;) {
+    struct kevent got[256];
+    struct timespec zero = { 0, 0 };
+    int r = kevent(heff_evq, NULL, 0, got, 256, &zero);
+    for (int i = 0; i < r; i++) heff_evq_fire((int)got[i].ident, got[i].filter == EVFILT_READ ? 1 : 2);
+    if (r < 256) return;
+  }
+}
+#endif
+
+#ifdef HEFF_EPOLL
+HEFF_FN int heff_epoll_open(void) { return epoll_create1(EPOLL_CLOEXEC); }
+
+// (epoll: the descriptor's ways, both, as the waits in it say -- the
+// other way's kept as it is.  Its registration may be gone, the
+// descriptor closed meanwhile, or there, one of the same number's:
+// either told again, where a wait is to be added; one taken out of a
+// descriptor that is gone is not added back)
+HEFF_FN int heff_epoll_tell(int fd, short way, int on) {
+  int other = heff_evq_whose(fd, way == 1 ? 2 : 1) != NULL;
+  uint32_t mask = 0;
+  if (on) mask |= way == 1 ? EPOLLIN : EPOLLOUT;
+  if (other) mask |= way == 1 ? EPOLLOUT : EPOLLIN;
+  struct epoll_event ev;
+  memset(&ev, 0, sizeof ev);
+  ev.events = mask;
+  ev.data.u64 = (uint64_t)fd;
+  if (!mask) {
+    (void)epoll_ctl(heff_evq, EPOLL_CTL_DEL, fd, &ev);
+    return 1;
+  }
+  int op = on && !other ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+  if (epoll_ctl(heff_evq, op, fd, &ev) == 0) return 1;
+  if (op == EPOLL_CTL_ADD && errno == EEXIST) return epoll_ctl(heff_evq, EPOLL_CTL_MOD, fd, &ev) == 0;
+  if (op == EPOLL_CTL_MOD && errno == ENOENT && on) return epoll_ctl(heff_evq, EPOLL_CTL_ADD, fd, &ev) == 0;
+  return 0;
+}
+
+HEFF_FN void heff_epoll_ready(void) {
+  for (;;) {
+    struct epoll_event got[256];
+    int r = epoll_wait(heff_evq, got, 256, 0);
+    for (int i = 0; i < r; i++) {
+      int fd = (int)got[i].data.u64;
+      uint32_t e = got[i].events;
+      // (a hang-up or an error is for both ways, as poll has it)
+      if (e & (EPOLLIN | EPOLLHUP | EPOLLERR)) heff_evq_fire(fd, 1);
+      if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) heff_evq_fire(fd, 2);
+    }
+    if (r < 256) return;
+  }
+}
+#endif
+
+// | Operations a provider's wait may have the reactor's ring do, where
+// | it has one (Linux's io_uring): a socket's `recv`, `send` and
+// | `accept`, a file's `read` and `write` at its position, and a path
+// | opened, looked at, renamed, a file closed.
+enum { HEFF_OP_RECV, HEFF_OP_SEND, HEFF_OP_ACCEPT, HEFF_OP_READ, HEFF_OP_WRITE,
+       HEFF_OP_OPEN, HEFF_OP_CLOSE, HEFF_OP_STATX, HEFF_OP_RENAME };
+
 #ifdef HEFF_URING
 // (Linux's io_uring, where the kernel and what the program runs in let
-// one be made, in the epoll's stead: a ring of each thread's reactor's
-// own, the queue's descriptor its.  A wait in it is a poll of its
+// one be made, before epoll: a ring of each thread's reactor's own, the
+// queue's descriptor its.  A wait in it is a poll of its
 // descriptor one way, its token -- its slot at `heff_evq_owner` and a
 // count, so that a poll taken out, or spent, is not taken for the next
 // of that slot's -- kept at `heff_ring_armed` while the kernel has it.
@@ -7684,58 +7799,6 @@ HEFF_VAR(HEFF_TLS size_t heff_ring_ngot);
 HEFF_VAR(HEFF_TLS size_t heff_capring_got);
 // (how many of the ring's operations the kernel has)
 HEFF_VAR(HEFF_TLS size_t heff_ring_inflight);
-
-// (the ring made, its descriptor; or -1, and no ring made again)
-HEFF_FN int heff_ring_open(void) {
-  if (__atomic_load_n(&heff_ring_refused, __ATOMIC_RELAXED)) return -1;
-  const char *how = getenv("HEFF_REACTOR");
-  struct io_uring_params p;
-  memset(&p, 0, sizeof p);
-  p.flags = IORING_SETUP_CQSIZE;
-  p.cq_entries = 4096;
-  int fd = how && strcmp(how, "epoll") == 0 ? -1 : (int)syscall(__NR_io_uring_setup, 512, &p);
-  unsigned need = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
-  HeffRing *g = &heff_ring;
-  if (fd >= 0 && (p.features & need) == need) {
-    size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned);
-    size_t cq = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
-    g->rings_len = sq > cq ? sq : cq;
-    g->sqes_len = p.sq_entries * sizeof(struct io_uring_sqe);
-    g->rings = mmap(NULL, g->rings_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
-    void *e = g->rings == MAP_FAILED ? MAP_FAILED : mmap(NULL, g->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
-    if (e != MAP_FAILED) {
-      char *r = g->rings;
-      g->sq_head = (unsigned *)(r + p.sq_off.head);
-      g->sq_tail = (unsigned *)(r + p.sq_off.tail);
-      g->sq_flags = (unsigned *)(r + p.sq_off.flags);
-      g->sq_mask = *(unsigned *)(r + p.sq_off.ring_mask);
-      g->sq_entries = p.sq_entries;
-      g->cq_head = (unsigned *)(r + p.cq_off.head);
-      g->cq_tail = (unsigned *)(r + p.cq_off.tail);
-      g->cq_mask = *(unsigned *)(r + p.cq_off.ring_mask);
-      g->cqes = (struct io_uring_cqe *)(r + p.cq_off.cqes);
-      g->sqes = e;
-      g->tail = *g->sq_tail;
-      g->features = p.features;
-      // (each entry of the queue at its own place: written there alone)
-      unsigned *at = (unsigned *)(r + p.sq_off.array);
-      for (unsigned i = 0; i < p.sq_entries; i++) at[i] = i;
-      // (the operations it has, where it says)
-      memset(g->ops, 0, sizeof g->ops);
-      size_t plen = sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op);
-      struct io_uring_probe *pr = calloc(1, plen);
-      if (pr && syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, pr, 256) == 0)
-        for (unsigned i = 0; i < pr->ops_len && i < 256; i++)
-          if (pr->ops[i].flags & IO_URING_OP_SUPPORTED) g->ops[pr->ops[i].op / 64] |= (uint64_t)1 << (pr->ops[i].op % 64);
-      free(pr);
-      return fd;
-    }
-    if (g->rings != MAP_FAILED) munmap(g->rings, g->rings_len);
-  }
-  if (fd >= 0) close(fd);
-  __atomic_store_n(&heff_ring_refused, 1, __ATOMIC_RELAXED);
-  return -1;
-}
 
 // The program's end and the rings.  What the kernel holds of a ring at
 // the end -- a poll, a read -- holds its descriptor's file: a connection
@@ -7800,8 +7863,62 @@ HEFF_FN void heff_rings_keep(int fd, int on) {
   }
 }
 
-// (the ring let go of: its descriptor closed after, by the queue's)
+// (the ring made, its descriptor; or -1, and no ring made again)
+HEFF_FN int heff_ring_open(void) {
+  if (__atomic_load_n(&heff_ring_refused, __ATOMIC_RELAXED)) return -1;
+  const char *how = getenv("HEFF_REACTOR");
+  struct io_uring_params p;
+  memset(&p, 0, sizeof p);
+  p.flags = IORING_SETUP_CQSIZE;
+  p.cq_entries = 4096;
+  int fd = how && strcmp(how, "epoll") == 0 ? -1 : (int)syscall(__NR_io_uring_setup, 512, &p);
+  unsigned need = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
+  HeffRing *g = &heff_ring;
+  if (fd >= 0 && (p.features & need) == need) {
+    size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+    size_t cq = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    g->rings_len = sq > cq ? sq : cq;
+    g->sqes_len = p.sq_entries * sizeof(struct io_uring_sqe);
+    g->rings = mmap(NULL, g->rings_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    void *e = g->rings == MAP_FAILED ? MAP_FAILED : mmap(NULL, g->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+    if (e != MAP_FAILED) {
+      char *r = g->rings;
+      g->sq_head = (unsigned *)(r + p.sq_off.head);
+      g->sq_tail = (unsigned *)(r + p.sq_off.tail);
+      g->sq_flags = (unsigned *)(r + p.sq_off.flags);
+      g->sq_mask = *(unsigned *)(r + p.sq_off.ring_mask);
+      g->sq_entries = p.sq_entries;
+      g->cq_head = (unsigned *)(r + p.cq_off.head);
+      g->cq_tail = (unsigned *)(r + p.cq_off.tail);
+      g->cq_mask = *(unsigned *)(r + p.cq_off.ring_mask);
+      g->cqes = (struct io_uring_cqe *)(r + p.cq_off.cqes);
+      g->sqes = e;
+      g->tail = *g->sq_tail;
+      g->features = p.features;
+      // (each entry of the queue at its own place: written there alone)
+      unsigned *at = (unsigned *)(r + p.sq_off.array);
+      for (unsigned i = 0; i < p.sq_entries; i++) at[i] = i;
+      // (the operations it has, where it says)
+      memset(g->ops, 0, sizeof g->ops);
+      size_t plen = sizeof(struct io_uring_probe) + 256 * sizeof(struct io_uring_probe_op);
+      struct io_uring_probe *pr = calloc(1, plen);
+      if (pr && syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, pr, 256) == 0)
+        for (unsigned i = 0; i < pr->ops_len && i < 256; i++)
+          if (pr->ops[i].flags & IO_URING_OP_SUPPORTED) g->ops[pr->ops[i].op / 64] |= (uint64_t)1 << (pr->ops[i].op % 64);
+      free(pr);
+      heff_ring_on = 1;
+      heff_rings_keep(fd, 1);
+      return fd;
+    }
+    if (g->rings != MAP_FAILED) munmap(g->rings, g->rings_len);
+  }
+  if (fd >= 0) close(fd);
+  __atomic_store_n(&heff_ring_refused, 1, __ATOMIC_RELAXED);
+  return -1;
+}
+
 HEFF_FN void heff_ring_close(void) {
+  heff_rings_keep(heff_evq, 0);
   munmap(heff_ring.sqes, heff_ring.sqes_len);
   munmap(heff_ring.rings, heff_ring.rings_len);
   free(heff_ring_armed);
@@ -7943,224 +8060,90 @@ HEFF_FN void heff_ring_op_cancel(HeffWait *w) {
   heff_ring_push();
 }
 
-// (the slot of the wait's operation free again, where it is the wait's)
-HEFF_FN void heff_ring_op_slot_free(HeffWait *w, short way) {
-  size_t at = (size_t)w->kfd * 2 + (size_t)(way - 1);
+HEFF_FN void heff_ring_give(void) { heff_ring_enter(0); }
+
+HEFF_FN void heff_ring_room(size_t from, size_t to) {
+  uint64_t *a = heff_alloc(to * sizeof *a);
+  if (from) memcpy(a, heff_ring_armed, from * sizeof *a);
+  memset(a + from, 0, (to - from) * sizeof *a);
+  free(heff_ring_armed);
+  heff_ring_armed = a;
+}
+
+// (a poll, spent as it fired: told again)
+HEFF_FN void heff_ring_again(HeffWait *w) {
+  if (!heff_ring_armed[heff_evq_at(w->kfd, w->kway)]) heff_ring_tell(w->kfd, w->kway, 1);
+}
+
+// (one its step began; one of a path's, in no slot, its `kfd` -2)
+HEFF_FN int heff_ring_has(HeffWait *w) {
+  if (w->kstate != HEFF_Q_OP || w->kway < 1 || w->kway > 2) return 0;
+  if (w->kfd == -2) return heff_ring_inflight > 0;
+  size_t at = heff_evq_at(w->kfd, w->kway);
+  return at < heff_capevq_owner && heff_evq_owner[at] == w && heff_ring_armed[at] == HEFF_RING_OP;
+}
+
+HEFF_FN void heff_ring_free_slot(HeffWait *w) {
+  size_t at = heff_evq_at(w->kfd, w->kway);
   if (at < heff_capevq_owner && heff_evq_owner[at] == w) {
     heff_evq_owner[at] = NULL;
     heff_ring_armed[at] = 0;
   }
 }
-#endif
 
-// (epoll: the descriptor's ways, both, as the waits in it say -- the
-// other way's kept as it is.  Its registration may be gone, the
-// descriptor closed meanwhile, or there, one of the same number's:
-// either told again, where a wait is to be added; one taken out of a
-// descriptor that is gone is not added back)
-HEFF_FN int heff_evq_tell(int fd, short way, int on) {
-#ifdef HEFF_URING
-  if (heff_ring_on) return heff_ring_tell(fd, way, on);
-#endif
-  int other = heff_evq_whose(fd, way == 1 ? 2 : 1) != NULL;
-  uint32_t mask = 0;
-  if (on) mask |= way == 1 ? EPOLLIN : EPOLLOUT;
-  if (other) mask |= way == 1 ? EPOLLOUT : EPOLLIN;
-  struct epoll_event ev;
-  memset(&ev, 0, sizeof ev);
-  ev.events = mask;
-  ev.data.u64 = (uint64_t)fd;
-  if (!mask) {
-    (void)epoll_ctl(heff_evq, EPOLL_CTL_DEL, fd, &ev);
-    return 1;
+// (an operation done: its wait stepped with its result, or, done
+// meanwhile, ended, or, let go of, let go of now)
+HEFF_FN void heff_ring_op_done(HeffWait *w, int32_t res) {
+  int was = w->kstate;
+  heff_ring_inflight--;
+  w->kstate = HEFF_Q_OUT;
+  w->ring_res = res;
+  w->ring_got = 1;
+  if (was == HEFF_Q_LEFT) {
+    w->cancel(w);
+    return;
   }
-  int op = on && !other ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
-  if (epoll_ctl(heff_evq, op, fd, &ev) == 0) return 1;
-  if (op == EPOLL_CTL_ADD && errno == EEXIST) return epoll_ctl(heff_evq, EPOLL_CTL_MOD, fd, &ev) == 0;
-  if (op == EPOLL_CTL_MOD && errno == ENOENT && on) return epoll_ctl(heff_evq, EPOLL_CTL_ADD, fd, &ev) == 0;
-  return 0;
-}
-#endif
-
-// (the wait polled by the turn, not the queue: counted so)
-static inline void heff_evq_polled(HeffWait *w) {
-  w->kway = 3;
-  heff_npolled++;
+  heff_ring_free_slot(w);
+  if (was == HEFF_Q_ENDING) heff_wait_ready_put(w);
+  else heff_wait_ready(w);
 }
 
-// (the wait's descriptor and way in the queue: where it has one, and
-// another wait of the thread has not, and the queue takes it; else
-// polled)
-// (room at `heff_evq_owner` for the slot `at`)
-HEFF_FN void heff_evq_room(size_t at) {
-  if (at >= heff_capevq_owner) {
-    size_t cap = heff_capevq_owner ? heff_capevq_owner : 512;
-    while (cap <= at) cap *= 2;
-    HeffWait **m = heff_alloc(cap * sizeof *m);
-    if (heff_capevq_owner) memcpy(m, heff_evq_owner, heff_capevq_owner * sizeof *m);
-    memset(m + heff_capevq_owner, 0, (cap - heff_capevq_owner) * sizeof *m);
-    free(heff_evq_owner);
-    heff_evq_owner = m;
-#ifdef HEFF_URING
-    if (heff_ring_on) {
-      uint64_t *a = heff_alloc(cap * sizeof *a);
-      if (heff_capevq_owner) memcpy(a, heff_ring_armed, heff_capevq_owner * sizeof *a);
-      memset(a + heff_capevq_owner, 0, (cap - heff_capevq_owner) * sizeof *a);
-      free(heff_ring_armed);
-      heff_ring_armed = a;
+HEFF_FN void heff_ring_ready(void) {
+  heff_ring_collect();
+  for (size_t i = 0; i < heff_ring_ngot; i++) {
+    uint64_t ud = heff_ring_got[i].ud;
+    if (ud == HEFF_RING_NONE) continue;
+    if (ud & HEFF_RING_OP) {
+      heff_ring_op_done((HeffWait *)(uintptr_t)(ud & ~HEFF_RING_OP), heff_ring_got[i].res);
+      continue;
     }
-#endif
-    heff_capevq_owner = cap;
+    // (a poll taken out, or told again since, is another's token)
+    size_t at = (uint32_t)ud;
+    if (at >= heff_capevq_owner || heff_ring_armed[at] != ud) continue;
+    heff_ring_armed[at] = 0;
+    heff_evq_fire((int)(at / 2), (short)(at % 2 + 1));
+  }
+  heff_ring_ngot = 0;
+}
+
+HEFF_FN void heff_ring_drain(void) {
+  heff_ring_enter(0);
+  while (heff_ring_inflight) {
+    heff_ring_enter(-1);
+    heff_ring_ready();
   }
 }
 
-// (whether the wait has an operation of the ring's that is the kernel's:
-// one its step began, as it waits on its slot)
-static inline int heff_evq_op(HeffWait *w) {
-#ifdef HEFF_URING
-  if (heff_ring_on && w->kway >= 4 && w->kway <= 5) {
-    // (one of a path's, in no slot: -2)
-    if (w->kfd == -2) return heff_ring_inflight > 0;
-    size_t at = (size_t)w->kfd * 2 + (size_t)(w->kway - 4);
-    return at < heff_capevq_owner && heff_evq_owner[at] == w && heff_ring_armed[at] == HEFF_RING_OP;
-  }
-#else
-  (void)w;
-#endif
-  return 0;
-}
-
-HEFF_FN void heff_evq_add(HeffWait *w) {
-  if (heff_evq_op(w)) return;
-  w->kway = 0;
-  w->kfd = w->fd;
-  if (w->fd < 0 || w->done) return;
-  short way = w->events == POLLIN ? 1 : w->events == POLLOUT ? 2 : 0;
-  if (!way || !heff_evq_made) {
-    heff_evq_polled(w);
-    return;
-  }
-#ifdef HEFF_URING
-  if (heff_ring_on && w->loose) {
-    heff_evq_polled(w);
-    return;
-  }
-#endif
-  size_t at = (size_t)w->fd * 2 + (size_t)(way - 1);
-  heff_evq_room(at);
-  if (heff_evq_owner[at] || !heff_evq_tell(w->fd, way, 1)) {
-    heff_evq_polled(w);
-    return;
-  }
-  heff_evq_owner[at] = w;
-  w->kway = way;
-}
-
-// (the wait's descriptor taken out of the queue, where it is there --
-// closed meanwhile, the kernel took it out then)
-HEFF_FN void heff_evq_delete(HeffWait *w) {
-#ifdef HEFF_URING
-  // (an operation of the ring's: taken back, where it is not being, and
-  // its wait let go of only as it comes back)
-  if (heff_ring_on && w->kway >= 4 && w->kway <= 7) {
-    if (w->kway <= 5) heff_ring_op_cancel(w);
-    heff_ring_op_slot_free(w, (short)((w->kway - 4) % 2 + 1));
-    w->kway = 8;
-    return;
-  }
-#endif
-  short way = w->kway;
-  w->kway = 0;
-  if (way == 3) heff_npolled--;
-  if (way != 1 && way != 2) return;
-  size_t at = (size_t)w->kfd * 2 + (size_t)(way - 1);
-  if (at < heff_capevq_owner && heff_evq_owner[at] == w) heff_evq_owner[at] = NULL;
-  heff_evq_tell(w->kfd, way, 0);
-}
-
-// (the wait's way, after a step: where it waits on another descriptor,
-// or the other way, or is done, so in the queue)
-HEFF_FN void heff_evq_again(HeffWait *w) {
-  if (heff_evq_op(w)) return;
-  short way = w->events == POLLIN ? 1 : w->events == POLLOUT ? 2 : 0;
-  if (w->done || w->fd != w->kfd || (w->kway != 3 && way != w->kway)) {
-    heff_evq_delete(w);
-    heff_evq_add(w);
-  }
-#ifdef HEFF_URING
-  // (a ring's poll, spent as it fired: told again)
-  else if (heff_ring_on && (w->kway == 1 || w->kway == 2)) {
-    size_t at = (size_t)w->kfd * 2 + (size_t)(w->kway - 1);
-    if (!heff_ring_armed[at]) heff_ring_tell(w->kfd, w->kway, 1);
-  }
-#endif
-}
-
-// (the queue made, with the thread's first group, as its pipe is: where
-// it cannot be, its waits polled)
-HEFF_FN void heff_evq_open(void) {
-  if (heff_evq_made) return;
-#ifdef HEFF_KQUEUE
-  heff_evq = kqueue();
-  if (heff_evq < 0) return;
-  fcntl(heff_evq, F_SETFD, FD_CLOEXEC);
-#else
-#ifdef HEFF_URING
-  heff_evq = heff_ring_open();
-  if (heff_evq >= 0) {
-    heff_ring_on = heff_evq_made = 1;
-    heff_rings_keep(heff_evq, 1);
-    return;
-  }
-#endif
-  heff_evq = epoll_create1(EPOLL_CLOEXEC);
-  if (heff_evq < 0) return;
-#endif
-  heff_evq_made = 1;
-}
-
-// (the queue let go of, with the thread's last group: none of its
-// waits pending)
-HEFF_FN void heff_evq_close(void) {
-  if (!heff_evq_made) return;
-#ifdef HEFF_URING
-  if (heff_ring_on) {
-    heff_rings_keep(heff_evq, 0);
-    heff_ring_close();
-  }
-#endif
-  close(heff_evq);
-  heff_evq_made = 0;
-  free(heff_evq_owner);
-  heff_evq_owner = NULL;
-  heff_capevq_owner = 0;
-}
-#endif
-
-// | Operations a provider's wait may have the reactor's ring do, where
-// | it has one (Linux's io_uring): a socket's `recv`, `send` and
-// | `accept`, a file's `read` and `write` at its position, and a path
-// | opened, looked at, renamed, a file closed.
-enum { HEFF_OP_RECV, HEFF_OP_SEND, HEFF_OP_ACCEPT, HEFF_OP_READ, HEFF_OP_WRITE,
-       HEFF_OP_OPEN, HEFF_OP_CLOSE, HEFF_OP_STATX, HEFF_OP_RENAME };
-
-#ifdef HEFF_URING
 static const uint8_t heff_ops_ring[] = { IORING_OP_RECV, IORING_OP_SEND, IORING_OP_ACCEPT, IORING_OP_READ,
                                          IORING_OP_WRITE, IORING_OP_OPENAT, IORING_OP_CLOSE, IORING_OP_STATX,
                                          IORING_OP_RENAMEAT };
-#endif
 
 // | Whether the operation `op` is the ring's to do here: in a group, the
 // | thread's reactor a ring that has it.
 HEFF_FN int heff_ring_can(int op) {
-#ifdef HEFF_URING
   if (!heff_group || !heff_ring_on || op < 0 || op > HEFF_OP_RENAME) return 0;
   int o = heff_ops_ring[op];
   return (heff_ring.ops[o / 64] >> (o % 64)) & 1;
-#else
-  (void)op;
-  return 0;
-#endif
 }
 
 // | The wait `w`'s operation `op` begun by the ring, on its `fd` -- of a
@@ -8178,7 +8161,6 @@ HEFF_FN int heff_ring_can(int op) {
 // | of let go of, only after it.
 HEFF_FN int heff_ring_op(HeffWait *w, int op, int fd, const void *addr, uint64_t len, uint64_t off, uint32_t flags,
                          const void *addr2) {
-#ifdef HEFF_URING
   // (in a group, or a wait pending in one, stepped by the reactor)
   if (!heff_ring_on || op < 0 || op > HEFF_OP_RENAME || !(heff_group || w->linked)) return 0;
   if (!((heff_ring.ops[heff_ops_ring[op] / 64] >> (heff_ops_ring[op] % 64)) & 1)) return 0;
@@ -8189,11 +8171,11 @@ HEFF_FN int heff_ring_op(HeffWait *w, int op, int fd, const void *addr, uint64_t
     size_t at = (size_t)fd * 2 + (size_t)(way - 1);
     heff_evq_room(at);
     if (heff_evq_owner[at] && heff_evq_owner[at] != w) return 0;
-    if (heff_evq_owner[at] == w && heff_ring_armed[at]) heff_evq_tell(fd, way, 0);
+    if (heff_evq_owner[at] == w && heff_ring_armed[at]) heff_ring_tell(fd, way, 0);
     heff_evq_owner[at] = w;
     heff_ring_armed[at] = HEFF_RING_OP;
   }
-  if (w->linked && w->kway == 3) heff_npolled--;
+  if (w->linked && w->kstate == HEFF_Q_POLLED) heff_npolled--;
   struct io_uring_sqe *e = heff_ring_sqe();
   e->opcode = heff_ops_ring[op];
   e->fd = op == HEFF_OP_OPEN || op == HEFF_OP_STATX || op == HEFF_OP_RENAME ? AT_FDCWD : fd;
@@ -8210,14 +8192,23 @@ HEFF_FN int heff_ring_op(HeffWait *w, int op, int fd, const void *addr, uint64_t
   heff_ring_push();
   heff_ring_inflight++;
   w->kfd = slot ? fd : -2;
-  w->kway = slot ? (short)(3 + way) : 4;
+  w->kway = slot ? way : 1;
+  w->kstate = HEFF_Q_OP;
   w->ring_got = 0;
   return 1;
+}
 #else
+HEFF_FN int heff_ring_can(int op) {
+  (void)op;
+  return 0;
+}
+
+HEFF_FN int heff_ring_op(HeffWait *w, int op, int fd, const void *addr, uint64_t len, uint64_t off, uint32_t flags,
+                         const void *addr2) {
   (void)w; (void)op; (void)fd; (void)addr; (void)len; (void)off; (void)flags; (void)addr2;
   return 0;
-#endif
 }
+#endif
 
 // | Whether the wait's operation of the ring's has come back, not yet
 // | looked at: its result at `*res` (as the system call's, or -errno),
@@ -8228,6 +8219,138 @@ HEFF_FN int heff_ring_took(HeffWait *w, int32_t *res) {
   *res = w->ring_res;
   return 1;
 }
+
+#ifndef _WIN32
+static const HeffQueue heff_queues[] = {
+#ifdef HEFF_KQUEUE
+  { .open = heff_kqueue_open, .tell = heff_kqueue_tell, .ready = heff_kqueue_ready },
+#endif
+#ifdef HEFF_URING
+  { .open = heff_ring_open, .close = heff_ring_close, .tell = heff_ring_tell, .ready = heff_ring_ready,
+    .give = heff_ring_give, .drain = heff_ring_drain, .room = heff_ring_room, .again = heff_ring_again,
+    .has = heff_ring_has, .take_back = heff_ring_op_cancel, .free_slot = heff_ring_free_slot },
+#endif
+#ifdef HEFF_EPOLL
+  { .open = heff_epoll_open, .tell = heff_epoll_tell, .ready = heff_epoll_ready },
+#endif
+  { .open = NULL },
+};
+
+HEFF_FN void heff_evq_open(void) {
+  if (heff_queue) return;
+  for (const HeffQueue *q = heff_queues; q->open; q++) {
+    int fd = q->open();
+    if (fd < 0) continue;
+    heff_evq = fd;
+    heff_queue = q;
+    return;
+  }
+}
+
+HEFF_FN void heff_evq_close(void) {
+  if (!heff_queue) return;
+  if (heff_queue->close) heff_queue->close();
+  close(heff_evq);
+  heff_queue = NULL;
+  free(heff_evq_owner);
+  heff_evq_owner = NULL;
+  heff_capevq_owner = 0;
+}
+
+static inline int heff_evq_keeps_files(void) { return heff_queue && heff_queue->give; }
+
+static inline void heff_evq_give(void) {
+  if (heff_queue && heff_queue->give) heff_queue->give();
+}
+
+static inline void heff_evq_drain(void) {
+  if (heff_queue && heff_queue->drain) heff_queue->drain();
+}
+
+static inline int heff_evq_has(HeffWait *w) { return heff_queue && heff_queue->has && heff_queue->has(w); }
+
+static inline short heff_wait_way(HeffWait *w) { return w->events == POLLIN ? 1 : w->events == POLLOUT ? 2 : 0; }
+
+HEFF_FN void heff_evq_add(HeffWait *w) {
+  if (heff_evq_has(w)) return;
+  w->kstate = HEFF_Q_OUT;
+  w->kfd = w->fd;
+  if (w->fd < 0 || w->done) return;
+  short way = heff_wait_way(w);
+  if (way && heff_queue && !(w->loose && heff_evq_keeps_files())) {
+    size_t at = heff_evq_at(w->fd, way);
+    heff_evq_room(at);
+    if (!heff_evq_owner[at] && heff_queue->tell(w->fd, way, 1)) {
+      heff_evq_owner[at] = w;
+      w->kway = way;
+      w->kstate = HEFF_Q_IN;
+      return;
+    }
+  }
+  w->kstate = HEFF_Q_POLLED;
+  heff_npolled++;
+}
+
+// (an operation of the queue's own: its wait let go of only as it comes
+// back)
+HEFF_FN void heff_evq_delete(HeffWait *w) {
+  int was = w->kstate;
+  w->kstate = HEFF_Q_OUT;
+  if (was == HEFF_Q_OP || was == HEFF_Q_ENDING) {
+    if (was == HEFF_Q_OP) heff_queue->take_back(w);
+    heff_queue->free_slot(w);
+    w->kstate = HEFF_Q_LEFT;
+  } else if (was == HEFF_Q_POLLED) heff_npolled--;
+  else if (was == HEFF_Q_IN) {
+    size_t at = heff_evq_at(w->kfd, w->kway);
+    if (at < heff_capevq_owner && heff_evq_owner[at] == w) heff_evq_owner[at] = NULL;
+    heff_queue->tell(w->kfd, w->kway, 0);
+  }
+}
+
+// (after a step: where the wait waits on another descriptor, or the other
+// way, or is done, so in the queue)
+HEFF_FN void heff_evq_again(HeffWait *w) {
+  if (heff_evq_has(w)) return;
+  int as_it_was = w->kstate == HEFF_Q_POLLED || (w->kstate == HEFF_Q_IN && w->kway == heff_wait_way(w));
+  if (w->done || w->fd != w->kfd || !as_it_was) {
+    heff_evq_delete(w);
+    heff_evq_add(w);
+  } else if (w->kstate == HEFF_Q_IN && heff_queue->again) heff_queue->again(w);
+}
+
+// (a wait done: whether it is not to be answered yet, its operation the
+// kernel's -- taken back, where it is not being)
+static inline int heff_evq_ending(HeffWait *w) {
+  if (w->kstate == HEFF_Q_OP) {
+    heff_queue->take_back(w);
+    w->kstate = HEFF_Q_ENDING;
+  }
+  return w->kstate == HEFF_Q_ENDING || w->kstate == HEFF_Q_LEFT;
+}
+#else
+static inline int heff_mark_on(int fd) {
+  (void)fd;
+  return 0;
+}
+
+static inline void heff_mark_off(int fd) { (void)fd; }
+
+static inline void heff_evq_add(HeffWait *w) { w->kstate = HEFF_Q_OUT; }
+
+static inline void heff_evq_delete(HeffWait *w) { (void)w; }
+
+static inline int heff_evq_ending(HeffWait *w) {
+  (void)w;
+  return 0;
+}
+
+static inline int heff_evq_keeps_files(void) { return 0; }
+
+static inline void heff_evq_give(void) {}
+
+static inline void heff_evq_drain(void) {}
+#endif
 
 // (the group open of that number, or NULL)
 HEFF_FN HeffGroup *heff_group_of(int64_t g) {
@@ -8301,7 +8424,6 @@ HEFF_FN void heff_heap_remove(HeffWait *w) {
   heff_heap_fix(i);
 }
 
-// (the wait done: where it is pending, among those the turn wakes, once)
 // (the wait, done, among those the turn wakes, where it is pending)
 HEFF_FN void heff_wait_ready_put(HeffWait *w) {
   if (!w->linked || w->readyat) return;
@@ -8323,14 +8445,7 @@ HEFF_FN void heff_wait_ready_put(HeffWait *w) {
 HEFF_FN void heff_wait_finish(HeffWait *w) {
   if (w->done) return;
   w->done = 1;
-#ifdef HEFF_URING
-  if (w->linked && (w->kway == 4 || w->kway == 5)) {
-    heff_ring_op_cancel(w);
-    w->kway += 2;
-    return;
-  }
-  if (w->linked && w->kway >= 6 && w->kway <= 8) return;
-#endif
+  if (w->linked && heff_evq_ending(w)) return;
   heff_wait_ready_put(w);
 }
 
@@ -8355,14 +8470,10 @@ HEFF_FN void heff_wait_link(HeffWait *w) {
   w->seq = ++heff_wait_seq;
   w->heapat = w->readyat = 0;
   if (w->until) heff_heap_add(w);
-#ifndef _WIN32
   // (marked first, then the count read: a thread closing its descriptor
   // sees the mark, or this the close counted)
   w->marked = heff_mark_on(w->fd) ? w->fd : -1;
-#endif
-#ifdef HEFF_EVQ
   heff_evq_add(w);
-#endif
   w->epoch = __atomic_load_n(&heff_closed_epoch, __ATOMIC_SEQ_CST);
   heff_group_pending(w->group, 1);
 }
@@ -8376,12 +8487,8 @@ HEFF_FN void heff_wait_unlink(HeffWait *w) {
   w->linked = 0;
   heff_heap_remove(w);
   heff_ready_remove(w);
-#ifndef _WIN32
   heff_mark_off(w->marked);
-#endif
-#ifdef HEFF_EVQ
   heff_evq_delete(w);
-#endif
   if (w->custody) heff_wait_uncustodied(w);
   heff_group_pending(w->group, -1);
 }
@@ -8396,9 +8503,7 @@ static inline void heff_wait_closed(HeffWait *w) {
   int cut = __atomic_load_n(&w->cut, __ATOMIC_ACQUIRE);
   w->err = cut ? cut : EBADF;
   heff_wait_finish(w);
-#ifdef HEFF_URING
-  if (heff_ring_on && (w->kway == 1 || w->kway == 2)) heff_evq_delete(w);
-#endif
+  if (heff_evq_keeps_files() && w->kstate == HEFF_Q_IN) heff_evq_delete(w);
 }
 
 // (this thread's waits on `fd` begun before the count `before`: done,
@@ -8411,7 +8516,6 @@ HEFF_FN int heff_fd_waits_found_closed(int fd, int64_t before) {
   if (fd >= 0 && heff_mark && (size_t)fd < (size_t)HEFF_MARK_CHUNK * HEFF_MARK_CHUNKS) {
     int32_t on = (size_t)fd < heff_capmarks_mine ? heff_marks_mine[fd] : 0;
     if (on == 0) return 0;
-#ifdef HEFF_EVQ
     int32_t found = 0;
     for (size_t way = 0; way < 2; way++) {
       HeffWait *w = heff_evq_whose(fd, (short)(way + 1));
@@ -8423,7 +8527,6 @@ HEFF_FN int heff_fd_waits_found_closed(int fd, int64_t before) {
       }
     }
     if (found == on) return some;
-#endif
   }
 #endif
   for (HeffWait *w = heff_waits_first; w; w = w->next)
@@ -8518,9 +8621,7 @@ HEFF_FN void heff_waits_cut_taken(void) {
 // (and, in a ring, the polls taken out given to the kernel at once)
 HEFF_FN int heff_fd_waits_closed(int fd, int64_t before) {
   int some = heff_fd_waits_found_closed(fd, before);
-#ifdef HEFF_URING
-  if (some && heff_ring_on) heff_ring_enter(0);
-#endif
+  if (some) heff_evq_give();
   return some;
 }
 
@@ -8760,9 +8861,7 @@ HEFF_FN void heff_waker_add(int64_t g) {
     for (int i = 0; i < 2; i++)
       fcntl(heff_wake_fds[i], F_SETFL, fcntl(heff_wake_fds[i], F_GETFL) | O_NONBLOCK);
     heff_wake_made = 1;
-#ifdef HEFF_EVQ
     heff_evq_open();
-#endif
   }
   pthread_mutex_lock(&heff_wakers_mu);
   if (heff_nwakers == heff_capwakers) {
@@ -8816,9 +8915,7 @@ HEFF_FN void heff_waker_remove(int64_t g) {
     free(heff_ready);
     heff_dues = heff_ready = NULL;
     heff_ndues = heff_capdues = heff_nready = heff_capready = 0;
-#ifdef HEFF_EVQ
     heff_evq_close();
-#endif
   }
   pthread_mutex_unlock(&heff_wakers_mu);
 #else
@@ -8983,96 +9080,19 @@ HEFF_FN void heff_polled_room(size_t n) {
   heff_cappolled = cap;
 }
 
-// (whether the wait's descriptor is polled by the turn: where there is
-// no event queue, every pending one's; else those it was not given)
-static inline int heff_wait_polled(HeffWait *w) {
-#ifdef HEFF_EVQ
-  return !w->done && w->fd >= 0 && w->kway == 3;
-#else
-  return !w->done && w->fd >= 0;
-#endif
-}
+static inline int heff_wait_polled(HeffWait *w) { return !w->done && w->fd >= 0 && w->kstate == HEFF_Q_POLLED; }
 
 // (the wait stepped, its descriptor ready: done, or waiting again, maybe
 // on another)
-static inline void heff_wait_ready(HeffWait *w) {
+HEFF_FN void heff_wait_ready(HeffWait *w) {
   if (!w->done && w->step(w) == HEFF_STEP_DONE) heff_wait_finish(w);
   if (w->fd != w->marked) {
     // (a step on to another descriptor: its reactor marked so)
     heff_mark_off(w->marked);
     w->marked = heff_mark_on(w->fd) ? w->fd : -1;
   }
-#ifdef HEFF_EVQ
   heff_evq_again(w);
-#endif
 }
-
-#ifdef HEFF_EVQ
-// (an event of the queue's, `fd` ready `way`: its wait stepped -- not
-// one whose way an earlier step of this read took out)
-static inline void heff_evq_fire(int fd, short way) {
-  HeffWait *w = heff_evq_whose(fd, way);
-  if (w && w->kway == way && w->kfd == fd) heff_wait_ready(w);
-}
-
-// (the queue's ready read, not waiting, and each ready wait stepped)
-HEFF_FN void heff_evq_ready(void) {
-  for (;;) {
-#ifdef HEFF_KQUEUE
-    struct kevent got[256];
-    struct timespec zero = { 0, 0 };
-    int r = kevent(heff_evq, NULL, 0, got, 256, &zero);
-    if (r <= 0) break;
-    for (int i = 0; i < r; i++) heff_evq_fire((int)got[i].ident, got[i].filter == EVFILT_READ ? 1 : 2);
-#else
-#ifdef HEFF_URING
-    if (heff_ring_on) {
-      // (each poll that fired, not one taken out or told again since;
-      // and each operation done: its wait stepped with its result, or,
-      // done meanwhile, ended, or, let go of, let go of now)
-      heff_ring_collect();
-      for (size_t i = 0; i < heff_ring_ngot; i++) {
-        uint64_t ud = heff_ring_got[i].ud;
-        if (ud == HEFF_RING_NONE) continue;
-        if (ud & HEFF_RING_OP) {
-          HeffWait *w = (HeffWait *)(uintptr_t)(ud & ~HEFF_RING_OP);
-          short was = w->kway;
-          heff_ring_inflight--;
-          w->kway = 0;
-          w->ring_res = heff_ring_got[i].res;
-          w->ring_got = 1;
-          if (was == 8) w->cancel(w);
-          else {
-            heff_ring_op_slot_free(w, (short)((was - 4) % 2 + 1));
-            if (was >= 6) heff_wait_ready_put(w);
-            else heff_wait_ready(w);
-          }
-          continue;
-        }
-        size_t at = (uint32_t)ud;
-        if (at >= heff_capevq_owner || heff_ring_armed[at] != ud) continue;
-        heff_ring_armed[at] = 0;
-        heff_evq_fire((int)(at / 2), (short)(at % 2 + 1));
-      }
-      heff_ring_ngot = 0;
-      break;
-    }
-#endif
-    struct epoll_event got[256];
-    int r = epoll_wait(heff_evq, got, 256, 0);
-    if (r <= 0) break;
-    for (int i = 0; i < r; i++) {
-      int fd = (int)got[i].data.u64;
-      uint32_t e = got[i].events;
-      // (a hang-up or an error is for both ways, as poll has it)
-      if (e & (EPOLLIN | EPOLLHUP | EPOLLERR)) heff_evq_fire(fd, 1);
-      if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) heff_evq_fire(fd, 2);
-    }
-#endif
-    if (r < 256) break;
-  }
-}
-#endif
 
 HEFF_FN void heff_jobs_collect(void);
 HEFF_FN void heff_jobs_end(void);
@@ -9086,22 +9106,15 @@ HEFF_FN void heff_reactor_turn(int wait) {
   if (heff_reactor_closed_elsewhere()) ms = 0;
   heff_waits_cut_taken();
   ms = heff_turn_ms(ms);
-  // (the waits polled here: where there is an event queue, those counted
-  // alone, none mostly, so the pending not looked at)
-#ifdef HEFF_EVQ
+  // (the waits polled here are counted, none mostly: the pending are not
+  // looked at for them)
   if (heff_npolled)
-#endif
     for (HeffWait *w = heff_waits_first; w; w = w->next)
       if (heff_wait_polled(w)) n++;
   size_t mine = n;
-  int ring = 0;
-#ifdef HEFF_URING
-  ring = heff_ring_on;
-#endif
   int piped = heff_wake_made;
-#ifdef HEFF_EVQ
-  if (heff_evq_made) n++;
-#endif
+  const HeffQueue *queue = heff_queue;
+  if (queue) n++;
   if (piped) n++;
   for (HeffSource *s = heff_sources; s; s = s->next) {
     int t = -1;
@@ -9119,17 +9132,13 @@ HEFF_FN void heff_reactor_turn(int wait) {
         heff_polled_waits[n] = w;
         n++;
       }
-#ifdef HEFF_EVQ
-  // (the event queue as it is now: a step below may make it)
   size_t q = n;
-  int q_polled = heff_evq_made;
-  if (q_polled) {
+  if (queue) {
     heff_polled[n].fd = heff_evq;
     heff_polled[n].events = POLLIN;
     heff_polled[n].revents = 0;
     n++;
   }
-#endif
   size_t wake = n;
   if (piped) {
     heff_polled[n].fd = heff_wake_fds[0];
@@ -9146,19 +9155,13 @@ HEFF_FN void heff_reactor_turn(int wait) {
     if (t >= 0 && (ms < 0 || t < ms)) ms = t;
   }
   if (n == 0 && ms < 0) heff_fail("the reactor waits, with nothing to wait for");
-#ifdef HEFF_URING
-  // (what the ring was told given to the kernel, then the ring polled
-  // with the others, its completions there where it is ready)
-  if (ring) heff_ring_enter(0);
-#endif
+  heff_evq_give();
   int r = poll(heff_polled, (nfds_t)n, ms);
   if (r < 0 && errno != EINTR) heff_fail("the reactor's poll failed");
   if (r < 0) for (size_t i = 0; i < n; i++) heff_polled[i].revents = 0;
   for (size_t i = 0; i < mine; i++)
     if (heff_polled[i].revents) heff_wait_ready(heff_polled_waits[i]);
-#ifdef HEFF_EVQ
-  if (q_polled && (ring || heff_polled[q].revents)) heff_evq_ready();
-#endif
+  if (queue && (queue->give || heff_polled[q].revents)) queue->ready();
   if (piped && heff_polled[wake].revents) {
     // (a group woken, by a 0; a job come back, by a 1, which wakes none)
     char b[64];
@@ -9226,19 +9229,6 @@ HEFF_FN int64_t heff_reactor_pending(int64_t g) {
 
 HEFF_FN void heff_giving_closed(int64_t g);
 
-#ifdef HEFF_URING
-// (every operation of the ring's come back -- each wait's let go of, as
-// none is pending -- so that the ring is let go of with nothing of the
-// program's the kernel's)
-HEFF_FN void heff_ring_drain(void) {
-  heff_ring_enter(0);
-  while (heff_ring_inflight) {
-    heff_ring_enter(-1);
-    heff_evq_ready();
-  }
-}
-#endif
-
 // | Group `g` closed: what is pending in it let go of, undone, and what
 // | of it is finished and not asked for.
 HEFF_FN void heff_reactor_close(int64_t g) {
@@ -9250,30 +9240,24 @@ HEFF_FN void heff_reactor_close(int64_t g) {
     if (in && in->root != g) continue;
     heff_wait_unlink(w);
     V f = w->f, k = w->k;
-    // (one whose operation the ring has, let go of as it comes back)
-    if (w->kway != 8) w->cancel(w);
+    // (one whose operation the kernel has, let go of as it comes back)
+    if (w->kstate != HEFF_Q_LEFT) w->cancel(w);
     heff_drop(f);
     heff_drop(k);
   }
-#ifdef HEFF_URING
-  // (the polls and operations taken out given to the kernel now: it
-  // lets go of the descriptors closed as they are; with the thread's
-  // last group, every operation come back first)
-  if (heff_ring_on) {
-    int rest = 0;
-    for (size_t i = 0; i < heff_ngroups; i++)
-      if (heff_groups_open[i].id != g && heff_groups_open[i].root != g) rest = 1;
-    if (rest) heff_ring_enter(0);
-    else heff_ring_drain();
-  }
-#endif
-#ifndef _WIN32
-  // (with the thread's last group, every job given up come back first)
-  int others = 0;
+  int last = 1;
   for (size_t i = 0; i < heff_ngroups; i++)
-    if (heff_groups_open[i].id != g && heff_groups_open[i].root != g) others = 1;
-  if (!others) heff_jobs_end();
+    if (heff_groups_open[i].id != g && heff_groups_open[i].root != g) last = 0;
+  // (the waits taken out given to the kernel now, which lets go of the
+  // descriptors closed as they are; with the thread's last group, every
+  // operation and every job given up come back first)
+  if (!last) heff_evq_give();
+  else {
+    heff_evq_drain();
+#ifndef _WIN32
+    heff_jobs_end();
 #endif
+  }
   size_t kept = 0;
   for (size_t i = 0; i < heff_nfinished; i++) {
     if (heff_finished[i].group == g) heff_drop(heff_finished[i].v);
