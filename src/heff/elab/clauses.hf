@@ -1249,10 +1249,8 @@ tagsAt r used bound sp vars rows c col = do
 -- but where the last takes what is left; a size a name, one an earlier
 -- segment binds (read in the test too) or one in scope.  Offsets and
 -- sizes are in bits.  A binary that is `Bits` (`Presyntax.isBitsBinary`)
--- is read as bits (`bitsLength`, `bitsIntAt`, `bitsSlice`), and so is
--- one that is `Bytes` whose segments are not each whole bytes, made bits
--- first (`bitsOfBytes`); one that is, as bytes (`bytesLength`,
--- `bytesIntAt`, `bytesSlice`).
+-- is read as bits (`bitsLength`, `bitsIntAt`, `bitsSlice`), one that is
+-- `Bytes` as bytes (`bytesLength`, `bytesIntAt`, `bytesSlice`).
 
 -- (the primitive or definition `p` applied)
 callOf : String
@@ -1313,7 +1311,6 @@ offC o sp = List.foldl (\acc t -> callC "intAdd" [acc, t] sp) (intC o.bits sp) o
 offVar : String -> Params.Span -> Off
 offVar x sp = { bits = 0, terms = [varC x sp] }
 
--- (in bytes: every offset is of whole bytes)
 offBytesC : Off -> Params.Span -> Presyntax.Checkable
 offBytesC o sp =
   if List.null o.terms then intC (o.bits / 8) sp
@@ -1374,7 +1371,7 @@ binWholeBytes segs =
     segs
 
 -- | what the test of a column's binary knows: the name of the value read
--- | (the column's, or it made bits), whether it is read as bits, the
+-- | (the column's), whether it is read as bits, the
 -- | name of its length in bits, the names some segment's size is, and
 -- | the names in use (none it makes is one of them)
 type BinCtx =
@@ -1562,6 +1559,67 @@ stringOf : Presyntax.Pat -> Maybe String
 stringOf (At (PatString str) _) = Just str
 stringOf _ = Nothing
 
+bytesBetween : BinCtx -> Off -> Off -> Presyntax.Inferable
+bytesBetween k from to =
+  callOf "bytesSlice" [varC k.v k.span, offBytesC from k.span, offBytesC to k.span] k.span
+
+bytesShifted : BinCtx -> Int -> Off -> Off -> Presyntax.Inferable
+bytesShifted k shift off w =
+  callOf
+    "bitsBytes"
+    [ callC
+      "bitsSlice"
+      [ callC
+        "bitsOfBytes"
+        [ Presyntax.chkOf
+          (bytesBetween
+             k
+             (offAdd off (offOf (0 - shift)))
+             (offAdd (offAdd off w) (offOf (8 - shift))))
+        ]
+        k.span
+      , intC shift k.span
+      , offC w k.span
+      ]
+      k.span
+    ]
+    k.span
+
+bytesRead : BinCtx -> Off -> Off -> Presyntax.Inferable
+bytesRead k off w =
+  if off.bits % 8 == 0 then bytesBetween k off (offAdd off w)
+  else bytesShifted k (off.bits % 8) off w
+
+stringTest : BinCtx -> Off -> Off -> String -> Presyntax.Checkable -> Presyntax.Checkable
+stringTest k off w str rest =
+  if k.bits
+  then andC
+      (callOf
+         "prelude.bitsHasBytesAt"
+         [varC k.v k.span, offC off k.span, Presyntax.chkOf (At (IBytes str) k.span)]
+         k.span)
+      rest
+      k.span
+  else if off.bits % 8 == 0
+  then andC
+      (callOf
+         "bytesHasAt"
+         [varC k.v k.span, offBytesC off k.span, Presyntax.chkOf (At (IBytes str) k.span)]
+         k.span)
+      rest
+      k.span
+  else fits
+      k
+      off
+      w
+      (andC
+         (callOf
+            "bytesEq"
+            [Presyntax.chkOf (bytesRead k off w), Presyntax.chkOf (At (IBytes str) k.span)]
+            k.span)
+         rest
+         k.span)
+
 -- (bytes' or bits': a string's, those left, or so many)
 partTest : BinTest
          -> BinCtx
@@ -1576,24 +1634,7 @@ partTest : BinTest
          -> Maybe String
          -> Presyntax.Checkable
 partTest t k env i off s rest w SegmentBinary SizeDefault (Just str) =
-  andC
-    (if k.bits
-     then callOf
-         "prelude.bitsHasBytesAt"
-         [ varC k.v k.span
-         , offC off k.span
-         , Presyntax.chkOf (At (IBytes str) k.span)
-         ]
-         k.span
-     else callOf
-         "bytesHasAt"
-         [ varC k.v k.span
-         , offBytesC off k.span
-         , Presyntax.chkOf (At (IBytes str) k.span)
-         ]
-         k.span)
-    (t.go env (i + 1) (offAdd off w) rest)
-    k.span
+  stringTest k off w str (t.go env (i + 1) (offAdd off w) rest)
 -- (the bytes that are left: the last, all of them, whole bytes)
 partTest t k env i off s rest w SegmentBinary SizeDefault Nothing =
   if k.bits
@@ -1772,10 +1813,7 @@ segRead k off w s SegmentBinary size =
         k.span
       ]
       k.span
-  else callOf
-      "bytesSlice"
-      [varC k.v k.span, offBytesC off k.span, offBytesC (offAdd off w) k.span]
-      k.span
+  else bytesRead k off w
 
 -- | the names the segments bind, `ys` theirs, bound around `body`, from
 -- | the `i`th
@@ -1863,19 +1901,8 @@ binChecks rows c bsp =
          "binaries are matched here: one of them must match every other value (a variable, or `_`)")
   else Right MkUnit
 
--- (the match, of the value made bits first where it is so read)
-asBitsC : Bool
-        -> String
-        -> String
-        -> Params.Span
-        -> Presyntax.Checkable
-        -> Presyntax.Checkable
-asBitsC True v x sp body = letC x (callOf "bitsOfBytes" [varC v sp] sp) body sp
-asBitsC False v x sp body = body
-
 -- | (`xs`: the names the first row's segments bind; `ys`: their columns;
--- | `k`: what the test knows; `made`: whether the value is made bits
--- | first, a `Bytes` read as bits)
+-- | `k`: what the test knows)
 binaryWith : CK
            -> List String
            -> List String
@@ -1888,9 +1915,8 @@ binaryWith : CK
            -> List String
            -> List String
            -> BinCtx
-           -> Bool
            -> Either Err Presyntax.Checkable
-binaryWith r used bound sp vars rows c segs bsp xs ys k made = do
+binaryWith r used bound sp vars rows c segs bsp xs ys k = do
   binChecks rows c bsp
   yesB <-
     r.compile
@@ -1912,42 +1938,31 @@ binaryWith r used bound sp vars rows c segs bsp xs ys k made = do
          rows)
   noB <- r.compile used bound sp vars (List.drop 1 rows)
   pure
-      (asBitsC
-         made
-         (varAt vars c)
-         k.v
-         bsp
-         (At
-            (CMatch
-               (At
-                  (IAnn
-                     (binTestOf
-                        k
-                        segs
-                        (if k.bits then Nothing else wholeBin segs ""))
-                     (At (TInf (At (IPrim "builtin.Bool") bsp)) bsp))
-                  bsp)
-               [ Presyntax.alt
-                 (Presyntax.patTag "True" bsp Nil)
-                 ((binBind k).go Nil 0 ys (offOf 0) segs yesB)
-               , Presyntax.alt (Presyntax.patTag "False" bsp Nil) noB
-               ])
-            bsp))
+      (At
+         (CMatch
+            (At
+               (IAnn
+                  (binTestOf k segs (if binWholeBytes segs then wholeBin segs "" else Nothing))
+                  (At (TInf (At (IPrim "builtin.Bool") bsp)) bsp))
+               bsp)
+            [ Presyntax.alt
+              (Presyntax.patTag "True" bsp Nil)
+              ((binBind k).go Nil 0 ys (offOf 0) segs yesB)
+            , Presyntax.alt (Presyntax.patTag "False" bsp Nil) noB
+            ])
+         bsp)
 
--- (`bits`: read as bits; `made`: made bits first)
-binaryRead : CK
-           -> List String
-           -> List String
-           -> Params.Span
-           -> List String
-           -> List Clause
-           -> Int
-           -> List BinSeg
-           -> Params.Span
-           -> Bool
-           -> Bool
-           -> Either Err Presyntax.Checkable
-binaryRead r used bound sp vars rows c segs bsp bits made =
+binaryOf : CK
+         -> List String
+         -> List String
+         -> Params.Span
+         -> List String
+         -> List Clause
+         -> Int
+         -> List BinSeg
+         -> Params.Span
+         -> Either Err Presyntax.Checkable
+binaryOf r used bound sp vars rows c segs bsp =
   binaryWith
     r
     used
@@ -1962,41 +1977,14 @@ binaryRead r used bound sp vars rows c segs bsp bits made =
     (mapWithIndex
        (\i (x : String) -> freshIn used bound (varAt vars c ^ "Segment" ^ debug (i + 1)))
        (List.mapMaybe segName segs))
-    { v =
-        if made then freshIn used bound (varAt vars c ^ "AsBits")
-        else varAt vars c
-    , bits = bits
+    { v = varAt vars c
+    , bits = binIsBits segs
     , len = freshIn used bound (varAt vars c ^ "Bits")
     , sizes = List.mapMaybe sizeName segs
     , used = used
     , bound = bound
     , span = bsp
     }
-    made
-
-binaryOf : CK
-         -> List String
-         -> List String
-         -> Params.Span
-         -> List String
-         -> List Clause
-         -> Int
-         -> List BinSeg
-         -> Params.Span
-         -> Either Err Presyntax.Checkable
-binaryOf r used bound sp vars rows c segs bsp =
-  binaryRead
-    r
-    used
-    bound
-    sp
-    vars
-    rows
-    c
-    segs
-    bsp
-    (binIsBits segs || not (binWholeBytes segs))
-    (not (binIsBits segs) && not (binWholeBytes segs))
 
 compileAt : CK
           -> List String
