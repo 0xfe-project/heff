@@ -1,0 +1,685 @@
+-- Which functions run fully in place (#173; FP², Lorenzen, Leijen and
+-- Swierstra, ICFP 2023), for the C backend: given arguments held only
+-- here, a function that allocates nothing, frees nothing and needs no more
+-- stack however large they are.  Read off the code whose references are
+-- counted (heff.compile.refcount), so that what is said is what the C does;
+-- asked for by `heff explain --in-place`, and nothing is made of it.
+--
+-- It is the greatest set of functions with no way through them that takes
+-- another reference to what it holds or is lent, drops what it holds,
+-- builds but in a cell kept for it, or calls a function not known, a
+-- primitive that may allocate, a function not in place or, but last, one
+-- that may call it back.  Why one is not in place is the first of these,
+-- one that stops it for certain before one that would not if a value were
+-- a word (`certain`): only what the way there does with a value shows that
+-- it is.
+--
+-- Taken as given: an `Int` is a word (arithmetic making one too large is
+-- not counted); an array of numbers keeps them flat; a global's value is
+-- computed already.  Recursion modulo a constructor is the loop
+-- heff.compile.trmc made it, what its last call gives held by the cell it
+-- filled (`fillers`); and a function with a worker giving back a tuple
+-- (heff.compile.tuplereturns) is said to be what its worker is, as a call
+-- taking apart what it gives runs it.
+
+module heff.compile.inplace
+
+import heff.compile.components as Components
+import heff.compile.cycles as Cycles
+import heff.elab.fixed as Fixed
+import heff.compile.ir as IR
+import heff.compile.owned as Owned
+import heff.elab.primitive
+import heff.compile.refcount as RefCount
+import heff.compile.repr as Repr
+import std.ordmap as OrdMap
+import std.set as Set
+import string as String
+
+data Stop
+  = UsedTwice String
+  | LentGivenUp String
+  | Dropped String
+  | FieldDropped String
+  | ReplacedDropped String
+  | FieldShared String
+  | ElementShared
+  | ElementDropped
+  | GlobalShared String
+  | CellFreed String
+  | RecordFreed
+  | BoxFreed String
+  | AllocatesTag String
+  | Allocates String
+  | CallsPrim Prim
+  | CallsUnknown (Maybe String)
+  | CallsNotInPlace String
+  | CallsBack String
+
+data Met = Stops Stop | Calls String Bool
+
+type Verdicts = OrdMap.OrdMap String (Maybe Stop)
+
+type Way =
+  { words : Set.Set String
+  , lent : Set.Set String
+  , fillers : Set.Set String
+  }
+
+data Use
+  = OfWords
+  | Reads (List Int)
+  | ReadsElement
+  | SetsElement
+  | TakesArray
+  | FillsCell
+  | Ends
+  | MayAllocate
+
+wordFixed : Fixed.Fixed -> Bool
+wordFixed w = Fixed.fixedBits w < 64
+
+wordRepr : Repr.Repr -> Bool
+wordRepr RepInt = True
+wordRepr (RepFix w) = wordFixed w
+wordRepr r = False
+
+wordOp : Fixed.FixedOp -> Bool
+wordOp OpShow = False
+wordOp OpFromFloat = False
+wordOp OpToFloat = False
+wordOp op = True
+
+useOf : Prim -> Use
+useOf IntAdd = OfWords
+useOf IntSub = OfWords
+useOf IntMul = OfWords
+useOf IntDiv = OfWords
+useOf IntMod = OfWords
+useOf IntEq = OfWords
+useOf IntLt = OfWords
+useOf IntLe = OfWords
+useOf IntAnd = OfWords
+useOf IntOr = OfWords
+useOf IntXor = OfWords
+useOf IntShl = OfWords
+useOf IntShr = OfWords
+useOf IntHash = OfWords
+useOf TrieSlot = OfWords
+useOf RuneEq = OfWords
+useOf RuneLt = OfWords
+useOf RuneLe = OfWords
+useOf RuneToInt = OfWords
+useOf RuneFromInt = OfWords
+useOf (OfFixed w op) = if wordFixed w && wordOp op then OfWords else MayAllocate
+useOf StrLength = Reads [0]
+useOf StrEq = Reads [0, 1]
+useOf StrLt = Reads [0, 1]
+useOf StrCompare = Reads [0, 1]
+useOf StrFind = Reads [0, 1]
+useOf StrByteAt = Reads [0]
+useOf StrRuneAt = Reads [0]
+useOf StrRuneWidth = Reads [0]
+useOf StrRuneDecode = Reads [0]
+useOf StrHash = Reads [0]
+useOf StrHashRange = Reads [0]
+useOf StrEqRange = Reads [0, 1]
+useOf BytesLength = Reads [0]
+useOf BytesAt = Reads [0]
+useOf BytesEq = Reads [0, 1]
+useOf BytesIntAt = Reads [0]
+useOf BytesHasAt = Reads [0, 2]
+useOf BytesFind = Reads [0, 1]
+useOf BytesConstantTimeEq = Reads [0, 1]
+useOf ArrayLength = Reads [0]
+useOf ArrayKeeps = Reads [0]
+useOf ArrayKeepsAs = Reads [0]
+useOf ArrayPeek = Reads [0]
+useOf ArrayPeekIn = Reads [0]
+useOf ArrayIndex = ReadsElement
+useOf ArrayIndexIn = ReadsElement
+useOf ArrayIndexInAny = ReadsElement
+useOf ArraySet = SetsElement
+useOf ArraySetOwned = SetsElement
+useOf ArraySetOwnedIn = SetsElement
+useOf ArrayOwn = TakesArray
+useOf Hole = OfWords
+useOf SetField = FillsCell
+useOf SetFieldPeek = FillsCell
+useOf Panic = Ends
+useOf AbandonWith = Ends
+useOf p = MayAllocate
+
+givesWord : Use -> Prim -> Bool
+givesWord OfWords p = True
+givesWord (Reads _) ArrayPeek = False
+givesWord (Reads _) ArrayPeekIn = False
+givesWord (Reads _) StrRuneDecode = False
+givesWord (Reads _) p = True
+givesWord u p = False
+
+wordPlaces : Use -> List Int
+wordPlaces OfWords = [0, 1, 2]
+wordPlaces (Reads heap) = List.keepIf (\i -> not (List.elem i heap)) [0, 1, 2, 3]
+wordPlaces ReadsElement = [1]
+wordPlaces SetsElement = [1]
+wordPlaces u = Nil
+
+literalWord : Int -> Bool
+literalWord n = n < 4611686018427387904 && n >= (0 - 4611686018427387904)
+
+fieldAt : Int -> String -> String
+fieldAt i x = x ^ "." ^ debug i
+
+placeOf : RefCount.Value -> Maybe String
+placeOf (RLocal x) = Just x
+placeOf (RDup x) = Just x
+placeOf (RDupE e) = placeOf e
+placeOf (RField e i) = maybe Nothing (\x -> Just (fieldAt i x)) (placeOf e)
+placeOf (RFieldV e i) = maybe Nothing (\x -> Just (fieldAt i x)) (placeOf e)
+placeOf (RFieldU _ _ e i) = maybe Nothing (\x -> Just (fieldAt i x)) (placeOf e)
+placeOf e = Nothing
+
+placed : List RefCount.Value -> List String
+placed es = List.mapMaybe placeOf es
+
+placesIn : List Int -> List RefCount.Value -> List String
+placesIn is es = placed (List.map snd (List.keepIf (\p -> List.elem (fst p) is) (List.indexed es)))
+
+shownHere : RefCount.Value -> List String
+shownHere (RPrim p es) = placesIn (wordPlaces (useOf p)) es
+shownHere (RPrimAt p r es) = placesIn (wordPlaces (useOf p)) es
+shownHere (RPrimU p es) =
+  placed
+    (List.map
+       snd
+       (List.keepIf
+          (\q -> wordRepr (fst q) || Repr.isBoxed (fst q))
+          (List.zip (Repr.argReprs p es) es)))
+shownHere (RUnbox r e) = if wordRepr r then placed [e] else Nil
+shownHere (RPeek r e) = if wordRepr r then placed [e] else Nil
+shownHere (RFieldU r su e i) = if wordRepr r then placed [RField e i] else Nil
+shownHere (RTakeField x i) = [fieldAt i x]
+shownHere e = Nil
+
+mutual
+  shownBy : RefCount.Value -> List String
+  shownBy (RBool c) = shownByTest c
+  shownBy e = List.append (shownHere e) (List.concatMap shownBy (Owned.kids e))
+
+  shownByTest : RefCount.Test -> List String
+  shownByTest (CondRel p es) = shownBy (RPrim p es)
+  shownByTest (CondRelU p es) = shownBy (RPrimU p es)
+  shownByTest (CondBool e) = List.append (placed [e]) (shownBy e)
+  shownByTest (CondNot c) = shownByTest c
+  shownByTest (CondIf a b c) =
+    List.append
+      (shownByTest a)
+      (List.append (shownByTest b) (shownByTest c))
+  shownByTest (CondLet _ e c _) = List.append (shownBy e) (shownByTest c)
+  shownByTest c = Nil
+
+isWord : Set.Set String -> RefCount.Value -> Bool
+isWord words (RInt n) = literalWord n
+isWord words (RFixed w n) = wordFixed w || literalWord n
+isWord words (RF32 _) = True
+isWord words (RNTag _) = True
+isWord words (RBool _) = True
+isWord words (RBox r _) = wordRepr r
+isWord words (RPrim p _) = givesWord (useOf p) p
+isWord words e = maybe False (\x -> Set.member x words) (placeOf e)
+
+addAll : List String -> Set.Set String -> Set.Set String
+addAll xs s = List.foldl (\acc x -> Set.insert x acc) s xs
+
+shownByStatement : RefCount.Statement -> List String
+shownByStatement (CLet _ e) = shownBy e
+shownByStatement (CSet _ e) = shownBy e
+shownByStatement (CReturn e) = shownBy e
+shownByStatement (CIf c _ _) = shownByTest c
+shownByStatement (CLoop _ es) = List.concatMap shownBy es
+shownByStatement (CLoopTo _ _ es) = List.concatMap shownBy es
+shownByStatement (CJump _ _ es) = List.concatMap shownBy es
+shownByStatement s = Nil
+
+callsOneOf : Set.Set String -> RefCount.Value -> Bool
+callsOneOf fillers (RCall g _ _ _) = Set.member g fillers
+callsOneOf fillers e = False
+
+boundWord : Set.Set String
+          -> Set.Set String
+          -> RefCount.Statement
+          -> Set.Set String
+boundWord fillers words (CLet x e) =
+  if Set.member x words then addAll (placed [e]) words
+  else if isWord words e || callsOneOf fillers e then Set.insert x words
+  else words
+boundWord fillers words s = words
+
+lentByPrim : Prim -> Bool
+lentByPrim ArrayPeek = True
+lentByPrim ArrayPeekIn = True
+lentByPrim SetFieldPeek = True
+lentByPrim p = False
+
+boundLent : RefCount.Statement -> List String
+boundLent (CLet x (RPrim p _)) = if lentByPrim p then [x] else Nil
+boundLent s = Nil
+
+seeing : List RefCount.Statement -> Way -> Way
+seeing ss way =
+  { way
+  | words =
+      List.foldl
+        (boundWord way.fillers)
+        (addAll (List.concatMap shownByStatement ss) way.words)
+        ss
+  , lent = addAll (List.concatMap boundLent ss) way.lent
+  }
+
+stop : Stop -> List Met
+stop s = [Stops s]
+
+stopUnless : Bool -> Stop -> List Met
+stopUnless True s = Nil
+stopUnless False s = stop s
+
+known : Way -> String -> Bool
+known way x = Set.member x way.words
+
+shared : Way -> String -> Stop
+shared way x = if Set.member x way.lent then LentGivenUp x else UsedTwice x
+
+cellTag : String -> String -> String
+cellTag ru t =
+  if t == "" && String.startsWith "ru$" ru
+  then fromMaybe "" (List.last (String.split "$" ru))
+  else t
+
+dropped : Way -> RefCount.Drop -> List Met
+dropped way (MkDrop x (Just (KnownCell _ t _))) = stop (CellFreed (cellTag x t))
+dropped way (MkDrop x k) = stopUnless (known way x) (Dropped x)
+
+allFieldsKept : Int -> Int -> Bool
+allFieldsKept mask n = List.all (RefCount.inMask mask) (List.range 0 (n - 1))
+
+fieldsLeft : String -> RefCount.Flatness -> Int -> Int -> List Met
+fieldsLeft t FlatAll mask n = Nil
+fieldsLeft t fl mask n = stopUnless (allFieldsKept mask n) (FieldDropped t)
+
+taken : String -> RefCount.Take -> List Met
+taken t TakeNone = Nil
+taken t (TakeKeep fl _ mask n) = fieldsLeft t fl mask n
+taken t (TakeN fl mask n) =
+  List.append
+    (fieldsLeft t fl mask n)
+    (stopUnless (IR.isTupleTag t) (CellFreed t))
+
+flatReads : Way -> List RefCount.FlatRead -> List Met
+flatReads way fs =
+  List.concatMap
+    (\f ->
+       stopUnless
+         (not (Repr.isBoxed (snd (snd f))) || known way (fst f))
+         (UsedTwice (fst f)))
+    fs
+
+plainReads : Way -> Bool -> List (String, Int) -> List Met
+plainReads way True fs = Nil
+plainReads way False fs =
+  List.concatMap (\f -> stopUnless (known way (fst f)) (UsedTwice (fst f))) fs
+
+labelAt : Int -> List String -> String
+labelAt i ls = fromMaybe "" (List.index i ls)
+
+replaced : Way
+         -> String
+         -> List String
+         -> (Int, RefCount.Value)
+         -> List Met
+replaced way x ls (i, _) = stopUnless (known way (fieldAt i x)) (ReplacedDropped (labelAt i ls))
+
+boxOf : Repr.Repr -> String
+boxOf r = "a boxed `" ^ Repr.reprName r ^ "`"
+
+calledName : RefCount.Value -> Maybe String
+calledName (RLocal x) = Just x
+calledName (RDup x) = Just x
+calledName e = Nothing
+
+unknownCall : RefCount.Value -> List Met
+unknownCall f = stop (CallsUnknown (calledName f))
+
+lentDrops : Way -> RefCount.Operand -> List Met
+lentDrops way (LentVar _ ds) = List.concatMap (dropped way) ds
+lentDrops way (LentValue e) = stopUnless (isWord way.words e) (Dropped "")
+lentDrops way a = Nil
+
+readOnly : Way -> Bool -> RefCount.Value -> List Met
+readOnly way True (RLocal x) = stopUnless (known way x || Set.member x way.lent) (Dropped x)
+readOnly way True (RTakeField x _) = stop (Dropped x)
+readOnly way True (RCall _ _ _ _) = stop (Dropped "")
+readOnly way heap e = Nil
+
+mutual
+  valuesMet : Way -> List RefCount.Value -> List Met
+  valuesMet way es = List.concatMap (valueMet way False) es
+
+  wordsMet : Way -> List RefCount.Value -> List Met
+  wordsMet way es = List.concatMap (valueMet way True) es
+
+  valueMet : Way -> Bool -> RefCount.Value -> List Met
+  valueMet way word (RDup x) = stopUnless (word || known way x) (shared way x)
+  valueMet way word (RGet g) = stopUnless word (GlobalShared g)
+  valueMet way word (RInt n) =
+    stopUnless (literalWord n) (Allocates "an `Int` too large for a word")
+  valueMet way word (RFloat _) = stop (Allocates (boxOf RepF64))
+  valueMet way word (RFixed w n) =
+    stopUnless
+      (wordFixed w || literalWord n)
+      (Allocates (boxOf (RepFix w)))
+  valueMet way word (RTag t _ es) =
+    List.append (valuesMet way es) (stopUnless (IR.isTupleTag t) (AllocatesTag t))
+  valueMet way word (RTagIn _ _ _ _ es) = valuesMet way es
+  valueMet way word (RRec _ _ es) = List.append (valuesMet way es) (stop (Allocates "a record"))
+  valueMet way word (RRecIn x _ _ _ _ ls changed sure) =
+    List.append
+      (valuesMet way (List.map snd changed))
+      (if sure then Nil else List.concatMap (replaced way x ls) changed)
+  valueMet way word (RDupE e) =
+    List.append
+      (valueMet way word e)
+      (stopUnless
+         (word || isWord way.words e)
+         (FieldShared (fromMaybe "" (placeOf e))))
+  valueMet way word (RFieldV e i) =
+    List.append
+      (valueMet way word e)
+      (stopUnless
+         (word || isWord way.words (RFieldV e i))
+         (FieldShared (fromMaybe "" (placeOf e))))
+  valueMet way word (RGetN e _ _) = List.append (valueMet way False e) (stop RecordFreed)
+  valueMet way word (RGetNU _ _ e _ _) = List.append (valueMet way False e) (stop RecordFreed)
+  valueMet way word (RGetLabel e _) = List.append (valueMet way False e) (stop RecordFreed)
+  valueMet way word (RLam _ held given _) =
+    List.append
+      (valuesMet way given)
+      (stopUnless (List.null held) (Allocates "a closure"))
+  valueMet way word (RCall g _ _ args) =
+    List.append
+      (valuesMet way (List.concatMap Owned.argKids args))
+      (Calls g False :: List.concatMap (lentDrops way) args)
+  valueMet way word (RApply f es) = List.append (valuesMet way es) (unknownCall f)
+  valueMet way word (RBool c) = testMet way c
+  valueMet way word (RBox r e) =
+    List.append
+      (valueMet way False e)
+      (stopUnless (wordRepr r) (Allocates (boxOf r)))
+  valueMet way word (RUnbox r e) =
+    List.append
+      (valueMet way (wordRepr r) e)
+      (stopUnless (wordRepr r) (BoxFreed (boxOf r)))
+  valueMet way word (RPeek _ e) = valueMet way True e
+  valueMet way word (RWord _ e) = valueMet way False e
+  valueMet way word (RPrimU _ es) = wordsMet way es
+  valueMet way word (RPrim p es) = primMet way word (useOf p) p es
+  valueMet way word (RPrimAt p _ es) = primMet way True (useOf p) p es
+  valueMet way word e = wordsMet way (Owned.kids e)
+
+  primMet : Way -> Bool -> Use -> Prim -> List RefCount.Value -> List Met
+  primMet way word OfWords p es = wordsMet way es
+  primMet way word (Reads heap) p es =
+    List.concatMap
+      (\q ->
+         List.append
+           (valueMet way True (snd q))
+           (readOnly way (List.elem (fst q) heap) (snd q)))
+      (List.indexed es)
+  primMet way word ReadsElement p es =
+    List.append (primMet way word (Reads [0]) p es) (stopUnless word ElementShared)
+  primMet way word SetsElement p (a :: i :: es) =
+    List.append
+      (valueMet way False a)
+      (List.append
+         (valueMet way True i)
+         (List.append
+            (valuesMet way es)
+            (stopUnless
+               (word || List.all (isWord way.words) es)
+               ElementDropped)))
+  primMet way word TakesArray p es = valuesMet way es
+  primMet way word FillsCell p (_ :: _ :: es) = valuesMet way es
+  primMet way word Ends p es = Nil
+  primMet way word u p es = List.append (valuesMet way es) (stop (CallsPrim p))
+
+  testMet : Way -> RefCount.Test -> List Met
+  testMet way (CondRel p es) = valueMet way True (RPrim p es)
+  testMet way (CondRelU _ es) = wordsMet way es
+  testMet way (CondBool e) = valueMet way True e
+  testMet way (CondNot c) = testMet way c
+  testMet way (CondIf a b c) =
+    List.append
+      (testMet way a)
+      (List.append (testMet way b) (testMet way c))
+  testMet way (CondLet x e c ds) =
+    let after : Way = seeing [CLet x e] way in
+    List.append
+      (valueMet way (known way x) e)
+      (List.append (testMet after c) (List.concatMap (dropped after) ds))
+  testMet way c = Nil
+
+lentValue : Way -> RefCount.Value -> Bool
+lentValue way (RLocal x) = Set.member x way.lent
+lentValue way e = False
+
+lendingFields : Bool -> List (String, Int) -> Way -> Way
+lendingFields True fs way = { way | lent = addAll (List.map fst fs) way.lent }
+lendingFields False fs way = way
+
+mutual
+  statementsMet : Way -> List RefCount.Statement -> List Met
+  statementsMet way ss = List.concatMap (statementMet (seeing ss way)) ss
+
+  statementMet : Way -> RefCount.Statement -> List Met
+  statementMet way (CDrop d) = dropped way d
+  statementMet way (CLet x e) = valueMet way (known way x) e
+  statementMet way (CSet x e) = valueMet way (known way x) e
+  statementMet way (CIf c yes no) =
+    List.append
+      (testMet way c)
+      (List.append (statementsMet way yes) (statementsMet way no))
+  statementMet way (CSwitch e arms _) =
+    List.append
+      (valueMet way True e)
+      (List.concatMap (armMet way (lentValue way e)) arms)
+  statementMet way (CReturn e) = valueMet way False e
+  statementMet way (CInPlace f es) = List.append (valuesMet way es) (unknownCall f)
+  statementMet way (CRoomed f es) = List.append (valuesMet way es) (unknownCall f)
+  statementMet way (CTail f es) = List.append (valuesMet way es) (unknownCall f)
+  statementMet way (CLoop _ es) = valuesMet way es
+  statementMet way (CLoopTo _ _ es) = valuesMet way es
+  statementMet way (CJump g _ es) = List.append (valuesMet way es) [Calls g True]
+  statementMet way s = Nil
+
+  armMet : Way -> Bool -> RefCount.CaseArm -> List Met
+  armMet way lent (MkCArm t fields flats _ held take body _) =
+    let inside : Way = lendingFields lent fields way in
+    let seen : Way = seeing body inside in
+    List.append
+      (plainReads seen held fields)
+      (List.append
+         (flatReads seen flats)
+         (List.append (taken t take) (statementsMet inside body)))
+
+fills : RefCount.Value -> Bool
+fills (RPrim SetField _) = True
+fills (RPrim SetFieldPeek _) = True
+fills RAbandon = True
+fills e = False
+
+mutual
+  outsFill : List RefCount.Statement -> List Bool
+  outsFill ss = List.concatMap outFills ss
+
+  outFills : RefCount.Statement -> List Bool
+  outFills (CReturn e) = [fills e]
+  outFills (CIf _ yes no) = List.append (outsFill yes) (outsFill no)
+  outFills (CSwitch _ arms _) = List.concatMap (\a -> outsFill (RefCount.caseArmBody a)) arms
+  outFills (CInPlace _ _) = [False]
+  outFills (CRoomed _ _) = [False]
+  outFills (CTail _ _) = [False]
+  outFills (CJump _ _ _) = [False]
+  outFills s = Nil
+
+isFiller : RefCount.Fun -> Bool
+isFiller f =
+  let outs = outsFill f.body in
+  not (List.null outs) && List.all id outs
+
+functionOf : RefCount.Def -> Maybe RefCount.Fun
+functionOf (DFun f) = Just f
+functionOf (DVal _ _ _) = Nothing
+
+functionMet : Set.Set String -> RefCount.Fun -> List Met
+functionMet fillers f =
+  statementsMet
+    { words = Set.empty
+    , lent =
+        Set.fromList
+          (List.mapMaybe (\i -> List.index i f.params) f.lent)
+    , fillers = fillers
+    }
+    (List.append f.entry f.body)
+
+definitionMet : Set.Set String -> RefCount.Def -> Maybe (String, List Met)
+definitionMet fillers (DFun f) = Just (f.key, functionMet fillers f)
+definitionMet fillers (DVal x [CReturn (RClo g)] _) = Just (x, [Calls g True])
+definitionMet fillers (DVal _ _ _) = Nothing
+
+called : Met -> Maybe String
+called (Calls g _) = Just g
+called (Stops _) = Nothing
+
+madeOf : String -> String -> Bool
+madeOf f g =
+  IR.baseOf f == IR.baseOf g
+  || String.startsWith (IR.baseOf f ^ ".") g
+  || String.contains "$cycle" g
+
+calledStop : String -> String -> Maybe Stop -> Maybe Stop
+calledStop f g (Just why) = Just (if madeOf f g then why else CallsNotInPlace g)
+calledStop f g Nothing = Nothing
+
+stopOf : List String -> Verdicts -> String -> Met -> Maybe Stop
+stopOf members verdicts f (Stops s) = Just s
+stopOf members verdicts f (Calls g last) = case OrdMap.lookup g verdicts of
+  Just v -> calledStop f g v
+  Nothing ->
+    if not (List.elem g members) then Just (CallsUnknown (Just g))
+    else if last then Nothing
+    else Just (CallsBack g)
+
+certain : Stop -> Bool
+certain (UsedTwice _) = False
+certain (LentGivenUp _) = False
+certain (Dropped _) = False
+certain (FieldDropped _) = False
+certain (ReplacedDropped _) = False
+certain (FieldShared _) = False
+certain ElementShared = False
+certain ElementDropped = False
+certain (GlobalShared _) = False
+certain (CellFreed _) = False
+certain s = True
+
+firstStop : List Stop -> Maybe Stop
+firstStop ss = case List.find certain ss of
+  Just s -> Just s
+  Nothing -> List.head ss
+
+stopped : OrdMap.OrdMap String (List Met)
+        -> List String
+        -> Verdicts
+        -> String
+        -> Verdicts
+stopped met members verdicts f =
+  if OrdMap.member f verdicts then verdicts
+  else case firstStop
+      (List.mapMaybe
+         (stopOf members verdicts f)
+         (fromMaybe Nil (OrdMap.lookup f met))) of
+    Just why -> OrdMap.insert f (Just why) verdicts
+    Nothing -> verdicts
+
+settled : OrdMap.OrdMap String (List Met)
+        -> List String
+        -> Verdicts
+        -> Verdicts
+settled met members verdicts =
+  let next = List.foldl (stopped met members) verdicts members in
+  if OrdMap.size next == OrdMap.size verdicts
+  then List.foldl
+      (\v f -> if OrdMap.member f v then v else OrdMap.insert f Nothing v)
+      verdicts
+      members
+  else settled met members next
+
+verdictsOf : List RefCount.Def -> Verdicts
+verdictsOf defs =
+  let funs = List.mapMaybe functionOf defs in
+  let fillers =
+    Set.fromList
+      (List.map
+         (\(f : RefCount.Fun) -> f.key)
+         (List.keepIf isFiller funs))
+  in
+  let met = OrdMap.fromList (List.mapMaybe (definitionMet fillers) defs) in
+  let calls =
+    OrdMap.fromList
+      (List.map
+         (\p ->
+            ( fst p
+            , List.keepIf
+              (\g -> OrdMap.member g met)
+              (List.mapMaybe called (snd p))
+            ))
+         (OrdMap.toList met))
+  in
+  List.foldl
+    (\v members -> settled met members v)
+    OrdMap.empty
+    (Components.componentsBy
+       calls
+       (List.map fst (OrdMap.toList met)))
+
+named : String -> String
+named x =
+  let shown = IR.baseOf (String.trimPrefix "box$" x) in
+  if shown == "" || shown == "_" then "a value" else "`" ^ shown ^ "`"
+
+functionNamed : String -> String -> String
+functionNamed m g = "`" ^ String.trimPrefix (m ^ ".") (IR.baseOf g) ^ "`"
+
+-- | >>> stopSaid "m" (CallsNotInPlace "m.f$s12")
+-- | "it calls `f`, which is not in place"
+stopSaid : String -> Stop -> String
+stopSaid m (UsedTwice x) = named x ^ " is used twice"
+stopSaid m (LentGivenUp x) = named x ^ ", only lent to it, is given away"
+stopSaid m (Dropped x) = named x ^ " is dropped"
+stopSaid m (FieldDropped t) = "a field of a `" ^ t ^ "` is dropped"
+stopSaid m (ReplacedDropped l) = "the `" ^ l ^ "` it replaces is dropped"
+stopSaid m (FieldShared x) = "a field of " ^ named x ^ " is used twice"
+stopSaid m ElementShared = "an array's element is taken, the array still holding it"
+stopSaid m ElementDropped = "the element it replaces in an array is dropped"
+stopSaid m (GlobalShared g) = "it shares the value " ^ functionNamed m g
+stopSaid m (CellFreed "") = "a cell is freed, not reused"
+stopSaid m (CellFreed t) = "a cell of `" ^ t ^ "` is freed, not reused"
+stopSaid m RecordFreed = "a record is taken apart, its cell freed"
+stopSaid m (BoxFreed what) = what ^ " is freed"
+stopSaid m (AllocatesTag t) = "it allocates a `" ^ t ^ "`"
+stopSaid m (Allocates what) = "it allocates " ^ what
+stopSaid m (CallsPrim p) = "it calls the primitive `" ^ primName p ^ "`, which may allocate or free"
+stopSaid m (CallsUnknown (Just f)) = "it calls " ^ functionNamed m f ^ ", a function not known"
+stopSaid m (CallsUnknown Nothing) = "it calls a function not known"
+stopSaid m (CallsNotInPlace g) = "it calls " ^ functionNamed m g ^ ", which is not in place"
+stopSaid m (CallsBack g) = "it calls " ^ functionNamed m g ^ " not last, its stack growing"
