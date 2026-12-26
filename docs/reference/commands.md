@@ -195,11 +195,12 @@ function itself in a list's tail, `f x :: map f xs`, or after `^`.
 Other calls take stack:
 
 - A C program has a 1 GiB stack: recursion millions deep. When it runs
-  out, the program says `heff: stack overflow` and exits with 2. A
-  thread of boc's pool has a 256 MiB stack; when it runs out, the
-  program ends the same way, at once, the other behaviours stopped where
-  they are. `-DHEFF_MAIN_STACK=BYTES` when building its C sets another
-  size.
+  out, the program says `heff: stack overflow` and exits with 2. Each
+  thread of boc's pool has as much; when it runs out, the program ends
+  the same way, at once, the other behaviours stopped where they are. A
+  pool's thread has 256 MiB under `ulimit -v`, and where Linux does not
+  overcommit (`vm.overcommit_memory` is 2).
+  `-DHEFF_MAIN_STACK=BYTES` when building its C sets another size.
 - A JavaScript program runs on the stack of what loads it, room for
   about ten thousand calls. Deeper, it throws a `RangeError`.
 

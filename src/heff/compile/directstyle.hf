@@ -1,9 +1,12 @@
 module heff.compile.directstyle
 
 import heff.compile.ir as IR
+import heff.compile.records as Records
 import heff.compile.shake as Shake
 import heff.compile.spec as Spec
 import std.ordmap as OrdMap
+
+data Answer = Returned | Passed Int | Constant String IR.Expr
 
 type Copy =
   { key : String
@@ -12,13 +15,13 @@ type Copy =
   , body : IR.Expr
   , taken : Int
   , next : Maybe Int
-  , passed : List (Maybe Int)
+  , answers : List Answer
   , dropped : List Int
   }
 
 type Copies = OrdMap.OrdMap String Copy
 
-data Refuted = NoCopy String | NotPassed String Int | NotDropped String Int
+data Refuted = NoCopy String | NotKnown String Int | NotDropped String Int
 
 type St = { supply : IR.Supply, refuted : List Refuted }
 
@@ -137,9 +140,29 @@ headIn params e =
 indexOf : List String -> String -> Maybe Int
 indexOf xs x = firstJust (\p -> if snd p == x then Just (fst p) else Nothing) (indexed xs)
 
-passedAs : List String -> String -> IR.Expr -> Maybe Int
-passedAs params next (EVar x) = if x == next then Nothing else indexOf params x
-passedAs params next e = Nothing
+constantMost : Int
+constantMost = 100
+
+isConstant : IR.Expr -> Bool
+isConstant (ERecord fs _) = List.all (\f -> Records.staticPart (snd f)) fs
+isConstant e = Records.staticPart e
+
+constantOr : IR.Expr -> Answer
+constantOr e =
+  if isConstant e && IR.size e <= constantMost then Constant (Spec.keyIn Nil e) e
+  else Returned
+
+answerOf : List String -> String -> IR.Expr -> Answer
+answerOf params next (EVar x) =
+  if x == next then Returned else maybe Returned Passed (indexOf params x)
+answerOf params next e = constantOr e
+
+passedParam : Answer -> Maybe Int
+passedParam (Passed q) = Just q
+passedParam answer = Nothing
+
+passedParams : List Answer -> List Int
+passedParams answers = List.mapMaybe passedParam answers
 
 openedCopy : IR.Def -> List String -> Int -> IR.Expr -> Copy
 openedCopy d params taken body =
@@ -149,22 +172,22 @@ openedCopy d params taken body =
   , body = body
   , taken = taken
   , next = Nothing
-  , passed = Nil
+  , answers = Nil
   , dropped = Nil
   }
 
 withNext : Copy -> Maybe Head -> Copy
 withNext c (Just h) =
-  let passed = List.map (passedAs c.params h.var) h.args in
+  let answers = List.map (answerOf c.params h.var) h.args in
   { c
   | next = indexOf c.params h.var
-  , passed = passed
-  , dropped = List.unique (justs passed)
+  , answers = answers
+  , dropped = List.unique (passedParams answers)
   }
 withNext c Nothing = c
 
 withoutNext : Copy -> Copy
-withoutNext c = { c | next = Nothing, passed = Nil, dropped = Nil }
+withoutNext c = { c | next = Nothing, answers = Nil, dropped = Nil }
 
 mostTaken : IR.Expr -> Int
 mostTaken b = List.foldl (\n e -> max n (lamLength e)) 0 (IR.waysList b)
@@ -220,7 +243,7 @@ atomised is (i, a) =
     pure ([(x, a)], EVar x)
 
 passedArgs : Copy -> List Int
-passedArgs c = justs c.passed
+passedArgs c = passedParams c.answers
 
 callBound : List Int -> Call -> S (List (String, IR.Expr), Call)
 callBound is c = do
@@ -237,31 +260,49 @@ received u e [] b = ELet u e b
 received u e [x] b = ELet x e b
 received u e xs b = EMatch e [MkArm (answerTag (List.length xs)) xs b]
 
-passedValue : Call -> (Maybe Int, String) -> Maybe (String, IR.Expr)
-passedValue c (Just q, x) = Just (x, fromMaybe EAbandon (at c.args q))
-passedValue c (Nothing, x) = Nothing
+knownAnswer : Call -> (Answer, String) -> Maybe (String, IR.Expr)
+knownAnswer c (Passed q, x) = Just (x, fromMaybe EAbandon (at c.args q))
+knownAnswer c (Constant _ e, x) = Just (x, e)
+knownAnswer c (Returned, x) = Nothing
 
-keptName : (Maybe Int, String) -> Maybe String
-keptName (Just q, x) = Nothing
-keptName (Nothing, x) = Just x
+returnedName : (Answer, String) -> Maybe String
+returnedName (Returned, x) = Just x
+returnedName answer = Nothing
+
+reduced : IR.Expr -> IR.Expr
+reduced (EApp (ELam xs b) args) =
+  if List.length xs == List.length args
+  then bound (List.zip xs (List.map reduced args)) (reduced b)
+  else EApp (reduced (ELam xs b)) (List.map reduced args)
+reduced e = IR.mapParts (\_ p -> reduced p) e
+
+bindsNames : IR.Expr -> (Answer, String) -> Bool
+bindsNames b (Constant _ e, x) = not (isAtom e) && mentions x b
+bindsNames b answer = False
+
+withAnswers : Call -> List (Answer, String) -> IR.Expr -> S IR.Expr
+withAnswers c answers b =
+  let b2 = IR.subst (OrdMap.fromList (List.mapMaybe (knownAnswer c) answers)) b in
+  if List.any (bindsNames b) answers then freshened (reduced b2) else pure b2
 
 continued : Call -> List String -> IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
 continued c xs b k =
-  let ps = List.zipWith (\q x -> (q, x)) c.copy.passed xs in
+  let answers = List.zip c.copy.answers xs in
   do
   u <- freshVar "u"
-  b2 <- k (IR.subst (OrdMap.fromList (List.mapMaybe (passedValue c) ps)) b)
-  pure (received u (directCall c) (List.mapMaybe keptName ps) b2)
+  known <- withAnswers c answers b
+  b2 <- k known
+  pure (received u (directCall c) (List.mapMaybe returnedName answers) b2)
 
 handedOn : Call -> List String -> IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
 handedOn c0 ys b k = do
-  zs <- freshVars (List.length c0.copy.passed - List.length ys)
+  zs <- freshVars (List.length c0.copy.answers - List.length ys)
   (bs, c) <- callBound (passedArgs c0.copy) c0
   e <- continued c (ys ++ zs) (given zs b) k
   pure (bound bs e)
 
 takesAll : Call -> List String -> Bool
-takesAll c ys = List.length ys <= List.length c.copy.passed
+takesAll c ys = List.length ys <= List.length c.copy.answers
 
 type Me = { copy : Copy, next : String, copies : Copies }
 
@@ -277,9 +318,10 @@ isVar x e = False
 isParam : Me -> Int -> IR.Expr -> Bool
 isParam me q e = maybe False (\x -> isVar x e) (at me.copy.params q)
 
-answerAs : Me -> (Int, (Maybe Int, IR.Expr)) -> S Unit
-answerAs me (i, (Just q, e)) = whenS (not (isParam me q e)) (refute (NotPassed me.copy.key i))
-answerAs me (i, (Nothing, e)) = pure MkUnit
+answerAs : Me -> (Int, (Answer, IR.Expr)) -> S Unit
+answerAs me (i, (Passed q, e)) = whenS (not (isParam me q e)) (refute (NotKnown me.copy.key i))
+answerAs me (i, (Constant k _, e)) = whenS (Spec.keyIn Nil e /= k) (refute (NotKnown me.copy.key i))
+answerAs me (i, (Returned, e)) = pure MkUnit
 
 each : {a : Type} -> (a -> S Unit) -> List a -> S Unit
 each f [] = pure MkUnit
@@ -287,31 +329,34 @@ each f (x :: xs) = do
   f x
   each f xs
 
+returnedValue : (Answer, IR.Expr) -> Maybe IR.Expr
+returnedValue (Returned, e) = Just e
+returnedValue answer = Nothing
+
 answers : Me -> List IR.Expr -> S IR.Expr
 answers me args =
-  if List.length args /= List.length me.copy.passed || List.any (mentions me.next) args
+  if List.length args /= List.length me.copy.answers || List.any (mentions me.next) args
   then refused me
-  else let ps = List.zipWith (\q e -> (q, e)) me.copy.passed args in
+  else let answersGiven = List.zip me.copy.answers args in
        do
-       each (answerAs me) (indexed ps)
-       pure
-           (answered
-              (List.mapMaybe
-                 (\p -> maybe (Just (snd p)) (\_ -> Nothing) (fst p))
-                 ps))
+       each (answerAs me) (indexed answersGiven)
+       pure (answered (List.mapMaybe returnedValue answersGiven))
 
-hasPass : Maybe Int -> Bool
-hasPass (Just _) = True
-hasPass Nothing = False
+agree : Call -> (Answer, Answer) -> Bool
+agree c (Returned, Returned) = True
+agree c (Passed _, Passed _) = True
+agree c (Constant k _, Constant l _) = k == l
+agree c (Constant k _, Passed r) = maybe False (\e -> Spec.keyIn Nil e == k) (at c.args r)
+agree c answers = False
 
-alike : Me -> Call -> (Int, (Maybe Int, Maybe Int)) -> S Unit
-alike me c (i, (Nothing, Nothing)) = pure MkUnit
-alike me c (i, (Nothing, Just r)) = refute (NotPassed c.copy.key i)
-alike me c (i, (Just q, Nothing)) = refute (NotPassed me.copy.key i)
-alike me c (i, (Just q, Just r)) =
+alike : Me -> Call -> (Int, (Answer, Answer)) -> S Unit
+alike me c (i, (Returned, Returned)) = pure MkUnit
+alike me c (i, (Returned, _)) = refute (NotKnown c.copy.key i)
+alike me c (i, (Passed q, Passed r)) =
   whenS
     (not (maybe False (isParam me q) (at c.args r)))
-    (refute (NotPassed me.copy.key i))
+    (refute (NotKnown me.copy.key i))
+alike me c (i, answers) = whenS (not (agree c answers)) (refute (NotKnown me.copy.key i))
 
 lastCalled : Copies -> IR.Expr -> List String
 lastCalled cs e =
@@ -334,9 +379,9 @@ endsIn cs from to =
 
 lastCall : (IR.Expr -> S IR.Expr) -> Me -> Call -> S IR.Expr
 lastCall k me c =
-  let passes = List.zipWith (\q r -> (q, r)) me.copy.passed c.copy.passed in
-  if List.length c.copy.passed /= List.length me.copy.passed then refused me
-  else if List.all (\p -> hasPass (fst p) == hasPass (snd p)) passes
+  let passes = List.zip me.copy.answers c.copy.answers in
+  if List.length c.copy.answers /= List.length me.copy.answers then refused me
+  else if List.all (agree c) passes
           || endsIn me.copies c.copy.key me.copy.key
   then do
     each (alike me c) (indexed passes)
@@ -421,16 +466,17 @@ changed key f cs = maybe cs (\c -> OrdMap.insert key (f c) cs) (OrdMap.lookup ke
 withDropped : List Int -> Copy -> Copy
 withDropped ds c = { c | dropped = ds }
 
-withPassed : List (Maybe Int) -> Copy -> Copy
-withPassed ps c =
+withAnswerReturned : Int -> Copy -> Copy
+withAnswerReturned i c =
+  let answers = setAt i Returned c.answers in
   { c
-  | passed = ps
-  , dropped = List.keepIf (\q -> List.elem q (justs ps)) c.dropped
+  | answers = answers
+  , dropped = List.keepIf (\q -> List.elem q (passedParams answers)) c.dropped
   }
 
 refutedBy : Copies -> Refuted -> Copies
 refutedBy cs (NoCopy key) = changed key withoutNext cs
-refutedBy cs (NotPassed key i) = changed key (\c -> withPassed (setAt i Nothing c.passed) c) cs
+refutedBy cs (NotKnown key i) = changed key (withAnswerReturned i) cs
 refutedBy cs (NotDropped key q) =
   changed key (\c -> withDropped (List.keepIf (\r -> r /= q) c.dropped) c) cs
 
@@ -554,7 +600,7 @@ worthOf cs defs =
 
 handedVar : Call -> Int -> S IR.Expr
 handedVar c0 i = do
-  xs <- freshVars (List.length c0.copy.passed)
+  xs <- freshVars (List.length c0.copy.answers)
   (bs, c) <- callBound (i :: passedArgs c0.copy) c0
   e <- continued c xs (EApp (fromMaybe EAbandon (at c.args i)) (List.map EVar xs)) pure
   pure (bound bs e)

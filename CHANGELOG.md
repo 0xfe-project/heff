@@ -12,6 +12,7 @@
 - A record with a type written in place (`T = data { ... }`) and fields left to their defaults compiles: the compiler gave up on it.
 - An arm or an equation whose constructor the type does not have is an error, E0315; it was dropped unchecked.
 - A function that calls itself twice (a tree's recursion) is copied for the handler it is run by and, in C, calls itself directly, no continuation built: `get` and `put` at each leaf under `stateful` take about what the function by hand does.
+- A thread of boc's pool has a 1 GiB stack, as the program's own has, from 256 MiB: a behaviour recurses four times as deep.
 - `heff explain --in-place FILE` says of each function whether, compiled to C and given arguments held only there, it runs in place, allocating and freeing nothing; and if not, what stops it.
 - `@inplace` on the line above a signature makes a function that does not run in place an error, E0361. Marks, `@name`, are general syntax, and add no keyword.
 

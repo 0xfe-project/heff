@@ -47,6 +47,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -7225,11 +7226,44 @@ HEFF_FN void heff_thread_end(void) {
 #endif
 }
 
+// (the program's stack, which heff's recursion is: a call last a jump,
+// and a call of itself put in a tag a loop,
+// but what is left is as deep as it goes -- `-DHEFF_MAIN_STACK=BYTES`
+// for another size)
+#ifndef HEFF_MAIN_STACK
+#define HEFF_MAIN_STACK ((size_t)1 << 30)
+#endif
+
 // (a thread started, as the program's own is, with a large stack: heff's
 // recursion is the C stack's -- 0, or the system's error)
 #ifndef HEFF_THREAD_STACK
-#define HEFF_THREAD_STACK ((size_t)1 << 28)
+#define HEFF_THREAD_STACK HEFF_MAIN_STACK
 #endif
+#define HEFF_CHARGED_STACK ((size_t)1 << 28)
+
+HEFF_FN int heff_reserving_charged(void) {
+#ifdef _WIN32
+  return 1;
+#else
+  struct rlimit space;
+  if (getrlimit(RLIMIT_AS, &space) == 0 && space.rlim_cur != RLIM_INFINITY) return 1;
+  int mode = '0';
+#ifdef __linux__
+  FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
+  if (f) {
+    mode = fgetc(f);
+    fclose(f);
+  }
+#endif
+  return mode == '2';
+#endif
+}
+
+HEFF_FN size_t heff_thread_stack(void) {
+  if (HEFF_THREAD_STACK > HEFF_CHARGED_STACK && heff_reserving_charged()) return HEFF_CHARGED_STACK;
+  return HEFF_THREAD_STACK;
+}
+
 typedef struct { void *(*run)(void *); void *u; } HeffStart;
 
 // (a thread heff starts, watched while it runs)
@@ -7250,7 +7284,7 @@ HEFF_FN int heff_thread_start(pthread_t *t, void *(*run)(void *), void *u) {
   s->u = u;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, HEFF_THREAD_STACK);
+  pthread_attr_setstacksize(&attr, heff_thread_stack());
 #ifdef HEFF_WATCHED
   pthread_attr_setguardsize(&attr, HEFF_GUARD);
 #endif
@@ -10137,14 +10171,6 @@ HEFF_VAR(char **heff_argv);
 HEFF_VAR(int heff_status);
 
 #ifndef HEFF_PART
-
-// (the program's stack, which heff's recursion is: a call last a jump,
-// and a call of itself put in a tag a loop,
-// but what is left is as deep as it goes -- `-DHEFF_MAIN_STACK=BYTES`
-// for another size)
-#ifndef HEFF_MAIN_STACK
-#define HEFF_MAIN_STACK ((size_t)1 << 30)
-#endif
 
 #ifdef HEFF_CHECK
 static const Global *heff_globals = NULL;
