@@ -1,0 +1,228 @@
+module test.node.tree-layers
+
+import bench as Bench
+import co
+import exception
+import state
+import std.io
+
+data Tree
+  = Leaf Int
+  | Node Tree Tree
+
+build : Int -> Int -> Tree
+build 0 n = Leaf n
+build d n = Node (build (d - 1) (2 * n)) (build (d - 1) (2 * n + 1))
+
+step : Int -> Int -> Int
+step s n = (s * 31 + n) % 1000003
+
+throwing : Int -> Tree -> Co (exception Int <+> (state Int <+> nothing)) Unit
+throwing at (Leaf n) =
+  if n == at then throw n
+  else do
+    s <- get
+    put (step s n)
+throwing at (Node a b) = do
+  throwing at a
+  throwing at b
+
+direct : Int -> Tree -> Int -> (Either Int Unit, Int)
+direct at (Leaf n) s = if n == at then (Left n, s) else (Right MkUnit, step s n)
+direct at (Node a b) s = case direct at a s of
+  (Right u, s2) -> direct at b s2
+  stopped -> stopped
+
+thrown : Int -> Tree -> Int -> (Either Int Unit, Int)
+thrown at t s =
+  valueOf
+    (handle
+       (stateful Int nothing)
+       (handle (attempted Int (state Int <+> nothing)) (throwing at t))
+       s)
+
+stateFirst : Int -> Tree -> Co (state Int <+> (exception Int <+> nothing)) Unit
+stateFirst at (Leaf n) =
+  if n == at then throw n
+  else do
+    s <- get
+    put (step s n)
+stateFirst at (Node a b) = do
+  stateFirst at a
+  stateFirst at b
+
+undone : Int -> Tree -> Int -> Either Int (Unit, Int)
+undone at t s =
+  valueOf
+    (handle
+       (attempted Int nothing)
+       (handle (stateful Int (exception Int <+> nothing)) (stateFirst at t) s))
+
+directUndone : Int -> Tree -> Int -> Either Int (Unit, Int)
+directUndone at t s = case direct at t s of
+  (Left n, _) -> Left n
+  (Right u, s2) -> Right (u, s2)
+
+evident : {e : HFunctor}
+        -> {{x : exception Int <: e}}
+        -> {{s : state Int <: e}}
+        -> Int
+        -> Tree
+        -> Co e Unit
+evident at (Leaf n) =
+  if n == at then throw n
+  else do
+    s <- get
+    put (step s n)
+evident at (Node a b) = do
+  evident at a
+  evident at b
+
+evidentFrom : Int -> Tree -> Int -> (Either Int Unit, Int)
+evidentFrom at t s =
+  valueOf
+    (handle
+       (stateful Int nothing)
+       (handle (attempted Int (state Int <+> nothing)) (evident at t))
+       s)
+
+recovering : Int -> Tree -> Co (exception Int <+> (state Int <+> nothing)) Unit
+recovering at (Leaf n) =
+  if n % at == 0 then throw n
+  else do
+    s <- get
+    put (step s n)
+recovering at (Node a b) = do
+  recover (recovering at a) (\(e : Int) -> put e)
+  recovering at b
+
+directRecovering : Int -> Tree -> Int -> (Either Int Unit, Int)
+directRecovering at (Leaf n) s =
+  if n % at == 0 then (Left n, s) else (Right MkUnit, step s n)
+directRecovering at (Node a b) s = case directRecovering at a s of
+  (Right u, s2) -> directRecovering at b s2
+  (Left e, _) -> directRecovering at b e
+
+recovered : Int -> Tree -> Int -> (Either Int Unit, Int)
+recovered at t s =
+  valueOf
+    (handle
+       (stateful Int nothing)
+       (handle (attempted Int (state Int <+> nothing)) (recovering at t))
+       s)
+
+layered : Int
+        -> Tree
+        -> Co (exception String <+> (state Int <+> (exception Int <+> nothing))) Unit
+layered at (Leaf n) =
+  if n == at then throw n
+  else if n == at + 1 then throw "next"
+  else do
+    s <- get
+    put (step s n)
+layered at (Node a b) = do
+  layered at a
+  layered at b
+
+layeredFrom : Int -> Tree -> Int -> Either Int (Either String Unit, Int)
+layeredFrom at t s =
+  valueOf
+    (handle
+       (attempted Int nothing)
+       (handle
+          (stateful Int (exception Int <+> nothing))
+          (handle
+             (attempted String (state Int <+> (exception Int <+> nothing)))
+             (layered at t))
+          s))
+
+directLayered : Int -> Tree -> Int -> Either Int (Either String Unit, Int)
+directLayered at (Leaf n) s =
+  if n == at then Left n
+  else if n == at + 1 then Right (Left "next", s)
+  else Right (Right MkUnit, step s n)
+directLayered at (Node a b) s = case directLayered at a s of
+  Right (Right u, s2) -> directLayered at b s2
+  stopped -> stopped
+
+mutual
+  evens : Int -> Tree -> Co (exception Int <+> (state Int <+> nothing)) Unit
+  evens at (Leaf n) =
+    if n == at then throw n
+    else do
+      s <- get
+      put (step s n)
+  evens at (Node a b) = do
+    odds at a
+    odds at b
+
+  odds : Int -> Tree -> Co (exception Int <+> (state Int <+> nothing)) Unit
+  odds at (Leaf n) = do
+    s <- get
+    put (s - n)
+  odds at (Node a b) = do
+    evens at a
+    evens at b
+
+alternating : Int -> Tree -> Int -> (Either Int Unit, Int)
+alternating at t s =
+  valueOf
+    (handle
+       (stateful Int nothing)
+       (handle (attempted Int (state Int <+> nothing)) (evens at t))
+       s)
+
+counted : Int -> Tree -> Co (exception Int <+> nothing) Int
+counted at (Leaf n) = if n == at then throw n else pure n
+counted at (Node a b) = do
+  x <- counted at a
+  y <- counted at b
+  pure (x - 2 * y)
+
+directCounted : Int -> Tree -> Either Int Int
+directCounted at (Leaf n) = if n == at then Left n else Right n
+directCounted at (Node a b) = case directCounted at a of
+  Left n -> Left n
+  Right x -> case directCounted at b of
+    Left n -> Left n
+    Right y -> Right (x - 2 * y)
+
+grown : Tree
+grown = build 10 1
+
+walking : Bench.Bench
+walking =
+  Bench.group
+    "layers"
+    [ Bench.bench
+      "thrown"
+      (\n -> Bench.times n (\i -> snd (thrown 0 (Bench.keep grown) i)))
+    , Bench.bench
+      "recovered"
+      (\n -> Bench.times n (\i -> snd (recovered 5000 (Bench.keep grown) i)))
+    ]
+
+main : Co stdio Unit
+main = do
+  let t = build 6 1
+  let places : List Int = [0, 64, 90, 127]
+  print (debug (List.map (\at -> thrown at t 7 == direct at t 7) places))
+  print (debug (List.map (\at -> undone at t 7 == directUndone at t 7) places))
+  print (debug (List.map (\at -> evidentFrom at t 7 == direct at t 7) places))
+  print
+      (debug
+         (List.map
+            (\at -> recovered at t 7 == directRecovering at t 7)
+            [2, 3, 7, 64, 127, 500]))
+  print
+      (debug
+         (List.map
+            (\at -> layeredFrom at t 7 == directLayered at t 7)
+            [0, 63, 64, 90, 126, 127]))
+  print (debug (List.map (\at -> alternating at t 7 == direct at t 7) places))
+  print
+      (debug
+         (List.map
+            (\at -> valueOf (handle (attempted Int nothing) (counted at t)) == directCounted at t)
+            places))
+  print (debug (alternating 90 (build 5 1) 7))

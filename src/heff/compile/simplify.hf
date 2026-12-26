@@ -2108,6 +2108,46 @@ stripLams zs (EApp (EGlobal g) argv) =
   EApp (EGlobal g) (List.append argv (List.map (\z -> EVar z) zs))
 stripLams zs e = e
 
+aroundAgain : Int
+aroundAgain = 1000000
+
+aroundDepth : Int
+aroundDepth = 3
+
+mutual
+  lamsAround : OrdMap.OrdMap String Unit
+             -> OrdMap.OrdMap String IR.Expr
+             -> Int
+             -> List String
+             -> IR.Expr
+             -> Int
+  lamsAround safe all n seen b =
+    if cheap safe all (IR.waysMap (\_ -> EInt 0) b)
+    then fromMaybe 0 (List.minimum (List.map (lamsAtWay safe all n seen) (IR.waysList b)))
+    else 0
+
+  lamsAtWay : OrdMap.OrdMap String Unit
+            -> OrdMap.OrdMap String IR.Expr
+            -> Int
+            -> List String
+            -> IR.Expr
+            -> Int
+  lamsAtWay safe all n seen (EApp (EGlobal g) argv) =
+    if not (List.all (cheap safe all) argv) then 0
+    else if moreThan all g argv > 0 then moreThan all g argv
+    else if List.elem (Spec.rootOf g) seen then aroundAgain
+    else case OrdMap.lookup g all of
+      Just (ELam xs b) ->
+        if n == 0 then 0
+        else lamsPast
+            (List.length argv - List.length xs)
+            (lamsAround safe all (n - 1) (Spec.rootOf g :: seen) b)
+      _ -> 0
+  lamsAtWay safe all n seen e = lamsOut safe all e
+
+  lamsPast : Int -> Int -> Int
+  lamsPast given n = if n == aroundAgain then n else max 0 (n - given)
+
 raiseWith : List String -> IR.Expr -> List String -> IR.Expr
 raiseWith xs b zs = ELam (List.append xs zs) (IR.waysMap (stripLams zs) b)
 
@@ -2130,6 +2170,27 @@ raise e = do
   else do
     zs <- freshParams (lamsOut s.safe s.sp.all e)
     pure (ELam zs (IR.waysMap (stripLams zs) e))
+
+merged : (IR.Expr -> Int) -> IR.Expr -> M IR.Expr
+merged more (ELam xs b) = do
+  b2 <- merged more b
+  if more b2 == 0 then pure (ELam xs b2)
+  else do
+    zs <- freshParams (more b2)
+    pure (raiseWith xs b2 zs)
+merged more e = IR.traversePartsM (mo := instanceMonadM) (\_ p -> merged more p) e
+
+-- | the way to where a loop gives its result is gone again at each run,
+-- | as what follows an operation is: only what `cheap` allows is on it
+raiseLoop : String -> IR.Expr -> M IR.Expr
+raiseLoop h (ELam xs b) = do
+  s <- get
+  let n = lamsAround s.safe s.sp.all aroundDepth [Spec.rootOf h] b
+  zs <- freshParams (if n == aroundAgain then 0 else n)
+  let known = OrdMap.insert h (ELam (List.append xs zs) b) s.sp.all
+  b2 <- merged (lamsOut s.safe known) b
+  pure (if List.null zs then ELam xs b2 else raiseWith xs b2 zs)
+raiseLoop h e = raise e
 
 markedOf : List Bool -> List IR.Expr -> List IR.Expr
 markedOf (m :: ms) (a :: argv) = if m then a :: markedOf ms argv else markedOf ms argv
@@ -2328,21 +2389,282 @@ keptMade h = do
   s <- get
   keptMadeOf (keptAt s h)
 
+sameArgs : List Bool -> List IR.Expr -> List IR.Expr -> Bool
+sameArgs marks args argv =
+  List.length argv == List.length marks
+  && List.map (Spec.keyIn Nil) (markedOf marks args)
+     == List.map (Spec.keyIn Nil) (markedOf marks argv)
+
+callsAs : String -> String -> List Bool -> (List IR.Expr -> Bool) -> IR.Expr -> IR.Expr
+callsAs g h marks same (EApp (EGlobal k) argv) =
+  let argv2 = List.map (callsAs g h marks same) argv in
+  if k == g && same argv then EApp (EGlobal h) (Spec.dropAt marks argv2)
+  else EApp (EGlobal k) argv2
+callsAs g h marks same e = IR.mapParts (\_ p -> callsAs g h marks same p) e
+
+nameAt : Int -> List String -> String
+nameAt k ys = fromMaybe "" (List.index k ys)
+
+isLambda : IR.Expr -> Bool
+isLambda (ELam _ _) = True
+isLambda _ = False
+
+type Known = OrdMap.OrdMap String IR.Expr
+
+type Goal = { key : String, at : Int, args : List (Maybe IR.Expr) }
+
+type Given = List (Maybe IR.Expr)
+
+type Assumed = { goal : Goal, given : Given }
+
+followedMost : Int
+followedMost = 6
+
+argsGivenTo : String -> List IR.Expr -> List (List IR.Expr) -> List (List IR.Expr)
+argsGivenTo p [] out = out
+argsGivenTo p (EApp (EVar x) argv :: rest) out =
+  argsGivenTo p (argv ++ rest) (if x == p then argv :: out else out)
+argsGivenTo p (e :: rest) out = argsGivenTo p (IR.partsOnto e rest) out
+
+constantArg : IR.Expr -> Bool
+constantArg (EGlobal _) = True
+constantArg a = Spec.closedIn Nil a && IR.isValue a && not (IR.keepsValue a)
+
+knownAt : Known -> IR.Expr -> Maybe IR.Expr
+knownAt known (EVar x) = OrdMap.lookup x known
+knownAt known a = if constantArg a then Just a else Nothing
+
+sameKnown : IR.Expr -> IR.Expr -> Bool
+sameKnown (EVar x) (EVar y) = x == y
+sameKnown (EVar x) b = False
+sameKnown a (EVar y) = False
+sameKnown a b = Spec.keyIn Nil a == Spec.keyIn Nil b
+
+sameMaybe : Maybe IR.Expr -> Maybe IR.Expr -> Bool
+sameMaybe (Just a) (Just b) = sameKnown a b
+sameMaybe Nothing Nothing = True
+sameMaybe _ _ = False
+
+sameGoal : Goal -> Goal -> Bool
+sameGoal a b =
+  a.key == b.key
+  && a.at == b.at
+  && List.length a.args == List.length b.args
+  && List.all (\m -> m) (List.zipWith sameMaybe a.args b.args)
+
+indexed : {a : Type} -> List a -> List (Int, a)
+indexed xs = List.zip (List.range 0 (List.length xs - 1)) xs
+
+withKnown : List String -> List (Maybe IR.Expr) -> Known -> Known
+withKnown (x :: xs) (Just a :: args) known = withKnown xs args (OrdMap.insert x a known)
+withKnown (x :: xs) (Nothing :: args) known = withKnown xs args known
+withKnown _ _ known = known
+
+firstGiven : Known -> List String -> List IR.Expr -> Maybe IR.Expr
+firstGiven known params [] = Nothing
+firstGiven known params (EVar x :: rest) =
+  if OrdMap.member x known || List.elem x params then knownAt known (EVar x)
+  else firstGiven known params rest
+firstGiven known params (a :: rest) = knownAt known a
+
+guessed : Known -> List String -> List (List IR.Expr) -> Given
+guessed known params [] = Nil
+guessed known params calls =
+  List.map
+    (\j -> firstGiven known params (List.mapMaybe (List.index j) calls))
+    (List.range 0 (fromMaybe 0 (List.minimum (List.map List.length calls)) - 1))
+
+met : Given -> Given -> Given
+met (Just a :: given) (Just b :: others) =
+  (if sameKnown a b then Just a else Nothing) :: met given others
+met (_ :: given) (_ :: others) = Nothing :: met given others
+met _ _ = Nil
+
+meets : Maybe Given -> Maybe Given -> Maybe Given
+meets (Just a) (Just b) = Just (met a b)
+meets _ _ = Nothing
+
+mutual
+  givenAt : St -> List Assumed -> Goal -> Maybe Given
+  givenAt s seen g = case List.find (\(a : Assumed) -> sameGoal a.goal g) seen of
+    Just a -> Just a.given
+    Nothing ->
+      if List.length seen >= followedMost then Nothing
+      else case OrdMap.lookup g.key s.sp.all of
+        Just (ELam xs b) ->
+          if List.length g.args /= List.length xs then Nothing
+          else let known = withKnown xs g.args OrdMap.empty in
+               let p = fromMaybe "" (List.index g.at xs) in
+               givenIn s seen g known p b (guessed known xs (argsGivenTo p [b] Nil))
+        _ -> Nothing
+
+  givenIn : St
+          -> List Assumed
+          -> Goal
+          -> Known
+          -> String
+          -> IR.Expr
+          -> Given
+          -> Maybe Given
+  givenIn s seen g known p b given = case usedAs
+      s
+      ({ goal = g, given = given } :: seen)
+      known
+      p
+      given
+      b of
+    Nothing -> Nothing
+    Just found ->
+      if List.length found == List.length given
+         && List.all (\m -> m) (List.zipWith sameMaybe found given)
+      then Just given
+      else givenIn s seen g known p b found
+
+  usedAs : St -> List Assumed -> Known -> String -> Given -> IR.Expr -> Maybe Given
+  usedAs s seen known p given (EVar x) = if x == p then Nothing else Just given
+  usedAs s seen known p given (EApp (EVar x) argv) =
+    usedAll
+      s
+      seen
+      known
+      p
+      (if x == p then met given (List.map (knownAt known) argv) else given)
+      argv
+  usedAs s seen known p given (EApp (EGlobal k) argv) =
+    let args = List.map (knownAt known) argv in
+    List.foldl
+      (\out q -> case snd q of
+       EVar x ->
+         if x == p
+         then meets out (givenAt s seen { key = k, at = fst q, args = args })
+         else out
+       ELam ys b ->
+         meets
+           out
+           (usedAs
+              s
+              seen
+              (withKnown
+                 ys
+                 (if Spec.rootOf k == k then Nil
+                  else fromMaybe Nil (givenAt s seen { key = k, at = fst q, args = args }))
+                 known)
+              p
+              given
+              b)
+       a -> meets out (usedAs s seen known p given a))
+      (Just given)
+      (indexed argv)
+  usedAs s seen known p given e = usedAll s seen known p given (IR.partsOnto e Nil)
+
+  usedAll : St -> List Assumed -> Known -> String -> Given -> List IR.Expr -> Maybe Given
+  usedAll s seen known p given es =
+    List.foldl
+      (\out e -> meets out (usedAs s seen known p given e))
+      (Just given)
+      es
+
+lacking : List String -> IR.Expr -> Given -> Bool
+lacking ys b given =
+  List.length ys < List.length given
+  || List.any
+    (\q -> isJust (snd q) && IR.countInWorklist (fst q) 0 [b] > 0)
+    (List.zip ys given)
+
+putIn : List String -> IR.Expr -> Given -> M IR.Expr
+putIn (y :: ys) b (Just c :: given) = do
+  b2 <- substCopies y c b
+  putIn ys b2 given
+putIn (y :: ys) b (Nothing :: given) = putIn ys b given
+putIn _ b _ = pure b
+
+lambdaGiven : List String -> IR.Expr -> Given -> M IR.Expr
+lambdaGiven ys b given = do
+  zs <- freshParams (max 0 (List.length given - List.length ys))
+  b2 <-
+    putIn
+      (List.append ys zs)
+      (if List.null zs then b else mkApp b (List.map (\z -> EVar z) zs))
+      given
+  pure (ELam (List.append ys zs) b2)
+
+givenEach : St -> Known -> String -> List IR.Expr -> List (Given, IR.Expr)
+givenEach s known k argv =
+  let args = List.map (knownAt known) argv in
+  List.map
+    (\q ->
+       ( (if Spec.rootOf k == k || not (isLambda (snd q)) then Nil
+          else fromMaybe Nil (givenAt s Nil { key = k, at = fst q, args = args }))
+       , snd q
+       ))
+    (indexed argv)
+
+lacksGiven : St -> Known -> IR.Expr -> Bool
+lacksGiven s known (EApp (EGlobal k) argv) =
+  List.any
+    (\q -> case snd q of
+     ELam ys b -> lacking ys b (fst q) || lacksGiven s (withKnown ys (fst q) known) b
+     a -> lacksGiven s known a)
+    (givenEach s known k argv)
+lacksGiven s known e = List.any (lacksGiven s known) (IR.partsOnto e Nil)
+
+givenPut : St -> Known -> IR.Expr -> M IR.Expr
+givenPut s known (EApp (EGlobal k) argv) = do
+  argv2 <-
+    traverseS
+      (\q -> case snd q of
+       ELam ys b -> do
+         b2 <- givenPut s (withKnown ys (fst q) known) b
+         if lacking ys b (fst q) then lambdaGiven ys b2 (fst q) else pure (ELam ys b2)
+       a -> givenPut s known a)
+      (givenEach s known k argv)
+  pure (EApp (EGlobal k) argv2)
+givenPut s known e = IR.traversePartsM (mo := instanceMonadM) (\_ q -> givenPut s known q) e
+
+handedRounds : Int
+handedRounds = 3
+
+handedIn : SK -> (IR.Expr -> IR.Expr) -> Int -> String -> IR.Expr -> M IR.Expr
+handedIn r own n h (ELam xs b) = do
+  s0 <- get
+  let s = { s0 | sp.all = OrdMap.insert h (ELam xs b) s0.sp.all }
+  let itself = List.foldl (\m x -> OrdMap.insert x (EVar x) m) OrdMap.empty xs
+  if n == 0 || not (lacksGiven s itself b) then pure (ELam xs b)
+  else do
+    b2 <- givenPut s itself b
+    e <- r.simp (ELam xs b2)
+    handedIn r own (n - 1) h (own e)
+handedIn r own n h e = pure e
+
+handsHandler : OrdMap.OrdMap String IR.Expr -> IR.Expr -> Bool
+handsHandler all (EApp f argv) =
+  List.any (handlerOf all) argv || List.any (handsHandler all) (f :: argv)
+handsHandler all e = List.any (handsHandler all) (IR.partsOnto e Nil)
+
+raisedCopy : SK -> Bool -> (IR.Expr -> IR.Expr) -> String -> IR.Expr -> M IR.Expr
+raisedCopy r handled own h b = do
+  b1 <- if handled then raiseLoop h (own b) else raise b
+  handedIn r own handedRounds h b1
+
 -- | what a copy asked for is known by: what it is as asked for (`b0`),
 -- | simplified as a definition is but with no copy asked for in it --
 -- | its calls of itself, the definitions it is made with inlined, seen
 -- | -- so that it is the same whoever asks for it, and whatever was
 -- | made before
-knowing : SK -> IR.Expr -> M IR.Expr
-knowing r b0 = do
+knowing : SK -> (IR.Expr -> M IR.Expr) -> IR.Expr -> M IR.Expr
+knowing r raised b0 = do
   saved <- get
   u <- ownSt
   u1 <- setOff True
   b1 <- r.simp b0
   b2 <- r.simp b1
-  b3 <- raise b2
+  b3 <- raised b2
   u2 <- backTo saved
   pure b3
+
+ownCalls : String -> String -> List Bool -> Shapes -> IR.Expr -> IR.Expr
+ownCalls g h marks sh b =
+  if List.null sh.vars then callsAs g h marks (sameArgs marks sh.args) b else b
 
 -- | the copy named `h` asked for: if it was not before, what it is
 -- | known by kept (to make it from, too) -- as the cache keeps it, if it
@@ -2367,7 +2689,15 @@ ask r own g xs b marks sh h d = do
     else do
       lam1 <- copy (ELam xs b)
       b0 <- specBody own g h marks sh lam1
-      b1 <- knowing r b0
+      b1 <-
+        knowing
+          r
+          (raisedCopy
+             r
+             (List.any (handlerOf s.sp.all) (markedOf marks sh.args))
+             (if own then \e -> e else ownCalls g h marks sh)
+             h)
+          b0
       u <- askedFor h b1 d
       u2 <- keepWith (freshTo h)
       markCopySafe h b1
@@ -2505,9 +2835,6 @@ posOf x i (a :: argv) = if isVar x a then i :: posOf x (i + 1) argv else posOf x
 othersOf : String -> List IR.Expr -> List IR.Expr
 othersOf x [] = Nil
 othersOf x (a :: argv) = if isVar x a then othersOf x argv else a :: othersOf x argv
-
-nameAt : Int -> List String -> String
-nameAt k ys = fromMaybe "" (List.index k ys)
 
 bodyTakes : (Follow -> String -> List IR.Expr -> Int)
           -> Follow
@@ -2789,10 +3116,6 @@ etaFor r g xs b argv = do
     etaLoop r g xs b argv p
   else pure (Nil, argv)
 
-isLambda : IR.Expr -> Bool
-isLambda (ELam _ _) = True
-isLambda _ = False
-
 etaMade : IR.Expr -> IR.Expr -> Bool
 etaMade a (ELam _ _) = not (isLambda (snd (letsOut a)))
 etaMade a e = False
@@ -2862,6 +3185,37 @@ specPast r g xs b argv = do
            (marksOf s.sp.kinds (knownMore s argv g) g xs b argv)
            (List.map (handlerOf s.sp.all) (List.drop (List.length xs) argv)))
 
+goesOnBy : String -> List String -> IR.Expr -> Bool
+goesOnBy g xs (EApp (EGlobal h) _) = h == g
+goesOnBy g xs (EApp (EVar x) _) = List.elem x xs
+goesOnBy g xs e = False
+
+takesPast : St -> String -> List String -> IR.Expr -> List IR.Expr -> Bool
+takesPast s g xs b argv =
+  not s.sp.off
+  && s.sp.count < specLimit
+  && not (Spec.rootOf g == g)
+  && List.length argv > List.length xs
+  && List.all IR.isValue (List.drop (List.length xs) argv)
+  && loops g b
+  && not (IR.sizeAbove handedSize b)
+  && List.all (goesOnBy g xs) (IR.waysList b)
+
+specTaking : SK -> String -> List String -> IR.Expr -> List IR.Expr -> M IR.Expr
+specTaking r g xs b argv = do
+  ys <- freshParams (List.length argv - List.length xs)
+  let marks = List.map (\_ -> False) argv
+  sh <- shapesOf marks argv
+  specShaped
+      r
+      False
+      g
+      (List.append xs ys)
+      (EApp b (List.map (\y -> EVar y) ys))
+      argv
+      marks
+      sh
+
 specHanded : SK -> String -> List String -> IR.Expr -> List IR.Expr -> M IR.Expr
 specHanded r g xs b argv = do
   e <- specLam r g xs b argv
@@ -2871,6 +3225,7 @@ specHanded r g xs b argv = do
      && List.length argv > List.length xs
      && List.any (handlerOf s.sp.all) (List.drop (List.length xs) argv)
   then specPast r g xs b argv
+  else if stillCall g e && takesPast s g xs b argv then specTaking r g xs b argv
   else pure e
 
 -- | a call of a definition not inlined: of a copy of it, if one may be
@@ -3432,7 +3787,8 @@ makeFresh h b0 = do
   u2 <- ownSt
   b1 <- simplifier.simp b0
   b2 <- simplifier.simp b1
-  b3 <- raise b2
+  s <- get
+  b3 <- raisedCopy simplifier (handsHandler s.sp.all b0) (\b -> b) h b2
   t <- getTouched
   u3 <- keepWith (\k -> madeFreshTo h t (touchedTo outer k))
   pure b3
@@ -3488,7 +3844,13 @@ makeAgain h b = do
       (touchedTo (fromMaybe Nil (OrdMap.lookup h s.kp.madeFresh)))
   u2 <- ownSt
   b1 <- simplifier.simp b
-  b2 <- raise b1
+  b2 <-
+    raisedCopy
+      simplifier
+      (maybe False (handsHandler s.sp.all) (OrdMap.lookup h s.sp.recipes))
+      (\e -> e)
+      h
+      b1
   t <- getTouched
   u3 <- keepWith (\k -> madeFreshTo h t (touchedTo outer k))
   pure b2
