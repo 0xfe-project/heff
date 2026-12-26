@@ -715,9 +715,9 @@ static void bc_paid_by(HeffShare *s) {
   heff_share_let_go(before);
 }
 
-static void *bc_step_paid_by(void *s) {
+static void *bc_step_paid_by(V custodian) {
   HeffShare *before = heff_share_kept(bc_paying);
-  bc_paid_by(s);
+  bc_paid_by(bc_share_in(custodian));
   return before;
 }
 
@@ -2602,7 +2602,7 @@ static void bc_start(BcAct *a) {
       if (a->custody) {
         gv = heff_reactor_giving(g, NTAG(TAG_MkUnit));
         bc_owned_by(a->custody, gv);
-        heff_group_of(g)->payer = bc_share_in(a->custody);
+        if (bc_share_in(a->custody)) heff_group_of(g)->payer = heff_dup(a->custody);
       }
     }
     V e[3] = { heff_int(own), gv, heff_dup(race) };
