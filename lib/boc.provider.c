@@ -319,6 +319,9 @@ struct BcBehaviour {
   int nknown;
   int64_t ws, rs;
   BcAct *act;
+#ifdef HEFF_CUSTODY_LOCK
+  HeffShare *gate;  // the share it is next to be let through by
+#endif
   // (what the thread running it reads and writes, and what the room's
   // reuse reads, on a line: the cowns it still waits at, what it runs
   // and holds, who still has the room -- the thread running it, until
@@ -338,6 +341,9 @@ struct BcBehaviour {
   V cond;    // Nothing, or Just (t -> Bool)
   BcRequest *req;  // `few`, where the cowns are as few
   BcRequest few[2];
+#ifdef HEFF_CUSTODY_LOCK
+  HeffShare *share;  // what its cpu time is charged to
+#endif
   // (what the context that spawned it knew, captured for its body, on a
   // line of its own: read once, by the thread that runs it, as it ends)
   _Alignas(BC_LINE) BcKnown kfew[4];
@@ -366,6 +372,9 @@ struct BcPool {
   BcOwn *own;
   int wanted;
   atomic_int waking;
+#ifdef HEFF_CUSTODY_LOCK
+  atomic_llong sharing;  // how many of `live` are charged to a share
+#endif
 };
 
 static void bc_wait_less(BcWait *w) {
@@ -510,6 +519,265 @@ static void bc_movable(BcBehaviour *b) {
 }
 
 static void bc_thread_more(BcPool *pl);
+
+// Shares of the cpu -----------------------------------------------------------
+//
+// A behaviour spawned where a custodian with a share of the cpu is
+// current, or one under it, is charged the cpu time its thread spends
+// on it, at that custodian's share and at each above.  It holds its
+// cowns already as it comes to be run: a share overdrawn then delays
+// it, its cowns still held, behind those the share already delays, and
+// a thread of the pool's own, asleep until then, puts it with those
+// ready once the share is paid back.  Those that thread lets through
+// are as many as the pool has workers at most, each to run whatever
+// the share is by then: so each delayed is run in the end, and the
+// share overdrawn by no more than a body or an act on each worker.
+//
+// A thread charges what it has spent once that is `BC_SHARE_SETTLED_NS`
+// or it goes on to what another share pays for, or none: small bodies
+// settle many at a time.  A body's time is known only as it ends, and
+// the share, looked at meanwhile, may have been full and lost what the
+// body was using: that much of what was lost since the thread began
+// pays for it.
+
+#ifdef HEFF_CUSTODY_LOCK
+#define BC_SHARE_NAP_NS 1000000
+#define BC_SHARE_SETTLED_NS 100000
+#define BC_SHARE_NAP_MOST_NS 3600000000000
+
+static pthread_mutex_t bc_shares_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bc_shares_changed;
+static HeffShare *bc_shares_delaying;
+static pthread_t bc_share_timer;
+static int bc_share_timer_on, bc_share_timer_ending;
+static int64_t bc_share_timer_wakes = INT64_MAX;
+
+static HEFF_TLS HeffShare *bc_paying;
+static HEFF_TLS int64_t bc_paying_from;
+static HEFF_TLS double *bc_lost_before;
+static HEFF_TLS int bc_lost_cap;
+
+static void bc_share_timer_start(BcPool *pl);
+static void bc_queued(BcBehaviour *b);
+static void bc_ready(BcBehaviour *b);
+
+#ifdef _WIN32
+static int64_t bc_now_ns(void) { return heff_now_ms() * 1000000; }
+
+static int64_t bc_cpu_ns(void) {
+  FILETIME made, ended, kernel, user;
+  GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user);
+  return 100 * (int64_t)((((uint64_t)kernel.dwHighDateTime + user.dwHighDateTime) << 32)
+                         + kernel.dwLowDateTime + user.dwLowDateTime);
+}
+#else
+static int64_t bc_clock_ns(clockid_t clock) {
+  struct timespec t;
+  clock_gettime(clock, &t);
+  return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static int64_t bc_now_ns(void) { return bc_clock_ns(CLOCK_MONOTONIC); }
+static int64_t bc_cpu_ns(void) { return bc_clock_ns(CLOCK_THREAD_CPUTIME_ID); }
+#endif
+
+static HeffShare *bc_share_in(V custodian) {
+  return custodian ? ((HeffCustody *)heff_foreign_ptr(custodian))->share : NULL;
+}
+
+static inline HeffShare *bc_share_here(void) {
+  if (!__atomic_load_n(&heff_shares_made, __ATOMIC_RELAXED)) return NULL;
+  V env = heff_custody_env;
+  return env && heff_tag_of(env) == TAG_Just ? bc_share_in(heff_field(env, 0)) : NULL;
+}
+
+static inline HeffShare *bc_share_of(BcBehaviour *b) { return b->share; }
+
+static inline void bc_charged_to(BcBehaviour *b, HeffShare *s) { b->share = b->gate = heff_share_kept(s); }
+
+static inline void bc_share_left(BcBehaviour *b) {
+  if (b->share) heff_share_let_go(b->share);
+}
+
+static inline void bc_sharing(BcBehaviour *b, int more) {
+  if (b->share) atomic_fetch_add_explicit(&b->pool->sharing, more, memory_order_relaxed);
+}
+
+static int64_t bc_piled(BcPool *pl) {
+  return atomic_load_explicit(&pl->live, memory_order_relaxed)
+         - atomic_load_explicit(&pl->sharing, memory_order_relaxed);
+}
+
+static inline void bc_share_credit(HeffShare *s, double credit) {
+  __atomic_store(&s->credit, &credit, __ATOMIC_RELAXED);
+}
+
+static inline int bc_share_open(HeffShare *s) {
+  double credit;
+  __atomic_load(&s->credit, &credit, __ATOMIC_RELAXED);
+  return credit >= 0;
+}
+
+static inline int bc_share_queued(HeffShare *s) { return __atomic_load_n(&s->first, __ATOMIC_RELAXED) != NULL; }
+
+static void bc_share_counted(HeffShare *s, int64_t now) {
+  double most = s->cores * HEFF_SHARE_KEPT_NS;
+  double credit = s->credit + s->cores * (double)(now - s->counted);
+  s->counted = now;
+  if (credit > most) {
+    s->lost += credit - most;
+    credit = most;
+  }
+  bc_share_credit(s, credit);
+}
+
+static int64_t bc_share_due(HeffShare *s, int64_t now) {
+  double wait = -s->credit / s->cores;
+  if (!(wait < BC_SHARE_NAP_MOST_NS)) return now + BC_SHARE_NAP_MOST_NS;
+  return now + (wait > BC_SHARE_NAP_NS ? (int64_t)wait + 1 : BC_SHARE_NAP_NS);
+}
+
+static void bc_share_delays(HeffShare *s, BcBehaviour *b, int64_t now) {
+  b->after = NULL;
+  if (s->first) s->last->after = b;
+  else __atomic_store_n(&s->first, b, __ATOMIC_RELAXED);
+  s->last = b;
+  if (s->delaying) return;
+  s->delaying = 1;
+  s->due = bc_share_due(s, now);
+  s->next = bc_shares_delaying;
+  bc_shares_delaying = heff_share_kept(s);
+  if (!bc_share_timer_on) bc_share_timer_start(b->pool);
+  else if (s->due < bc_share_timer_wakes) pthread_cond_signal(&bc_shares_changed);
+}
+
+static BcBehaviour **bc_share_lets_through(HeffShare *s, int most, BcBehaviour **end) {
+  while (s->first && s->credit >= 0 && most-- > 0) {
+    BcBehaviour *b = s->first;
+    __atomic_store_n(&s->first, b->after, __ATOMIC_RELAXED);
+    b->gate = s->above;
+    b->after = NULL;
+    *end = b;
+    end = &b->after;
+  }
+  return end;
+}
+
+static int bc_share_gates(BcBehaviour *b) {
+  while (b->gate && !bc_share_queued(b->gate) && bc_share_open(b->gate)) b->gate = b->gate->above;
+  if (!b->gate) return 1;
+  bc_movable(b);
+  HeffShare *s = b->gate;
+  pthread_mutex_lock(&bc_shares_mu);
+  int64_t now = bc_now_ns();
+  for (; s; s = s->above) {
+    bc_share_counted(s, now);
+    if (s->first || s->credit < 0) break;
+  }
+  b->gate = s;
+  if (s) bc_share_delays(s, b, now);
+  pthread_mutex_unlock(&bc_shares_mu);
+  return !s;
+}
+
+static inline int bc_share_admits(BcBehaviour *b) { return !b->gate || bc_share_gates(b); }
+
+static void bc_paid_by(HeffShare *s) {
+  HeffShare *before = bc_paying;
+  int64_t cpu = bc_cpu_ns();
+  double spent = (double)(cpu - bc_paying_from);
+  int cap = s && s->depth > bc_lost_cap ? 2 * s->depth : 0;
+  double *more = cap ? heff_alloc((size_t)cap * sizeof *more) : NULL, *had = NULL;
+  int i = 0;
+  pthread_mutex_lock(&bc_shares_mu);
+  int64_t now = bc_now_ns();
+  for (HeffShare *a = before; a; a = a->above, i++) {
+    bc_share_counted(a, now);
+    double back = a->lost - bc_lost_before[i];
+    back = back < 0 ? 0 : back < spent ? back : spent;
+    a->lost -= back;
+    bc_share_credit(a, a->credit + back - spent);
+  }
+  if (more) {
+    had = bc_lost_before;
+    bc_lost_before = more;
+    bc_lost_cap = cap;
+  }
+  i = 0;
+  for (HeffShare *a = s; a; a = a->above, i++) {
+    bc_share_counted(a, now);
+    bc_lost_before[i] = a->lost;
+  }
+  pthread_mutex_unlock(&bc_shares_mu);
+  free(had);
+  bc_paying = heff_share_kept(s);
+  bc_paying_from = cpu;
+  heff_share_let_go(before);
+}
+
+static void *bc_step_paid_by(void *s) {
+  HeffShare *before = heff_share_kept(bc_paying);
+  bc_paid_by(s);
+  return before;
+}
+
+static void bc_step_paid(void *before) {
+  bc_paid_by(before);
+  heff_share_let_go(before);
+}
+
+static inline void bc_share_begins(BcBehaviour *b) {
+  if (b->share != bc_paying) bc_paid_by(b->share);
+}
+
+static inline void bc_share_ends(BcBehaviour *b) {
+  if (b->share && bc_cpu_ns() - bc_paying_from >= BC_SHARE_SETTLED_NS) bc_paid_by(b->share);
+}
+
+static inline void bc_share_rests(void) {
+  if (bc_paying) bc_paid_by(NULL);
+}
+
+static void bc_share_next_of(HeffShare *s) {
+  BcBehaviour *through = NULL, **end = &through;
+  pthread_mutex_lock(&bc_shares_mu);
+  for (; s; s = s->above) end = bc_share_lets_through(s, 1, end);
+  pthread_mutex_unlock(&bc_shares_mu);
+  for (BcBehaviour *next; through; through = next) {
+    next = through->after;
+    bc_ready(through);
+  }
+}
+
+static inline void bc_share_next(BcBehaviour *b) {
+  for (HeffShare *s = b->share; s; s = s->above)
+    if (bc_share_queued(s) && bc_share_open(s)) {
+      bc_share_next_of(s);
+      return;
+    }
+}
+
+static void bc_share_thread_ends(void) {
+  free(bc_lost_before);
+  bc_lost_before = NULL;
+  bc_lost_cap = 0;
+}
+#else
+static inline void *bc_share_here(void) { return NULL; }
+static inline void *bc_share_in(V custodian) { return NULL; }
+static inline void *bc_share_of(BcBehaviour *b) { return NULL; }
+static inline void bc_charged_to(BcBehaviour *b, void *s) {}
+static inline void bc_share_left(BcBehaviour *b) {}
+static inline void bc_sharing(BcBehaviour *b, int more) {}
+static inline int64_t bc_piled(BcPool *pl) { return atomic_load_explicit(&pl->live, memory_order_relaxed); }
+static inline int bc_share_admits(BcBehaviour *b) { return 1; }
+static inline void bc_share_begins(BcBehaviour *b) {}
+static inline void bc_share_ends(BcBehaviour *b) {}
+static inline void bc_share_rests(void) {}
+static inline void bc_share_next(BcBehaviour *b) {}
+static inline void bc_share_thread_ends(void) {}
+static inline void bc_share_timer_end(void) {}
+#endif
 
 // Causality -------------------------------------------------------------------
 //
@@ -1062,7 +1330,7 @@ static void bc_spawned(BcBehaviour *b, BcCtx *h, BcBehaviour *also) {
   if (wanted != few) free(wanted);
   BcPool *pl = b->pool;
   bc_resolve(b);
-  if (waiting && h->seq > BC_AHEAD_SPAWNS && pl && atomic_load_explicit(&pl->live, memory_order_relaxed) > BC_AHEAD)
+  if (waiting && h->seq > BC_AHEAD_SPAWNS && pl && bc_piled(pl) > BC_AHEAD)
     bc_held_back(pl);
 }
 
@@ -1274,7 +1542,7 @@ static void bc_held_back(BcPool *pl) {
     // go at the line would be held again at its next spawn, and the
     // runners, which have just emptied their queues, would wait for it
     // each time)
-    if (atomic_load_explicit(&pl->live, memory_order_relaxed) <= BC_AHEAD - BC_AHEAD / 4) return;
+    if (bc_piled(pl) <= BC_AHEAD - BC_AHEAD / 4) return;
   }
 }
 
@@ -1559,6 +1827,7 @@ static void bc_behaviour_drop(BcBehaviour *b) {
   bc_drop_later(&bc_drops[0], b->cs);
   bc_drop_later(&bc_drops[1], b->body);
   if (b->cond) heff_drop(b->cond);
+  bc_share_left(b);
   bc_room_let_go(b);
 }
 
@@ -1669,6 +1938,8 @@ static void bc_behave(BcPool *pl, V cs, V body, V cond, int64_t ws, int64_t rs) 
   atomic_init(&b->pending, 1);
   atomic_store_explicit(&b->deps, NULL, memory_order_release);
   bc_pool_more(pl);
+  bc_charged_to(b, bc_share_here());
+  bc_sharing(b, 1);
   bc_spawned(b, bc_ctx_here(), NULL);
   return;
 twice:
@@ -1738,6 +2009,7 @@ static BcBehaviour *bc_again(BcBehaviour *b) {
   nb->serial = bc_numbered();
   atomic_init(&nb->pending, 1);
   atomic_store_explicit(&nb->deps, NULL, memory_order_release);
+  bc_charged_to(nb, bc_share_of(b));
   b->cs = b->body = b->cond = 0;
   return nb;
 }
@@ -1777,6 +2049,7 @@ static void bc_wake(BcWait *w, BcBehaviour *by) {
   BcBehaviour *b = w->b;
   BcPool *pl = b->pool;
   bc_pool_more(pl);
+  bc_sharing(b, 1);
   pthread_mutex_lock(&pl->mu);
   bc_unparked(pl, w);
   pthread_mutex_unlock(&pl->mu);
@@ -2064,6 +2337,7 @@ struct BcAct {
   BcAct *next;
   V arm[2];
   int race;
+  int admitted;
   V custody;
   V turn;
 };
@@ -2210,6 +2484,9 @@ static void bc_act_behaviour(BcPool *pl, BcAct *a) {
   b->serial = bc_numbered();
   atomic_init(&b->pending, 0);
   atomic_store_explicit(&b->deps, NULL, memory_order_release);
+  a->admitted = 1;
+  bc_charged_to(b, bc_share_in(a->custody));
+  bc_sharing(b, 1);
   bc_pool_more(pl);
   bc_enqueue(b);
 }
@@ -2222,6 +2499,7 @@ static void bc_await(BcPool *pl, V arm0, V arm1) {
   a->arm[0] = arm0;
   a->arm[1] = arm1;
   a->race = arm1 != 0;
+  a->admitted = 0;
   V env = heff_custody_env;
   a->custody = env && heff_tag_of(env) == TAG_Just ? heff_dup(heff_field(env, 0)) : 0;
   BcTurn *t = heff_alloc(sizeof(BcTurn));
@@ -2324,6 +2602,7 @@ static void bc_start(BcAct *a) {
       if (a->custody) {
         gv = heff_reactor_giving(g, NTAG(TAG_MkUnit));
         bc_owned_by(a->custody, gv);
+        heff_group_of(g)->payer = bc_share_in(a->custody);
       }
     }
     V e[3] = { heff_int(own), gv, heff_dup(race) };
@@ -2350,10 +2629,16 @@ static void bc_start(BcAct *a) {
 // (the acts given this worker started, in the order given, each then no
 // longer counted as given)
 static void bc_start_all(BcPool *pl) {
+  bc_share_rests();
   while (bc_inbox) {
     BcAct *a = bc_inbox;
     bc_inbox = a->next;
     if (!bc_inbox) bc_inbox_last = NULL;
+    if (!a->admitted && bc_share_in(a->custody)) {
+      bc_act_behaviour(pl, a);
+      bc_pool_less(pl);
+      continue;
+    }
     bc_start(a);
     bc_hold_update(pl);
     bc_pool_less(pl);
@@ -2363,6 +2648,7 @@ static void bc_start_all(BcPool *pl) {
 // (this worker's reactor looked at, waiting where `wait` until an act of
 // it is done or a behaviour is ready: the rest of each act done run)
 static void bc_poll(BcPool *pl, int wait) {
+  bc_share_rests();
   bc_polling = 1;
   heff_drop(heff_reactor_finished(bc_group, wait));
   bc_polling = 0;
@@ -2490,13 +2776,17 @@ static void bc_body_end(BcBehaviour *b) {
 
 static void bc_run_behaviour(BcBehaviour *b) {
   BcPool *pl = b->pool;
+  if (!bc_share_admits(b)) return;
   if (b->act) {
     bc_inboxed(pl, b->act);
     b->act = NULL;
+    bc_sharing(b, -1);
+    bc_share_left(b);
     bc_behaviour_free(b);
     bc_pool_less(pl);
     return;
   }
+  bc_share_begins(b);
   BcCtx *was = bc_now;
   bc_body_begin(b);
   bc_now = &bc_body;
@@ -2564,8 +2854,11 @@ static void bc_run_behaviour(BcBehaviour *b) {
   bc_in_body = 0;
   bc_body_end(b);
   bc_now = was;
+  bc_share_ends(b);
   bc_behaved_all(b);
   bc_done(b);
+  bc_sharing(b, -1);
+  bc_share_next(b);
   bc_behaviour_drop(b);
   bc_pool_less(pl);
 }
@@ -2585,6 +2878,103 @@ static BcBehaviour *bc_shared_take(BcPool *pl) {
   pthread_mutex_unlock(&pl->mu);
   return b;
 }
+
+#ifdef HEFF_CUSTODY_LOCK
+static void bc_share_nap(int64_t ns) {
+#if defined(__APPLE__) || defined(_WIN32)
+  struct timespec t = { ns / 1000000000, ns % 1000000000 };
+  pthread_cond_timedwait_relative_np(&bc_shares_changed, &bc_shares_mu, &t);
+#else
+  int64_t until = bc_now_ns() + ns;
+  struct timespec t = { until / 1000000000, until % 1000000000 };
+  pthread_cond_timedwait(&bc_shares_changed, &bc_shares_mu, &t);
+#endif
+}
+
+static BcBehaviour *bc_shares_let_through(int64_t now, int most) {
+  BcBehaviour *through = NULL, **end = &through;
+  for (HeffShare **at = &bc_shares_delaying; *at;) {
+    HeffShare *s = *at;
+    if (s->due <= now) {
+      bc_share_counted(s, now);
+      end = bc_share_lets_through(s, most, end);
+      if (!s->first) {
+        *at = s->next;
+        s->delaying = 0;
+        heff_share_let_go(s);
+        continue;
+      }
+      s->due = bc_share_due(s, now);
+    }
+    at = &s->next;
+  }
+  return through;
+}
+
+static int64_t bc_shares_due(int64_t now) {
+  int64_t due = INT64_MAX;
+  for (HeffShare *s = bc_shares_delaying; s; s = s->next)
+    if (s->due < due) due = s->due;
+  return due < now + BC_SHARE_NAP_NS ? now + BC_SHARE_NAP_NS : due;
+}
+
+static void *bc_share_timer_run(void *u) {
+  BcWorkerStart *start = u;
+  BcPool *pl = start->pl;
+  heff_dir_take(start->dir);
+  free(start);
+  pthread_mutex_lock(&bc_shares_mu);
+  while (!bc_share_timer_ending) {
+    int64_t now = bc_now_ns();
+    BcBehaviour *through = bc_shares_let_through(now, pl->n);
+    if (through) {
+      pthread_mutex_unlock(&bc_shares_mu);
+      for (BcBehaviour *next; through; through = next) {
+        next = through->after;
+        bc_queued(through);
+      }
+      pthread_mutex_lock(&bc_shares_mu);
+      continue;
+    }
+    bc_share_timer_wakes = bc_shares_due(now);
+    if (bc_shares_delaying) bc_share_nap(bc_share_timer_wakes - now);
+    else pthread_cond_wait(&bc_shares_changed, &bc_shares_mu);
+  }
+  pthread_mutex_unlock(&bc_shares_mu);
+  heff_thread_end();
+  return NULL;
+}
+
+static void bc_share_timer_start(BcPool *pl) {
+  pthread_condattr_t attr;
+  pthread_condattr_init(&attr);
+#if !defined(__APPLE__) && !defined(_WIN32)
+  pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+  pthread_cond_init(&bc_shares_changed, &attr);
+  pthread_condattr_destroy(&attr);
+  BcWorkerStart *start = heff_alloc(sizeof(BcWorkerStart));
+  start->pl = pl;
+  start->dir = heff_dir_copy();
+  if (heff_thread_start(&bc_share_timer, bc_share_timer_run, start) != 0) heff_fail("boc: cannot start a thread");
+  bc_share_timer_on = 1;
+}
+
+static void bc_share_timer_end(void) {
+  pthread_mutex_lock(&bc_shares_mu);
+  int on = bc_share_timer_on;
+  bc_share_timer_ending = 1;
+  if (on) pthread_cond_signal(&bc_shares_changed);
+  pthread_mutex_unlock(&bc_shares_mu);
+  if (on) pthread_join(bc_share_timer, NULL);
+  bc_share_timer_on = bc_share_timer_ending = 0;
+  while (bc_shares_delaying) {
+    HeffShare *s = bc_shares_delaying;
+    bc_shares_delaying = s->next;
+    heff_share_let_go(s);
+  }
+}
+#endif
 
 // (a worker: its slot run, then its own queue -- those ready first
 // every `BC_BATCH`, so that main's are not passed over -- then those
@@ -2663,6 +3053,7 @@ static void *bc_worker(void *u) {
       bc_aged(pl);
       continue;
     }
+    bc_share_rests();
     // (a while looked at before sleeping: a behaviour readied soon after
     // by another thread taken without a wake; not where acts are pending,
     // which are waited for in the reactor instead)
@@ -2759,6 +3150,7 @@ static void *bc_worker(void *u) {
   bc_spares.cap = 0;
   free(bc_blocks);
   bc_blocks = NULL;
+  bc_share_thread_ends();
   heff_thread_end();
   return NULL;
 }
@@ -2802,6 +3194,11 @@ static BcPool *bc_pool(void) {
   memset(pl->own, 0, (size_t)n * sizeof(BcOwn));
   pl->wanted = 0;
   atomic_init(&pl->waking, 0);
+#ifdef HEFF_CUSTODY_LOCK
+  atomic_init(&pl->sharing, 0);
+  heff_step_paid_by = bc_step_paid_by;
+  heff_step_paid = bc_step_paid;
+#endif
   pthread_mutex_lock(&pl->mu);
   bc_thread_more(pl);
   pthread_mutex_unlock(&pl->mu);
@@ -2853,6 +3250,7 @@ static void bc_drain(BcPool *pl) {
   pthread_mutex_unlock(&pl->mu);
   for (int i = 0; i < np; i++) heff_reactor_wake_group(woken[i]);
   for (int i = 0; i < pl->started; i++) pthread_join(pl->threads[i], NULL);
+  bc_share_timer_end();
   while (dropped) {
     BcWait *next = dropped->next;
     bc_behaviour_drop(dropped->b);

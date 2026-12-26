@@ -15,6 +15,7 @@ boc. Which to reach for:
 | a pure function of each of a list, on every core                    | `BOC.parMap f xs k`                                                     |
 | things ended together: connections, commands, files                 | custodian: `with k := Custodian.custody do ...`, `Custodian.shutdown k` |
 | a time limit on what a block waits for                              | `with k := Custodian.limited (time := d) do ...`                        |
+| a share of the cpu for what a block spawns                          | `with k := Custodian.limited (cpu := 0.5) do ...`                       |
 | values made one at a time, as they are asked for                    | stream: `Stream.yield`, `Stream.source`                                 |
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
@@ -127,8 +128,8 @@ it at once, on whichever thread it waits: the operation answers
 no error to answer and comes back early. A wait begun in a custodian
 already shut down ends at once.
 
-A custodian may have limits, and shuts itself down once one runs out.
-Time is the one there is now, `time d`; its waits end `ETIMEDOUT`:
+A custodian may have limits, `time` and `cpu`. It shuts itself down once
+its time runs out, its waits ended `ETIMEDOUT`:
 
 ```haskell
 import co
@@ -153,6 +154,32 @@ the errors it was given: that is no answer to what it was asked. A time
 limit inside another ends at the earlier, as the outer one's shutdown
 shuts down the inner. A body that computes without waiting is not
 stopped by its time limit; that is std.fuel's `limited`.
+
+`Custodian.limited (cpu := 0.5)` holds the behaviours spawned in the
+custodian, and in those under it, to half of one core between them;
+`2.0` is two cores. It is a rate and never runs out: once they have
+computed more than their share, the next behaviour starts later, holding
+its cowns, so the order on a cown is as ever. A sleep or a read costs
+nothing, and what the `with`'s own body computes is not charged:
+
+```haskell
+import boc as BOC
+import co
+import custodian as Custodian
+import std.io
+
+-- | a hundred behaviours on one cown, computing for half of one core
+main : Co (BOC.boc <+> Custodian.custodian <+> stdio) Unit
+main = do
+  total <- BOC.newCown 0
+  _ <-
+    with k := Custodian.limited (cpu := 0.5) do
+      for n in List.range 1 100 do
+        with t := total do
+          t := t + List.sum (List.range 1 n)
+  with t := total do
+    print (show t)
+```
 
 ## The others
 

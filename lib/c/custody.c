@@ -35,6 +35,53 @@
 
 typedef struct HeffDueQ HeffDueQ;
 
+// A share of the cpu, `cores` of it: what the behaviours of a custodian
+// may still compute at once, `credit` ns of it as of `counted`, less
+// than none where they have computed more than was theirs.  What is not
+// used within `HEFF_SHARE_KEPT_NS` is `lost`.  boc charges and delays;
+// a share outlives its custodian where a behaviour is still charged to
+// it.
+#define HEFF_SHARE_KEPT_NS 100000000
+
+typedef struct HeffShare {
+  struct HeffShare *above;
+  int depth;
+  int64_t refs;
+  double cores, credit, lost;
+  int64_t counted, due;
+  struct BcBehaviour *first, *last;
+  struct HeffShare *next;
+  int delaying;
+} HeffShare;
+
+static int heff_shares_made;
+
+static HeffShare *heff_share_kept(HeffShare *s) {
+  if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+  return s;
+}
+
+static void heff_share_let_go(HeffShare *s) {
+  while (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    HeffShare *above = s->above;
+    free(s);
+    s = above;
+  }
+}
+
+static HeffShare *heff_share_of(double cores, HeffShare *above) {
+  HeffShare *s = heff_alloc(sizeof *s);
+  memset(s, 0, sizeof *s);
+  s->above = heff_share_kept(above);
+  s->depth = above ? above->depth + 1 : 1;
+  s->refs = 1;
+  s->cores = cores;
+  s->credit = cores * HEFF_SHARE_KEPT_NS;
+  s->counted = heff_now_ms() * 1000000;
+  __atomic_store_n(&heff_shares_made, 1, __ATOMIC_RELAXED);
+  return s;
+}
+
 typedef struct HeffCustody {
   V *stops, *kids;
   Fgn **things;
@@ -46,6 +93,7 @@ typedef struct HeffCustody {
   HeffWait *waits;
   int64_t until;
   int cut;
+  HeffShare *share;
 } HeffCustody;
 
 // (what a shutdown takes out to run: a `stop`, and whose it was)
