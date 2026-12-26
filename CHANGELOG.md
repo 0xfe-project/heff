@@ -5,6 +5,7 @@
 ### Library
 
 - What is open is a `Port`, once `File`, and its reads and writes moved from std.file to std.port: `File.writeString f s` is `Port.write p s`, `File.copyOpen` is `Port.copy`, and `readLine`, `close`, `seek`, `withStdout` and the rest keep their names. std.file keeps `open` and `stat`.
+- `with k := Custodian.limited (cpu := 0.5) do` holds the behaviours spawned in `k` to half of one core, by starting them later; it goes with `time`. In C alone.
 
 ### Compiler and tools
 

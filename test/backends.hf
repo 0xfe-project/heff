@@ -4901,24 +4901,25 @@ misuse = do
             }
             r))
 
--- | a page's program, run by Node.js, that abandons with words where
--- | nothing catches it: said as a C program says it, the process ended
--- | by 1
-misusePage : {e : HFunctor}
-           -> {{chk : check <: e}}
-           -> {{sys : process <: e}}
-           -> {{disk : filesystem <: e}}
-           -> {{fx : exception FileError <: e}}
-           -> Co e Unit
-misusePage = do
+-- (a page's program of test/node/, run by Node.js, that ends by 1,
+-- saying `why`)
+pageEnded : {e : HFunctor}
+          -> {{chk : check <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> String
+          -> String
+          -> Co e Unit
+pageEnded name why = do
   root <- given "HEFF_TEST_ROOT"
   working <- workingDir
-  let script = show working ^ "/misuse-page.js"
+  let script = show working ^ "/" ^ name ^ ".js"
   made <-
     heffIn
       root
       [ "compile"
-      , "test/node/misuse-page.hf"
+      , "test/node/" ^ name ^ ".hf"
       , script
       , "--name"
       , "main"
@@ -4931,10 +4932,35 @@ misusePage = do
         (against
            "main"
            { out = Just ""
-           , err = Just "heff: Unsafe.set: index 5 out of range for length 3\n"
+           , err = Just ("heff: " ^ why ^ "\n")
            , status = Exited 1
            }
            r)
+
+-- | a page's program, run by Node.js, that abandons with words where
+-- | nothing catches it: said as a C program says it, the process ended
+-- | by 1
+misusePage : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> Co e Unit
+misusePage =
+  pageEnded "misuse-page" "Unsafe.set: index 5 out of range for length 3"
+
+-- | a custodian's share of the cpu in a page: refused, the process ended
+-- | by 1
+sharePage : {e : HFunctor}
+          -> {{chk : check <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> Co e Unit
+sharePage =
+  pageEnded
+    "share-page"
+    "a custodian's share of the cpu (`limited (cpu := ...)`) is not kept in JavaScript, which has no clock of a behaviour's cpu time"
 
 -- | a panic while a command started runs beside the program, by C alone:
 -- | the program ends by 1, the panic said, and the command is ended with
@@ -5076,6 +5102,136 @@ bocCustody = do
          , status = Exited 1
          }
          r2)
+
+-- (`"1m2.345s"`, as `times` writes a time, in milliseconds)
+timesMs : String -> Int
+timesMs s = case String.split "m" (replaced "s" "" s) of
+  minutes :: seconds :: _ -> case String.split "." seconds of
+    whole :: part :: _ ->
+      fromMaybe 0 (parseInt minutes) * 60000
+      + fromMaybe 0 (parseInt whole) * 1000
+      + fromMaybe 0 (parseInt (String.slice 0 3 part))
+    _ -> 0
+  _ -> 0
+
+-- (the cpu time of the shell's commands, the last line of `times`)
+cpuMs : String -> Int
+cpuMs line = List.sum (List.map timesMs (String.words line))
+
+-- (a program that says how many of its behaviours were run in order, and
+-- in how many milliseconds: its process's cpu time near `percent` of
+-- that many, of a core)
+sharedOut : String -> Int -> Int -> Ran -> List String
+sharedOut name count percent r = case String.lines r.out of
+  said1 :: took :: _ :: cpu :: _ ->
+    let wall : Int = fromMaybe 0 (parseInt took) in
+    let spent : Int = cpuMs cpu in
+    if succeeded r
+      && r.err == ""
+      && said1 == "in order: " ^ show count
+      && spent * 100 <= wall * percent * 13 / 10 + 20000
+      && spent * 100 >= wall * percent * 4 / 10
+    then Nil
+    else [ name
+           ^ ": "
+           ^ show spent
+           ^ " ms of cpu in "
+           ^ show wall
+           ^ " ms, wanted "
+           ^ show percent
+           ^ "%\n"
+           ^ said r
+         ]
+  _ -> [name ^ ": " ^ said r]
+
+-- (boc-share.hf's program given `name`)
+shareRan : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> List String
+         -> String
+         -> (Ran -> List String)
+         -> Co e (List String)
+shareRan bins name wrong =
+  eachRan
+    bins
+    (\b ->
+       { command = "sh"
+       , args = ["-c", "\"$0\" \"$1\" && times", b, name]
+       , timeout = 60000
+       })
+    wrong
+
+-- (... and what it says, before the shell's `times`)
+shareSaid : {e : HFunctor}
+          -> {{chk : check <: e}}
+          -> {{sys : process <: e}}
+          -> List String
+          -> String
+          -> List String
+          -> Co e (List String)
+shareSaid bins name lines =
+  shareRan bins name (\(r : Ran) ->
+    let n : Int = List.length lines in
+    if succeeded r
+      && r.err == ""
+      && List.take n (String.lines r.out) == lines
+    then Nil
+    else [name ^ ": wanted " ^ debug lines ^ "\n" ^ said r])
+
+-- | a custodian's share of the cpu, by C alone: the process's cpu time
+-- | near the share of the time passed, for behaviours, a long one among
+-- | them, on many workers, under two shares, and in acts awaited; every
+-- | behaviour delayed run, in order, once the custodian's time ran out
+-- | or it was shut down; sleeps not charged; a custodian beside it not
+-- | delayed; shares that are none; and the program exited while one is
+-- | delayed.  `HEFF_TSAN=1`: built with ThreadSanitizer too, and run
+-- | again
+bocShare : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> Co e Unit
+bocShare = do
+  bin <- built "test/node/boc-share.hf" "main" Nil ""
+  bins <- withTsan bin
+  half <- shareRan bins "half" (sharedOut "half" 161 50)
+  cores <- shareRan bins "cores" (sharedOut "cores" 800 200)
+  nested <- shareRan bins "nested" (sharedOut "nested" 160 50)
+  acts <- shareRan bins "acts" (sharedOut "acts" 100 50)
+  timed <-
+    shareSaid bins "timed" ["Left (TimeUp), in time", "all the same: 80"]
+  shut <-
+    shareSaid
+      bins
+      "shut"
+      [ "its stop"
+      , "shut down: []"
+      , "Right (\"went on\")"
+      , "all the same: 84"
+      ]
+  waits <- shareSaid bins "waits" ["slept: 21, in time"]
+  sibling <- shareSaid bins "sibling" ["unlimited: 60", "limited: 60"]
+  unlimited <- shareSaid bins "unlimited" ["in order: 80"]
+  left <-
+    eachRan
+      bins
+      (\b -> { command = b, args = ["left"], timeout = 20000 })
+      (against
+         "left"
+         { out = Just "leaving\n", err = Just "", status = Exited 3 })
+  failingWith
+      (List.concat
+         [ half
+         , cores
+         , nested
+         , acts
+         , timed
+         , shut
+         , waits
+         , sibling
+         , unlimited
+         , left
+         ])
 
 -- (what the deep loops say)
 deepWant : String
@@ -5442,6 +5598,7 @@ backends =
     , integration "a tree's recursion handled in a copy" treeHandled
     , integration "a mutual block imported" knotImported
     , integration "a page's abandon, by Node.js" misusePage
+    , integration "a page's share of the cpu, by Node.js" sharePage
     , group
       "c"
       [ integration "echo" echo
@@ -5523,6 +5680,7 @@ backends =
       , integration "boc, numbers of 64 bits" bocFlat
       , withinTime 180000 $ integration "boc, acts awaited" bocAwait
       , withinTime 180000 $ integration "boc, custody" bocCustody
+      , withinTime 180000 $ integration "boc, a share of the cpu" bocShare
       , integration "deep loops" deepLoops
       , integration "files held by a with" heldFiles
       , integration "output redirected by Port.output" redirectedOutput

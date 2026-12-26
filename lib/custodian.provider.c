@@ -101,6 +101,8 @@ static void heff_custody_let_go(void *p) {
   c->things = NULL;
   c->n = c->nk = c->nt = 0;
   c->parent = NULL;
+  heff_share_let_go(c->share);
+  c->share = NULL;
   c->gone = 1;
   if (c->pins == 0) free(c);
   HEFF_CUSTODY_UNLOCK();
@@ -223,8 +225,8 @@ static V heff_provider_custodian(V p, V k) {
   case TAG_Made: {
     V at = heff_field(p, 0);
     int contains = heff_tag_of(heff_field(p, 1)) == TAG_True;
-    V dl = heff_field(p, 2);
-    V g = heff_dup(heff_field(p, 3));
+    V dl = heff_field(p, 2), cpu = heff_field(p, 3);
+    V g = heff_dup(heff_field(p, 4));
     heff_custody_ready();
     HeffCustody *c = heff_alloc(sizeof *c);
     memset(c, 0, sizeof *c);
@@ -239,6 +241,8 @@ static V heff_provider_custodian(V p, V k) {
     V cv = heff_share(heff_foreign(c, heff_custody_let_go));
     V pv = heff_tag_of(at) == TAG_Just ? heff_field(at, 0) : heff_custody_current();
     HeffCustody *parent = pv ? heff_foreign_ptr(pv) : NULL;
+    HeffShare *above = parent ? parent->share : NULL;
+    c->share = heff_tag_of(cpu) == TAG_Just ? heff_share_of(heff_tget_f64(cpu, 0), above) : heff_share_kept(above);
     if (parent) {
       V *dead = NULL;
       int64_t nd = 0;

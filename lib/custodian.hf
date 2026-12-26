@@ -52,6 +52,7 @@
 -- `manage c stop` | `stop` given to `c`, to run at its shutdown; `False` where `c` is shut down already, `stop` not kept
 -- `shutdown c` | the things in `c`'s custody ended, every `stop` given to it run, once, in the order given, then those of the custodians under it; why each `stop` that failed did
 -- `with k := limited (time := d) do` | as `custody`, `k` shut down once one of its limits runs out (`time`: once `d` has passed); the `with` comes to `Right` what the body came to, or `Left` which limit ran out
+-- `with k := limited (cpu := s) do` | as `custody`, `k`'s behaviours held to `s` of a core, by starting later; it never runs out
 --
 -- A wait started while a custodian is current -- a read or a write, an
 -- accept, a connection being made, a sleep, a command waited for -- is
@@ -60,16 +61,17 @@
 -- it down, and the body goes on from there, through its own handlers.
 -- A sleep, which has no error to answer, comes back early.  A wait
 -- begun after the shutdown ends so at once.  A custodian manages no
--- behaviour beyond that: one that computes without waiting goes on.
+-- behaviour beyond that, and its share of the cpu (below): one that
+-- computes without waiting goes on.
 --
 -- A custodian may have limits, `limited (time := d)`, and shuts itself down
 -- once one runs out: its things ended, its waits ended (`ETIMEDOUT`, for
--- its time), what it was given run.  Time is the one limit there is
--- now.  One under another is shut down with it, so of two times the
--- earlier ends both.  Its `with` comes to `Left` the limit that ran
--- out, `TimeUp`, where it was shut down so, or one above it was,
--- whatever the body did after: what the body came to from waits cut
--- short is not the answer it was asked for.
+-- its time), what it was given run.  Time is the one limit that runs
+-- out: a share of the cpu, below, never does.  One under another is
+-- shut down with it, so of two times the earlier ends both.  Its `with`
+-- comes to `Left` the limit that ran out, `TimeUp`, where it was shut
+-- down so, or one above it was, whatever the body did after: what the
+-- body came to from waits cut short is not the answer it was asked for.
 --
 -- ```haskell
 -- import co
@@ -87,6 +89,47 @@
 --       pure "slept"
 --   print (debug r)
 -- ```
+--
+-- `limited (cpu := s)` is a rate, not a budget: the behaviours (boc's)
+-- spawned in the custodian, or in one under it, compute for `s` of a
+-- core between them, on however many threads -- `0.5` half of one core,
+-- `2.0` two cores.  Once they have computed more than their share, the
+-- next to start starts later, when the share has caught up, holding its
+-- cowns meanwhile: so the order on a cown is as ever, and what comes
+-- after it on them waits too.  No behaviour is stopped midway, nor the
+-- custodian shut down: one long body overdraws, and is paid back after
+-- it.  A share not used is kept for a tenth of a second, no longer.
+-- Under several custodians with a share, each one's holds.
+--
+-- ```haskell
+-- import boc as BOC
+-- import co
+-- import custodian as Custodian
+-- import std.io
+--
+-- -- | a hundred behaviours on one cown, computing for half of one core
+-- main : Co (BOC.boc <+> Custodian.custodian <+> stdio) Unit
+-- main = do
+--   total <- BOC.newCown 0
+--   _ <-
+--     with k := Custodian.limited (cpu := 0.5) do
+--       for n in List.range 1 100 do
+--         with t := total do
+--           t := t + List.sum (List.range 1 n)
+--   with t := total do
+--     print (show t)
+-- ```
+--
+-- What is charged is the time a thread computes: a wait -- a sleep, a
+-- read -- costs nothing, in a behaviour as in an act it awaits, which is
+-- charged as it computes and delayed only before it starts.  The body
+-- of the `with` itself is not charged: it is no behaviour, or it is a
+-- part of the one the `with` is in, charged where that one was spawned.
+-- Nor is a command the program runs.  A custodian shut down, or out of
+-- time, keeps its share: its behaviours delayed run all the same, each
+-- in its turn, and the program ends after them.  In JavaScript, which
+-- has no clock of a behaviour's cpu time, a custodian with a share is a
+-- failure as it is made.
 --
 -- Leaving a `with k := custody do` does not shut `k` down: what `k` is
 -- given (`manage`) runs at `shutdown k`, at the shutdown of the one it
@@ -224,14 +267,15 @@ data Exceeded = TimeUp
 
 -- | The custodians' operations that are given no computation: one
 -- | made, under another -- `Nothing`, the one current -- whether a
--- | failure stops at it, and in how many milliseconds it shuts itself
--- | down, if it does; one shut down, why each `stop` that failed did;
+-- | failure stops at it, in how many milliseconds it shuts itself down,
+-- | if it does, and the share of the cpu its behaviours are held to, in
+-- | cores, if they are; one shut down, why each `stop` that failed did;
 -- | which limit of one ran out, or of one above it, if one did; a
 -- | release kept dropped; a thing a `with` holds given the one current;
 -- | a failure of the one current's, why said; and which one is current,
 -- | `Nothing` the root's.
 data Asking x
-  = Made (Maybe Custodian) Bool (Maybe Int) (Custodian -> x)
+  = Made (Maybe Custodian) Bool (Maybe Int) (Maybe Float64) (Custodian -> x)
   | ShutDown Custodian (List String -> x)
   | Exceeding Custodian (Maybe Exceeded -> x)
   | Dropped Ticket x
@@ -259,7 +303,7 @@ data CustodianF (m : Type -> Type) x
 
 -- (what comes after an operation given no computation, changed)
 askingThen : {x y : Type} -> (x -> y) -> Asking x -> Asking y
-askingThen g (Made p b d k) = Made p b d (\c -> g (k c))
+askingThen g (Made p b d s k) = Made p b d s (\c -> g (k c))
 askingThen g (ShutDown c k) = ShutDown c (\ws -> g (k ws))
 askingThen g (Exceeding c k) = Exceeding c (\b -> g (k b))
 askingThen g (Dropped t x) = Dropped t (g x)
@@ -316,14 +360,14 @@ custodian =
 -- | A custodian, under the one current: the root's, outside every
 -- | `with` of a custodian.
 make : {e : HFunctor} -> {{cu : custodian <: e}} -> Co e Custodian
-make = op (cu (Asked (Made Nothing False Nothing (\c -> c)))) val
+make = op (cu (Asked (Made Nothing False Nothing Nothing (\c -> c)))) val
 
 -- | A custodian managed by `parent`: shut down with it.
 under : {e : HFunctor}
       -> {{cu : custodian <: e}}
       -> (parent : Custodian)
       -> Co e Custodian
-under parent = op (cu (Asked (Made (Just parent) False Nothing (\c -> c)))) val
+under parent = op (cu (Asked (Made (Just parent) False Nothing Nothing (\c -> c)))) val
 
 -- | `stop` given to the custodian, to run at its shutdown, once: `True`;
 -- | `False` where it is shut down already, `stop` not kept (to run
@@ -439,7 +483,7 @@ heldCustody : {e : HFunctor}
             -> (Custodian -> Co e (r, Custodian))
             -> Co e r
 heldCustody (InCustody stops) body = do
-  k <- op (cu (Asked (Made Nothing stops Nothing (\c -> c)))) val
+  k <- op (cu (Asked (Made Nothing stops Nothing Nothing (\c -> c)))) val
   custodied k (bind (body k) (\p -> pure (fst p)))
 
 -- | A `with` of a custodian: its name the custodian, its body in the
@@ -466,20 +510,31 @@ instanceHolderCustody = { held = \c written body -> heldCustody c (\k -> body (s
 -- The `with` of a custodian's limits
 --------------------------------------------------------------------------------
 
--- | What a `with k := limited (time := d) do` makes: a custodian of
--- | its limits, its time in milliseconds where it has one.
-data Limits = Limited (Maybe Int)
+-- | What a `with k := limited (time := d) (cpu := s) do` makes: a
+-- | custodian of its limits, its time in milliseconds and its share of
+-- | the cpu in cores, where it has one.
+data Limits = Limited (Maybe Int) (Maybe Float64)
 
--- | `with k := limited (time := d) do ss`: `ss` run with `k` a
--- | custodian, as `custody` makes, that shuts itself down once a limit
--- | runs out: `time`, once `d` has passed, to the millisecond, rounded
--- | up; none where it is `zero`, as it is where not given.  The `with`
--- | comes to `Right` what `ss` came to, or `Left` which limit ran out,
--- | of `k`'s or of one it is under.
-limited : {time : Duration.Duration := Duration.zero} -> Limits
+-- (no share where it is not above zero, not a number, or infinite)
+shareOf : Float64 -> Maybe Float64
+shareOf cores = if cores > 0.0 && cores < 1.0 /. 0.0 then Just cores else Nothing
+
+-- | `with k := limited (time := d) (cpu := s) do ss`: `ss` run with `k`
+-- | a custodian, as `custody` makes, with limits.  `time`: `k` shuts
+-- | itself down once `d` has passed, to the millisecond, rounded up;
+-- | none where it is `zero`, as it is where not given.  `cpu`: the
+-- | behaviours spawned in `k`, and in those under it, compute for `s` of
+-- | a core between them, the next starting later where they have
+-- | computed more; none where it is `0.0`, as it is where not given, or
+-- | below, or not a number, or an infinity.  The `with` comes to `Right`
+-- | what `ss` came to, or `Left` which limit ran out, of `k`'s or of one
+-- | it is under: `time` alone does.
+limited : {time : Duration.Duration := Duration.zero}
+        -> {cpu : Float64 := 0.0}
+        -> Limits
 limited =
   let ns : Int = Duration.totalNanoseconds time in
-  Limited (if ns <= 0 then Nothing else Just ((ns + 999999) / 1000000))
+  Limited (if ns <= 0 then Nothing else Just ((ns + 999999) / 1000000)) (shareOf cpu)
 
 -- | Which limit of `c`'s ran out, or of one it is under, if one did:
 -- | one run out not yet heard of shuts its custodian down here.
@@ -502,8 +557,8 @@ heldLimits : {e : HFunctor}
            -> Limits
            -> (Custodian -> Co e (r, Custodian))
            -> Co e (Either Exceeded r)
-heldLimits (Limited ms) body = do
-  k <- op (cu (Asked (Made Nothing False ms (\c -> c)))) val
+heldLimits (Limited ms cores) body = do
+  k <- op (cu (Asked (Made Nothing False ms cores (\c -> c)))) val
   p <- custodied k (body k)
   out <- exceeded k
   pure (answered out (fst p))
@@ -542,7 +597,7 @@ untendedAlg hd (Given (Under c s)) =
   s (hd.M a) (\b r -> case r of
     MkRunning m k -> hd.bind m (\v -> hd.ret (k v)))
 untendedAlg hd (Asked (Failed why x)) = abandon
-untendedAlg hd (Asked (Made p b d k)) = abandon
+untendedAlg hd (Asked (Made p b d s k)) = abandon
 untendedAlg hd (Asked (Exceeding c k)) = abandon
 untendedAlg hd (Given (Managed c s k)) = abandon
 untendedAlg hd (Asked (ShutDown c k)) = abandon

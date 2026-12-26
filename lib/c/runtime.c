@@ -7464,14 +7464,17 @@ struct HeffSource {
 // root it is within, or 0 where it is one; in a root, what a step of a
 // computation started in it that fails is finished as, given why, or 0:
 // the failure is the program's; and, in a group within one, what gives
-// it up from any thread, where something does, or 0)
+// it up from any thread, where something does, or 0; and who the cpu
+// time of its steps is charged to, a provider's to say, or 0)
 typedef struct HeffGiving HeffGiving;
-typedef struct { int64_t id, pending, root; V failed; HeffGiving *giving; } HeffGroup;
+typedef struct { int64_t id, pending, root; V failed; HeffGiving *giving; V payer; } HeffGroup;
 typedef struct { int64_t group; V v; } HeffFinished;
 
 HEFF_VAR(HEFF_TLS int64_t heff_group);
 HEFF_VAR(int64_t heff_last_group);
 HEFF_VAR(HEFF_TLS HeffGroup *heff_groups_open);
+HEFF_VAR(void *(*heff_step_paid_by)(V payer));
+HEFF_VAR(void (*heff_step_paid)(void *before));
 HEFF_VAR(HEFF_TLS size_t heff_ngroups);
 HEFF_VAR(HEFF_TLS size_t heff_capgroups);
 HEFF_VAR(HEFF_TLS HeffWait *heff_waits_first);
@@ -8852,12 +8855,17 @@ HEFF_FN int heff_group_step(int64_t g, V k, V x, V *r) {
   int64_t up = heff_group;
   heff_group = g;
   V failed = heff_group_failed(g);
+  HeffGroup *gr = heff_group_of(g);
+  V payer = gr ? gr->payer : 0;
+  void *before = payer ? heff_step_paid_by(payer) : 0;
   if (!failed) {
     *r = heff_tr(heff_app1(k, x));
+    if (payer) heff_step_paid(before);
     heff_group = up;
     return 0;
   }
   const char *why = heff_try(k, x, r);
+  if (payer) heff_step_paid(before);
   heff_group = up;
   if (!why) return 0;
   heff_finished_put(g, heff_tr(heff_app1(heff_dup(failed), heff_str_text(why))));
@@ -8993,6 +9001,7 @@ HEFF_FN int64_t heff_group_made(int64_t root) {
   heff_groups_open[heff_ngroups].root = root;
   heff_groups_open[heff_ngroups].failed = 0;
   heff_groups_open[heff_ngroups].giving = 0;
+  heff_groups_open[heff_ngroups].payer = 0;
   heff_ngroups++;
   // (a root alone is woken: one within it is waited on with it)
   if (!root) heff_waker_add(g);
@@ -9302,7 +9311,9 @@ HEFF_FN void heff_reactor_close(int64_t g) {
     int64_t id = heff_groups_open[i].id, root = heff_groups_open[i].root;
     if (id == g || root == g) {
       if (heff_groups_open[i].failed) heff_drop(heff_groups_open[i].failed);
+      V payer = heff_groups_open[i].payer;
       heff_groups_open[i] = heff_groups_open[--heff_ngroups];
+      if (payer) heff_drop(payer);
       // (a root's waker taken out; and, with the thread's last group,
       // its pipe closed)
       if (!root || heff_ngroups == 0) heff_waker_remove(id);

@@ -1,0 +1,366 @@
+-- A custodian's share of the cpu (`Custodian.limited (cpu := s)`), by C
+-- alone: what each program prints as its argument names it, the cpu time
+-- its process took held to the time that passed by the test running it.
+--
+--   half       0.5: behaviours on a few cowns, then a long one, then
+--              more; each cown's in order
+--   cores      2.0: behaviours on many cowns
+--   nested     two of 0.4 within one of 0.5
+--   acts       0.5: what is computed by acts awaited, not by behaviours
+--   timed      a small share with a time limit, which runs out while
+--              behaviours are delayed: every one runs all the same
+--   shut       ... shut down while they are
+--   waits      0.05: behaviours and acts that sleep, delayed by nothing
+--   sibling    a small share beside a custodian of none: that one done
+--              long before
+--   unlimited  shares that are none: zero, below, not a number, infinite
+--   left       the program exited while a behaviour is delayed for hours
+
+module test.node.boc-share
+
+import boc as BOC
+import co
+import custodian as Custodian
+import std.duration as Duration
+import std.io
+import std.process
+import std.time
+import uint64 as UInt64
+
+spin : UInt64 -> Int -> UInt64
+spin x n =
+  if n == 0 then x
+  else spin
+      (xor (x * 6364136223846793005 + 1442695040888963407) (shiftR x 29))
+      (n - 1)
+
+burnt : Int -> Int -> Int
+burnt rounds seed =
+  UInt64.toInt (and (spin (UInt64.fromInt seed) (rounds * 1000000)) 0)
+
+burning : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> Int
+        -> Int
+        -> BOC.Cown (List Int)
+        -> Co e Unit
+burning rounds i c = do
+  with seen := c do
+    seen := List.length seen + burnt rounds i :: seen
+
+inOrder : List Int -> Bool
+inOrder seen = List.reverse seen == List.range 0 (List.length seen - 1)
+
+finished : {e : HFunctor}
+         -> {{bc : BOC.boc <: e}}
+         -> (Int -> Co e Unit)
+         -> BOC.Cown Int
+         -> Int
+         -> List (BOC.Cown (List Int))
+         -> Co e Unit
+finished told total many [] = do
+  with t := total
+       once t >= many do
+    told t
+finished told total many (c :: cs) = do
+  with seen := c
+       t := total do
+    t := t + (if inOrder seen then List.length seen else 0)
+  finished told total many cs
+
+counted : {e : HFunctor} -> {{io : stdio <: e}} -> String -> Int -> Co e Unit
+counted name n = print (name ^ ": " ^ show n)
+
+tookSince : {e : HFunctor}
+          -> {{io : stdio <: e}}
+          -> {{tm : time <: e}}
+          -> Duration.Duration
+          -> Int
+          -> Co e Unit
+tookSince began n = do
+  now <- monotonic
+  counted "in order" n
+  print (show (Duration.toMilliseconds now - Duration.toMilliseconds began))
+
+cowns : {e : HFunctor}
+      -> {{bc : BOC.boc <: e}}
+      -> Int
+      -> Co e (List (BOC.Cown (List Int)))
+cowns n =
+  if n <= 0 then pure Nil
+  else do
+    c <- BOC.newCown Nil
+    cs <- cowns (n - 1)
+    pure (c :: cs)
+
+burningAll : {e : HFunctor}
+           -> {{bc : BOC.boc <: e}}
+           -> Int
+           -> Int
+           -> List (BOC.Cown (List Int))
+           -> Co e Unit
+burningAll rounds times cs = do
+  for i in List.range 1 times do
+    for c in cs do
+      burning rounds i c
+
+half : {e : HFunctor}
+     -> {{bc : BOC.boc <: e}}
+     -> {{io : stdio <: e}}
+     -> {{tm : time <: e}}
+     -> {{cu : Custodian.custodian <: e}}
+     -> Co e Unit
+half = do
+  began <- monotonic
+  cs <- cowns 4
+  long <- cowns 1
+  total <- BOC.newCown 0
+  _ <-
+    with k := Custodian.limited (cpu := 0.5) do
+      burningAll 3 20 cs
+      burningAll 100 1 long
+      burningAll 3 20 cs
+      pure ()
+  finished (tookSince began) total 161 (List.append long cs)
+
+cores : {e : HFunctor}
+      -> {{bc : BOC.boc <: e}}
+      -> {{io : stdio <: e}}
+      -> {{tm : time <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Co e Unit
+cores = do
+  began <- monotonic
+  cs <- cowns 40
+  total <- BOC.newCown 0
+  _ <-
+    with k := Custodian.limited (cpu := 2.0) do
+      burningAll 3 20 cs
+      pure ()
+  finished (tookSince began) total 800 cs
+
+nested : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> {{io : stdio <: e}}
+       -> {{tm : time <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> Co e Unit
+nested = do
+  began <- monotonic
+  one <- cowns 4
+  other <- cowns 4
+  total <- BOC.newCown 0
+  _ <-
+    with outer := Custodian.limited (cpu := 0.5) do
+      _ <-
+        with k := Custodian.limited (cpu := 0.4) do
+          burningAll 3 20 one
+          pure ()
+      _ <-
+        with k := Custodian.limited (cpu := 0.4) do
+          burningAll 3 20 other
+          pure ()
+      pure ()
+  finished (tookSince began) total 160 (List.append one other)
+
+acting : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> {{tm : time <: e}}
+       -> BOC.Cown (List Int)
+       -> Int
+       -> Co e Unit
+acting c i = do
+  with n := BOC.await (do
+         sleep (Duration.milliseconds 1)
+         pure (burnt 6 i)) do
+    with seen := c do
+      seen := List.length seen + n :: seen
+
+acts : {e : HFunctor}
+     -> {{bc : BOC.boc <: e}}
+     -> {{io : stdio <: e}}
+     -> {{tm : time <: e}}
+     -> {{cu : Custodian.custodian <: e}}
+     -> Co e Unit
+acts = do
+  began <- monotonic
+  c <- BOC.newCown Nil
+  start <- BOC.newCown ()
+  total <- BOC.newCown 0
+  _ <-
+    with k := Custodian.limited (cpu := 0.5) do
+      for i in List.range 1 50 do
+        acting c i
+      with u := start do
+        for i in List.range 1 50 do
+          acting c i
+      pure ()
+  with seen := c
+       once List.length seen == 100 do
+    tookSince began (List.length seen)
+
+shortly : {e : HFunctor}
+        -> {{tm : time <: e}}
+        -> Int
+        -> Duration.Duration
+        -> Co e String
+shortly most began = do
+  now <- monotonic
+  let took = Duration.toMilliseconds now - Duration.toMilliseconds began
+  pure
+      (if took < most then "in time"
+       else "not in time, " ^ show took ^ " ms")
+
+timed : {e : HFunctor}
+      -> {{bc : BOC.boc <: e}}
+      -> {{io : stdio <: e}}
+      -> {{tm : time <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Co e Unit
+timed = do
+  cs <- cowns 4
+  total <- BOC.newCown 0
+  began <- monotonic
+  r <-
+    with k := Custodian.limited
+          (time := Duration.milliseconds 200)
+          (cpu := 0.3) do
+      burningAll 3 20 cs
+      sleep (Duration.seconds 30)
+      pure "slept"
+  when <- shortly 15000 began
+  print (debug r ^ ", " ^ when)
+  finished (counted "all the same") total 80 cs
+
+shut : {e : HFunctor}
+     -> {{bc : BOC.boc <: e}}
+     -> {{io : stdio <: e}}
+     -> {{tm : time <: e}}
+     -> {{cu : Custodian.custodian <: e}}
+     -> Co e Unit
+shut = do
+  cs <- cowns 4
+  total <- BOC.newCown 0
+  r <-
+    with k := Custodian.limited (cpu := 0.3) do
+      _ <- Custodian.manage k (print "its stop")
+      burningAll 3 20 cs
+      sleep (Duration.milliseconds 200)
+      whys <- Custodian.shutdown k
+      print ("shut down: " ^ debug whys)
+      burningAll 3 1 cs
+      pure "went on"
+  print (debug r)
+  finished (counted "all the same") total 84 cs
+
+waits : {e : HFunctor}
+      -> {{bc : BOC.boc <: e}}
+      -> {{io : stdio <: e}}
+      -> {{tm : time <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Co e Unit
+waits = do
+  c <- BOC.newCown 0
+  began <- monotonic
+  _ <-
+    with k := Custodian.limited (cpu := 0.05) do
+      for i in List.range 1 20 do
+        with n := c do
+          sleep (Duration.milliseconds 50)
+          n := n + 1
+      with u := BOC.await (sleep (Duration.milliseconds 500)) do
+        with n := c do
+          n := n + 1
+      pure ()
+  with n := c
+       once n == 21 do
+    when <- shortly 8000 began
+    print ("slept: " ^ show n ^ ", " ^ when)
+
+sibling : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{io : stdio <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> Co e Unit
+sibling = do
+  slow <- cowns 4
+  free <- cowns 4
+  slowTotal <- BOC.newCown 0
+  freeTotal <- BOC.newCown 0
+  _ <-
+    with k := Custodian.limited (cpu := 0.05) do
+      burningAll 3 15 slow
+      pure ()
+  with k := Custodian.custody do
+    burningAll 3 15 free
+  finished (counted "limited") slowTotal 60 slow
+  finished (counted "unlimited") freeTotal 60 free
+
+sharing : {e : HFunctor}
+        -> {{bc : BOC.boc <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> List (BOC.Cown (List Int))
+        -> Float64
+        -> Co e Unit
+sharing cs share = do
+  _ <-
+    with k := Custodian.limited (cpu := share) do
+      burningAll 3 5 cs
+      pure ()
+  pure ()
+
+unlimited : {e : HFunctor}
+          -> {{bc : BOC.boc <: e}}
+          -> {{io : stdio <: e}}
+          -> {{cu : Custodian.custodian <: e}}
+          -> Co e Unit
+unlimited = do
+  cs <- cowns 4
+  total <- BOC.newCown 0
+  let none : List Float64 = [0.0, -1.0, 0.0 /. 0.0, 1.0 /. 0.0]
+  for share in none do
+    sharing cs share
+  finished (counted "in order") total 80 cs
+
+left : {e : HFunctor}
+     -> {{bc : BOC.boc <: e}}
+     -> {{io : stdio <: e}}
+     -> {{sys : process <: e}}
+     -> {{cu : Custodian.custodian <: e}}
+     -> Co e Unit
+left = do
+  cs <- cowns 1
+  halted <- BOC.newCown ()
+  _ <-
+    with k := Custodian.limited (cpu := 0.000001) do
+      burningAll 3 2 cs
+      pure ()
+  with u := halted do
+    print "leaving"
+    flush
+    exit 3
+
+chosen : {e : HFunctor}
+       -> {{bc : BOC.boc <: e}}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
+       -> {{tm : time <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> List String
+       -> Co e Unit
+chosen ["half"] = half
+chosen ["cores"] = cores
+chosen ["nested"] = nested
+chosen ["acts"] = acts
+chosen ["timed"] = timed
+chosen ["shut"] = shut
+chosen ["waits"] = waits
+chosen ["sibling"] = sibling
+chosen ["unlimited"] = unlimited
+chosen ["left"] = left
+chosen _ = printErr "which?"
+
+main : Co
+       (BOC.boc <+> Custodian.custodian <+> stdio <+> process <+> time)
+       Unit
+main = bind args chosen
