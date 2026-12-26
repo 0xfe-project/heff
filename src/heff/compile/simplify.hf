@@ -14,6 +14,7 @@ import heff.compile.ir as IR
 import heff.compile.irtext as IRText
 import heff.elab.primitive
 import heff.compile.spec as Spec
+import heff.syntax.presyntax as Presyntax
 import std.ordmap as OrdMap
 import string as String
 
@@ -2492,7 +2493,7 @@ mutual
       if List.length seen >= followedMost then Nothing
       else case OrdMap.lookup g.key s.sp.all of
         Just (ELam xs b) ->
-          if List.length g.args /= List.length xs then Nothing
+          if g.at >= List.length xs then Nothing
           else let known = withKnown xs g.args OrdMap.empty in
                let p = fromMaybe "" (List.index g.at xs) in
                givenIn s seen g known p b (guessed known xs (argsGivenTo p [b] Nil))
@@ -2624,11 +2625,18 @@ givenPut s known e = IR.traversePartsM (mo := instanceMonadM) (\_ q -> givenPut 
 handedRounds : Int
 handedRounds = 3
 
+ownParams : List String -> Known
+ownParams xs = List.foldl (\m x -> OrdMap.insert x (EVar x) m) OrdMap.empty xs
+
+lacksIn : St -> IR.Expr -> Bool
+lacksIn s (ELam xs b) = lacksGiven s (ownParams xs) b
+lacksIn s e = False
+
 handedIn : SK -> (IR.Expr -> IR.Expr) -> Int -> String -> IR.Expr -> M IR.Expr
 handedIn r own n h (ELam xs b) = do
   s0 <- get
   let s = { s0 | sp.all = OrdMap.insert h (ELam xs b) s0.sp.all }
-  let itself = List.foldl (\m x -> OrdMap.insert x (EVar x) m) OrdMap.empty xs
+  let itself = ownParams xs
   if n == 0 || not (lacksGiven s itself b) then pure (ELam xs b)
   else do
     b2 <- givenPut s itself b
@@ -3819,6 +3827,20 @@ grewIn s0 s1 b =
   s1.supply /= s0.supply
   && grew (aritiesOf s0 (IR.globalsIn b)) (aritiesOf s1 (IR.globalsIn b))
 
+inBlock : String -> Bool
+inBlock g = Presyntax.isBodyName (Spec.rootOf g)
+
+calledBackBy : St -> String -> String -> Bool
+calledBackBy s h g =
+  inBlock g
+  && g /= h
+  && List.any
+    (\k -> Spec.rootOf k == Spec.rootOf h)
+    (maybe Nil IR.globalsIn (OrdMap.lookup g s.sp.all))
+
+inGroup : St -> String -> IR.Expr -> Bool
+inGroup s h b = inBlock h && List.any (calledBackBy s h) (IR.globalsIn b)
+
 -- | the copy `h` made to `b`: what it is known by, if that takes more
 -- | arguments than what it was known by -- or if it calls itself: a loop
 -- | made for what was known where it was asked for (an effect's
@@ -3829,11 +3851,15 @@ knownMade : String -> IR.Expr -> M Unit
 knownMade h b = \s ->
     ( MkUnit
     , (if (arityIn s.sp.all h < arityIn (OrdMap.singleton h b) h
-           || List.elem h (IR.globalsIn b))
+           || List.elem h (IR.globalsIn b)
+           || inGroup s h b)
           && not (IR.sizeAbove specBodySize b)
        then recordAll h b s
        else s)
     )
+
+madeForHandler : St -> String -> Bool
+madeForHandler s h = maybe False (handsHandler s.sp.all) (OrdMap.lookup h s.sp.recipes)
 
 makeAgain : String -> IR.Expr -> M IR.Expr
 makeAgain h b = do
@@ -3847,7 +3873,7 @@ makeAgain h b = do
   b2 <-
     raisedCopy
       simplifier
-      (maybe False (handsHandler s.sp.all) (OrdMap.lookup h s.sp.recipes))
+      (madeForHandler s h)
       (\e -> e)
       h
       b1
@@ -3967,6 +3993,39 @@ tieDeps h (ELam xs b) deps =
   else pure deps
 tieDeps h hb deps = pure deps
 
+bodyIn : String -> List IR.Def -> IR.Expr
+bodyIn h ds = maybe EAbandon (\(d : IR.Def) -> d.body) (List.find (\(d : IR.Def) -> d.key == h) ds)
+
+lacksMade : St -> IR.Def -> Bool
+lacksMade s d = OrdMap.member d.key s.kp.madeFresh && lacksIn s d.body
+
+regrouped : (List String -> M (List IR.Def)) -> IR.Def -> M (List IR.Def)
+regrouped more d = do
+  s <- get
+  if not (lacksMade s d) then pure [d]
+  else do
+    b <- makeAgain d.key d.body
+    refsRetied d.key b
+    knownMade d.key b
+    deps <- more (IR.globalsIn b)
+    pure (List.append deps [IR.mkDef d.key d.name b])
+
+settleGroup : (List String -> M (List IR.Def))
+            -> Int
+            -> String
+            -> List IR.Def
+            -> M (List IR.Def)
+settleGroup more n h ds = do
+  s <- get
+  if n == 0
+     || not (madeForHandler s h)
+     || not (inGroup s h (bodyIn h ds))
+     || not (List.any (lacksMade s) ds)
+  then pure ds
+  else do
+    ds2 <- traverseS (regrouped more) ds
+    settleGroup more (n - 1) h (List.concat ds2)
+
 -- | a copy made -- as the cache keeps it, or here -- then the copies it
 -- | calls for (`more`), before it
 makeOne : (List String -> M (List IR.Def))
@@ -3980,8 +4039,9 @@ makeOne more h b0 = do
   done <- settleKept more kb h b3
   u1 <- refsMade kb h (fst done)
   u2 <- knownMade h (fst done)
-  deps <- tieDeps h (fst done) (snd done)
-  pure (List.append deps [IR.mkDef h h (fst done)])
+  whole <- settleGroup more settleRounds h (List.append (snd done) [IR.mkDef h h (fst done)])
+  deps <- tieDeps h (bodyIn h whole) (List.keepIf (\d -> d.key /= h) whole)
+  pure (List.append deps [IR.mkDef h h (bodyIn h whole)])
 
 makeIf : (List String -> M (List IR.Def))
        -> String
