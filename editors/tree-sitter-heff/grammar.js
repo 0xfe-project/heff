@@ -32,6 +32,7 @@ module.exports = grammar({
     $.doc_watch_marker,
     $.operator,
     $._string_content,
+    $.mark_sign,
   ],
 
   extras: ($) => [/[ \t\f\r]/, $.comment, $.doc_comment, $.block_comment],
@@ -54,7 +55,7 @@ module.exports = grammar({
 
     _indented_line: ($) =>
       choice(
-        seq(choice(alias($.signature, $.local_signature), $.watch), repeat($._item)),
+        seq(choice(alias($.signature, $.local_signature), $.watch, $.mark), repeat($._item)),
         prec(-1, repeat1($._item)),
       ),
 
@@ -64,7 +65,7 @@ module.exports = grammar({
         prec(-1, repeat1($._item)),
       ),
 
-    _head: ($) => choice($.signature, $.declaration, $.module_header, $.import, $.watch),
+    _head: ($) => choice($.signature, $.declaration, $.module_header, $.import, $.watch, $.mark),
 
     // `x : A`, `(::) : A`, `T.f : A`, `primitive f : A`, `instance i : A`,
     // at the start of a line (a `where`'s too), not `x :: xs`
@@ -77,6 +78,9 @@ module.exports = grammar({
           ":",
         ),
       ),
+
+    // `@inplace`, on a line above a signature
+    mark: ($) => seq($.mark_sign, choice($.name, $.constructor, $.keyword)),
 
     operator_name: ($) => seq("(", $.operator, ")"),
 

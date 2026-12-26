@@ -29,6 +29,8 @@
 ] @keyword
 
 (watch) @keyword
+(mark) @attribute
+(mark (_) @attribute)
 
 (integer) @number
 (float) @number

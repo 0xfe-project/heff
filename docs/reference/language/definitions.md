@@ -70,6 +70,47 @@ The same works in a `where` and a `mutual` block, for a theory's fields
 each with the type, and the default if one is given, of the field after
 it).
 
+## Marks
+
+A mark, `@name` on a line of its own right above a signature, asks
+something of the definition that its type does not say. It is no part of
+the type, and `name` is no keyword.
+
+```haskell
+-- | the first list, reversed, onto the second
+-- | >>> reverseOnto [1, 2] [3]
+-- | [2, 1, 3]
+@inplace
+reverseOnto : {a : Type} -> List a -> List a -> List a
+reverseOnto [] acc = acc
+reverseOnto (x :: xs) acc = reverseOnto xs (x :: acc)
+```
+
+Marks go on definitions of the top level and of a `mutual` block, one a
+line, under the doc comment. Above a signature of more names, a mark is
+of each. A mark there is not, one written twice, and one above anything
+else are E0159.
+
+`@inplace`: compiled to C and given arguments held only there, the
+function runs in place, allocating and freeing nothing, its stack not
+growing. One that does not is E0361, which says what stops it. Every
+command that checks the file checks this, whatever its backend and
+whether or not `main` reaches the function.
+
+- The function is checked as it is compiled on its own: a generic one for
+  every type, so what drops or copies an element, or calls a function it
+  is given, is not in place, though a call of it at `Int` may be.
+- A definition that is compiled to a value and not a function is refused,
+  as is, for now, any function of a `mutual` block.
+- It is checked once the file and what it imports have no other error.
+
+`heff explain --in-place FILE` says it of every function, marked or not.
+
+| Code  | Meaning                                                 |
+| ----- | ------------------------------------------------------- |
+| E0159 | a mark that is unknown, repeated, or not of a signature |
+| E0361 | a definition marked `@inplace` does not run in place    |
+
 ## Keywords
 
 These words are keywords, and nothing is named by one: `data`, `type`,

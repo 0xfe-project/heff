@@ -13,7 +13,9 @@ import heff.elab.environment as Environment
 import heff.syntax.fixity as Fixity
 import heff.elab.globals as Globals
 import heff.syntax.import as Import
+import heff.compile.inplace as InPlace
 import heff.compile.interp as Interp
+import heff.compile.lower as Lower
 import heff.elab.params as Params
 import heff.syntax.presyntax as Presyntax
 import heff.syntax.surfaceprint as SurfacePrint
@@ -1501,10 +1503,82 @@ reachedIn done c =
         c
   }
 
+isError : Severity -> Bool
+isError SError = True
+isError _ = False
+
+errorsIn : Checked -> List Diag
+errorsIn c = List.keepIf (\(d : Diag) -> isError d.severity) c.diags
+
+moduleKeys : Checked -> List String
+moduleKeys c = List.map (\(o : Own) -> o.key) (listedOwn c)
+
+inPlaceVerdicts : Checked -> OrdMap.OrdMap String (Maybe InPlace.Stop)
+inPlaceVerdicts c = Lower.inPlaceC c.top.globals (moduleKeys c)
+
+markedInPlace : Presyntax.Decl -> Maybe (String, Params.Span)
+markedInPlace (At (DeclEquations f sp (AsDefinition marks) _ _) _) =
+  if List.any Presyntax.isRunsInPlace marks then Just (f, sp) else Nothing
+markedInPlace d = Nothing
+
+inPlaceBroken : Params.Span -> String -> Diag
+inPlaceBroken sp msg =
+  { code = 361
+  , severity = SError
+  , msg = msg
+  , span = sp
+  , note = Nothing
+  }
+
+valueMarked : Checked -> String -> String
+valueMarked c f =
+  if List.any (\(o : Own) -> o.name == Presyntax.bodyName f) c.own
+  then "`"
+    ^ f
+    ^ "` is marked `@inplace` and is not known to run in place: the functions of a `mutual` block are called through a record of them"
+  else "`" ^ f ^ "` is marked `@inplace` and is a value once compiled, not a function"
+
+inPlaceDiag : Checked
+            -> OrdMap.OrdMap String (Maybe InPlace.Stop)
+            -> (String, Params.Span)
+            -> Maybe Diag
+inPlaceDiag c verdicts (f, sp) = case OrdMap.lookup (c.module ^ "." ^ f) verdicts of
+  Just Nothing -> Nothing
+  Just (Just why) ->
+    Just
+      (inPlaceBroken
+         sp
+         ("`"
+          ^ f
+          ^ "` is marked `@inplace` and does not run in place: "
+          ^ InPlace.stopSaid c.module why))
+  Nothing ->
+    Just
+      (inPlaceBroken
+         sp
+         (valueMarked c f))
+
+reachesNoError : List Checked -> Checked -> Bool
+reachesNoError done c =
+  let reached = closure done c.deps in
+  List.all
+    (\(d : Checked) -> List.null (errorsIn d))
+    (c :: List.keepIf (\(d : Checked) -> List.elem d.module reached) done)
+
+inPlaceDiags : List Checked -> Checked -> List (String, Params.Span) -> List Diag
+inPlaceDiags done c [] = Nil
+inPlaceDiags done c marked =
+  if reachesNoError done c
+  then List.mapMaybe (inPlaceDiag c (inPlaceVerdicts c)) marked
+  else Nil
+
+withMarksHeld : List Checked -> Checked -> Checked
+withMarksHeld done c = withDiags c (inPlaceDiags done c (List.mapMaybe markedInPlace c.decls))
+
 -- | a module `thaw` has is not read or elaborated: its definitions come
 -- | back through `topThawed` as they were stored
 elabNext : List Checked -> Source -> Maybe Thawed -> Checked
-elabNext done s thaw = elabWith done s (importsOfSource s) thaw
+elabNext done s thaw = withMarksHeld done (elabWith done s (importsOfSource s) thaw)
 
 -- | >>> List.length (checkProgram [{ module = "a", named = "a", path = "a.hf", shown = "a.hf", source = "module a\n\none : Int\none = 1\n", renames = Nil, implicit = Nil, library = False }, { module = "b", named = "b", path = "b.hf", shown = "b.hf", source = "module b\n\nimport a\n\ntwo : Int\ntwo = one\n", renames = Nil, implicit = Nil, library = False }])
 -- | 2
@@ -1556,9 +1630,6 @@ checkProgramLean sources =
     (\done s -> List.append done [lean (elabNext done s Nothing)])
     Nil
     sources
-
-moduleKeys : Checked -> List String
-moduleKeys c = List.map (\(o : Own) -> o.key) (listedOwn c)
 
 moduleName : Checked -> String
 moduleName c = c.module
@@ -2178,13 +2249,6 @@ runTests pattern seed c =
       (Interp.evalGlobalsWhere
          (\k -> String.startsWith "> test " k)
          (addTests pattern seed 0 (testsOf c) c.top.globals))
-
-isError : Severity -> Bool
-isError SError = True
-isError _ = False
-
-errorsIn : Checked -> List Diag
-errorsIn c = List.keepIf (\(d : Diag) -> isError d.severity) c.diags
 
 errorAt : Checked -> List Diag -> Maybe String
 errorAt c [] = Nothing
