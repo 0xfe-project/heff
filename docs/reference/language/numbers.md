@@ -92,6 +92,11 @@ and wraps around is with its instances:
   [`uint64`](b2aea1e9-8268-5c68-ba48-5915590600f6);
 - `Float32`: [`float32`](df339424-1f9f-5333-a09e-f10c02d65d99).
 
+Every integer's `/` rounds down, and `%` is what that leaves, of the
+sign of the divisor: `-7 / 2` is `-4` and `-7 % 2` is `1`. `quot` and
+`rem`, in the module of each integer type, round toward zero, as C does:
+`Int.quot -7 2` is `-3` and `Int.rem -7 2` is `-1`.
+
 A fixed-width type's module is imported by a name, as they share their
 names (`import int64 as Int64`), and brings in its instances, so the
 prelude's operators work at its type. One fixed-width type goes to

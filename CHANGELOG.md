@@ -4,6 +4,7 @@
 
 ### Library
 
+- `/` and `%` round down at every integer type: at `Int8` to `Int64` they rounded toward zero, so `-7 / 2` was -3 there and -4 at `Int`. Rounding toward zero is `quot` and `rem`, in the module of each integer type, `int` too; there `rem` was the remainder of `div`, which now is `mod`. As Haskell has them.
 - What is open is a `Port`, once `File`, and its reads and writes moved from std.file to std.port: `File.writeString f s` is `Port.write p s`, `File.copyOpen` is `Port.copy`, and `readLine`, `close`, `seek`, `withStdout` and the rest keep their names. std.file keeps `open` and `stat`.
 - `with k := Custodian.limited (cpu := 0.5) do` holds the behaviours spawned in `k` to half of one core, by starting them later; it goes with `time`. In C alone.
 
