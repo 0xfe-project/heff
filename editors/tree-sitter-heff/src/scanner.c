@@ -16,6 +16,7 @@ enum TokenType {
   DOC_WATCH_MARKER,
   OPERATOR,
   STRING_CONTENT,
+  MARK_SIGN,
 };
 
 void *tree_sitter_heff_external_scanner_create(void) { return NULL; }
@@ -32,6 +33,10 @@ static bool is_symbol(int32_t c) {
   default:
     return false;
   }
+}
+
+static bool is_letter(int32_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
@@ -155,6 +160,10 @@ bool tree_sitter_heff_external_scanner_scan(void *payload, TSLexer *lexer, const
     int32_t first = lexer->lookahead;
     advance(lexer);
     lexer->mark_end(lexer);
+    if (first == '@' && valid[MARK_SIGN] && is_letter(lexer->lookahead)) {
+      lexer->result_symbol = MARK_SIGN;
+      return true;
+    }
     // `:` alone is the grammar's, and `.x` a field
     if (first == ':' && !is_symbol(lexer->lookahead)) return false;
     if (first == '.' && !is_symbol(lexer->lookahead)) {

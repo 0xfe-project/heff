@@ -159,12 +159,12 @@ data TheoryField
 
 data DAlts = MkDAlts Token (List Expr) (List Token)
 
+type Mark = { at : Token, name : Token }
+
 data Decl
   = DImport Token
   | DFixity Token (List Token)
-  -- | `f : T`, or `f, g : T`: the names (each `f`, `C` or `(+)`), the
-  -- | commas between them, `:`, the type
-  | DSig (List (List Token)) (List Token) Token Expr
+  | DSig (List Mark) (List (List Token)) (List Token) Token Expr
   -- | `instance f : T`, the signature of an instance: the keyword, then
   -- | as a signature
   | DInstance Token (List Token) Token Expr
@@ -1954,7 +1954,7 @@ sigName top = do
   else nextN (declNameLen top t t2 t3)
 
 mkSig : Sep (List Token) -> Token -> Expr -> Decl
-mkSig (MkSep names commas) cc ty = DSig names commas cc ty
+mkSig (MkSep names commas) cc ty = DSig Nil names commas cc ty
 
 -- | `where` and its local declarations (each read by `item`), if there
 -- | are any
@@ -2000,13 +2000,96 @@ sigOrEqn top item t = do
         locals <- whereAfter item
         pure (DEqn name pats eq rhs locals)
 
+startsMark : Token -> Bool
+startsMark t = isKind t "sym" && isText t "@"
+
+markDiag : Params.Span -> String -> Diag
+markDiag span msg = { code = 159, severity = SError, msg = msg, span = span, note = Nothing }
+
+markSpan : Mark -> Params.Span
+markSpan m = { start = m.at.start, end = m.name.end }
+
+markWritten : Mark -> String
+markWritten m = "`@" ^ m.name.text ^ "`"
+
+namesMark : Token -> Token -> Bool
+namesMark at name =
+  name.start == at.end
+  && (isKind name "var" || isKind name "con" || isKind name "kw")
+
+mark : P Mark
+mark = do
+  at <- next
+  name <- peek
+  if namesMark at name
+  then do
+    pModify (\s -> setI (s.i + 1) s)
+    pure { at = at, name = name }
+  else throwP (markDiag (spanOf at) "a mark is `@` and its name right after it, `@inplace`")
+
+lineUnder : St -> Token
+lineUnder s = fromMaybe (eofAt (endBefore s s.i)) (Array.index s.i s.toks)
+
+startHere : St -> St
+startHere s = { s | top = s.i, start = s.i }
+
+nothingUnder : Mark -> P Unit
+nothingUnder m =
+  throwP
+    (markDiag
+       (markSpan m)
+       (markWritten m
+        ^ " marks nothing: a definition's signature, `f : T`, goes right under it"))
+
+endMarkLine : Mark -> P Unit
+endMarkLine m = do
+  under <- pGets lineUnder
+  if isKind under "eof" || (under.first && not (under.col == m.at.col))
+  then nothingUnder m
+  else do
+    pModify startHere
+    if under.first then pure MkUnit
+    else throwP
+        (markDiag
+           (markSpan m)
+           (markWritten m ^ " goes on a line of its own, above the signature"))
+
+marksOnto : List Mark -> P (List Mark)
+marksOnto acc = do
+  m <- mark
+  endMarkLine m
+  t <- peek
+  if startsMark t then marksOnto (m :: acc) else pure (List.reverse (m :: acc))
+
+withMarks : List Mark -> Decl -> P Decl
+withMarks ms (DSig _ names commas cc ty) = pure (DSig ms names commas cc ty)
+withMarks [] d = pure d
+withMarks (m :: _) d =
+  throwP
+    (markDiag
+       (markSpan m)
+       (markWritten m
+        ^ " goes right above a definition's signature, `f : T`: what is under it is not one"))
+
+marked : (Token -> P Decl) -> P Decl
+marked under = do
+  ms <- marksOnto Nil
+  t <- peek
+  d <- under t
+  withMarks ms d
+
 -- | a local declaration, of a `where`: a signature or an equation (an
 -- | instance is the module's, declared at the top level)
 localDecl : P Decl
 localDecl = \st ->
     (do
      t <- peek
-     if isKw t "instance"
+     if startsMark t
+     then throwP
+         (markDiag
+            (spanOf t)
+            "a definition of a `where` takes no mark: a mark is of one at the top level or in a `mutual` block")
+     else if isKw t "instance"
      then throwP
          (diag
             (spanOf t)
@@ -2017,9 +2100,8 @@ localDecl = \st ->
 -- | a declaration of a `mutual` block: a signature, an equation, a
 -- | `data` or `type`, or a watch (an instance is the module's, declared
 -- | at the top level)
-mutualDecl : P Decl
-mutualDecl = do
-  t <- peek
+unmarkedMutual : Token -> P Decl
+unmarkedMutual t =
   if isKw t "data" then dataDecl
   else if isKw t "type" then typeDecl
   else if isKw t "instance"
@@ -2034,6 +2116,11 @@ mutualDecl = do
     pure (DWatch w e)
   else sigOrEqn True localDecl t
 
+mutualDecl : P Decl
+mutualDecl = do
+  t <- peek
+  if startsMark t then marked unmarkedMutual else unmarkedMutual t
+
 -- | `mutual` and the definitions under it
 mutualBlock : P Decl
 mutualBlock = do
@@ -2041,8 +2128,8 @@ mutualBlock = do
   ds <- block mutualDecl
   pure (DMutual kw ds)
 
-declAt : Token -> P Decl
-declAt t =
+unmarkedAt : Token -> P Decl
+unmarkedAt t =
   if isKind t "import"
   then do
     i <- next
@@ -2069,6 +2156,9 @@ declAt t =
     e <- gram.expr
     pure (DWatch w e)
   else sigOrEqn True localDecl t
+
+declAt : Token -> P Decl
+declAt t = if startsMark t then marked unmarkedAt else unmarkedAt t
 
 decl : P Decl
 decl = do
@@ -2341,6 +2431,14 @@ lastEOr : Token -> Maybe Expr -> Token
 lastEOr t Nothing = t
 lastEOr t (Just e) = lastE e
 
+marksOf : Decl -> List Mark
+marksOf (DSig marks names commas cc ty) = marks
+marksOf d = Nil
+
+unmarked : Decl -> Decl
+unmarked (DSig marks names commas cc ty) = DSig Nil names commas cc ty
+unmarked d = d
+
 nmFirst : List Token -> Token
 nmFirst n = fromMaybe (eofAt 0) (List.head n)
 
@@ -2351,7 +2449,8 @@ nmsFirst [] = eofAt 0
 firstD : Decl -> Token
 firstD (DImport t) = t
 firstD (DFixity kw ts) = kw
-firstD (DSig ns commas cc ty) = nmsFirst ns
+firstD (DSig (m :: _) ns commas cc ty) = m.at
+firstD (DSig [] ns commas cc ty) = nmsFirst ns
 firstD (DInstance kw n cc ty) = kw
 firstD (DEqn n pats eq rhs w) = nmFirst n
 firstD (DGuarded n pats gs w) = nmFirst n
@@ -2383,7 +2482,7 @@ lastTF t (Just f) = tfLast f
 lastD : Decl -> Token
 lastD (DImport t) = t
 lastD (DFixity kw ts) = fromMaybe kw (List.last ts)
-lastD (DSig ns commas cc ty) = lastE ty
+lastD (DSig marks ns commas cc ty) = lastE ty
 lastD (DInstance kw n cc ty) = lastE ty
 lastD (DEqn n pats eq rhs (Just (kw, ds))) = case List.last ds of
   Just d -> lastD d
