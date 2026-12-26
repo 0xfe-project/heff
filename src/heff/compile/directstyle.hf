@@ -1,0 +1,735 @@
+module heff.compile.directstyle
+
+import heff.compile.ir as IR
+import heff.compile.shake as Shake
+import heff.compile.spec as Spec
+import std.ordmap as OrdMap
+
+type Copy =
+  { key : String
+  , name : String
+  , params : List String
+  , body : IR.Expr
+  , taken : Int
+  , next : Maybe Int
+  , passed : List (Maybe Int)
+  , dropped : List Int
+  }
+
+type Copies = OrdMap.OrdMap String Copy
+
+data Refuted = NoCopy String | NotPassed String Int | NotDropped String Int
+
+type St = { supply : IR.Supply, refuted : List Refuted }
+
+type S a = St -> (a, St)
+
+bind : {a b : Type} -> S a -> (a -> S b) -> S b
+bind m f = \s -> case m s of
+  (x, s2) -> f x s2
+
+pure : {a : Type} -> a -> S a
+pure x = \s -> (x, s)
+
+instance instanceMonadS : Monad S
+instanceMonadS = { pure = pure, bind = bind }
+
+supplied : {a : Type} -> St -> (a, IR.Supply) -> (a, St)
+supplied s (x, n) = (x, { s | supply = n })
+
+freshVar : String -> S String
+freshVar base = \s -> supplied s (IR.fresh base s.supply)
+
+freshVars : Int -> S (List String)
+freshVars k = traverse (mo := instanceMonadS) (\_ -> freshVar "z") (List.range 1 k)
+
+freshened : IR.Expr -> S IR.Expr
+freshened e = \s -> supplied s (IR.freshen s.supply e)
+
+refute : Refuted -> S Unit
+refute r = \s -> (MkUnit, { s | refuted = r :: s.refuted })
+
+whenS : Bool -> S Unit -> S Unit
+whenS True m = m
+whenS False m = pure MkUnit
+
+directKey : String -> String
+directKey g = g ^ "$direct"
+
+answerTag : Int -> String
+answerTag n = "answer$" ^ debug n
+
+justs : {a : Type} -> List (Maybe a) -> List a
+justs xs = List.mapMaybe (\x -> x) xs
+
+mentions : String -> IR.Expr -> Bool
+mentions x e = IR.countInWorklist x 0 [e] > 0
+
+at : {a : Type} -> List a -> Int -> Maybe a
+at xs i = List.index i xs
+
+indexed : {a : Type} -> List a -> List (Int, a)
+indexed xs = List.zipWith (\i x -> (i, x)) (List.range 0 (List.length xs - 1)) xs
+
+setAt : {a : Type} -> Int -> a -> List a -> List a
+setAt i x xs = List.map (\p -> if fst p == i then x else snd p) (indexed xs)
+
+without : {a : Type} -> List Int -> List a -> List a
+without is xs =
+  List.map
+    snd
+    (List.keepIf (\p -> not (List.elem (fst p) is)) (indexed xs))
+
+renamed : List String -> List String -> IR.Expr -> IR.Expr
+renamed xs ys b = IR.subst (OrdMap.fromList (List.zipWith (\x y -> (x, EVar y)) xs ys)) b
+
+mutual
+  givenWay : List String -> IR.Expr -> IR.Expr
+  givenWay zs (ELam xs b) =
+    if List.length xs > List.length zs then ELam xs b
+    else given (List.drop (List.length xs) zs) (renamed xs zs b)
+  givenWay zs EAbandon = EAbandon
+  givenWay zs e = case IR.spine e of
+    (ECall g args, more) -> EApp (EGlobal g) (args ++ more ++ List.map EVar zs)
+    (h, args) -> EApp h (args ++ List.map EVar zs)
+
+  given : List String -> IR.Expr -> IR.Expr
+  given [] e = e
+  given zs e = IR.waysMap (givenWay zs) e
+
+called : IR.Expr -> (IR.Expr, List IR.Expr)
+called (ECall g args) = (EGlobal g, args)
+called e = IR.spine e
+
+lamLength : IR.Expr -> Int
+lamLength (ELam xs _) = List.length xs
+lamLength e = 0
+
+type Head = { var : String, args : List IR.Expr }
+
+headAt : List String -> (IR.Expr, List IR.Expr) -> Maybe Head
+headAt params (EVar x, a :: args) =
+  if List.elem x params then Just { var = x, args = a :: args } else Nothing
+headAt params e = Nothing
+
+handedBodies : (IR.Expr, List IR.Expr) -> List IR.Expr
+handedBodies (EGlobal g, args) =
+  List.concatMap
+    (\a -> case a of
+     ELam _ b -> [b]
+     _ -> Nil)
+    args
+handedBodies e = Nil
+
+firstJust : {a b : Type} -> (a -> Maybe b) -> List a -> Maybe b
+firstJust f [] = Nothing
+firstJust f (x :: xs) = case f x of
+  Just y -> Just y
+  Nothing -> firstJust f xs
+
+headIn : List String -> IR.Expr -> Maybe Head
+headIn params e =
+  let ways = List.map called (IR.waysList e) in
+  case firstJust (headAt params) ways of
+  Just h -> Just h
+  Nothing -> firstJust (headIn params) (List.concatMap handedBodies ways)
+
+indexOf : List String -> String -> Maybe Int
+indexOf xs x = firstJust (\p -> if snd p == x then Just (fst p) else Nothing) (indexed xs)
+
+passedAs : List String -> String -> IR.Expr -> Maybe Int
+passedAs params next (EVar x) = if x == next then Nothing else indexOf params x
+passedAs params next e = Nothing
+
+openedCopy : IR.Def -> List String -> Int -> IR.Expr -> Copy
+openedCopy d params taken body =
+  { key = d.key
+  , name = d.name
+  , params = params
+  , body = body
+  , taken = taken
+  , next = Nothing
+  , passed = Nil
+  , dropped = Nil
+  }
+
+withNext : Copy -> Maybe Head -> Copy
+withNext c (Just h) =
+  let passed = List.map (passedAs c.params h.var) h.args in
+  { c
+  | next = indexOf c.params h.var
+  , passed = passed
+  , dropped = List.unique (justs passed)
+  }
+withNext c Nothing = c
+
+withoutNext : Copy -> Copy
+withoutNext c = { c | next = Nothing, passed = Nil, dropped = Nil }
+
+mostTaken : IR.Expr -> Int
+mostTaken b = List.foldl (\n e -> max n (lamLength e)) 0 (IR.waysList b)
+
+copyOf : IR.Def -> S (Maybe Copy)
+copyOf d@{ body = ELam xs b } =
+  if Spec.rootOf d.key == d.key then pure Nothing
+  else do
+    let taken = mostTaken b
+    zs <- freshVars taken
+    let c = openedCopy d (xs ++ zs) taken (given zs b)
+    pure (Just (withNext c (headIn c.params c.body)))
+copyOf d = pure Nothing
+
+copiesOf : List IR.Def -> S Copies
+copiesOf defs = do
+  cs <- traverse (mo := instanceMonadS) copyOf defs
+  pure (OrdMap.fromList (List.map (\(c : Copy) -> (c.key, c)) (justs cs)))
+
+type Call = { copy : Copy, args : List IR.Expr }
+
+callTo : Copies -> (IR.Expr, List IR.Expr) -> Maybe Call
+callTo cs (EGlobal g, args) = case OrdMap.lookup g cs of
+  Just c ->
+    if List.length args == List.length c.params then Just { copy = c, args = args }
+    else Nothing
+  Nothing -> Nothing
+callTo cs e = Nothing
+
+nextOf : Call -> Maybe IR.Expr
+nextOf c = maybe Nothing (at c.args) c.copy.next
+
+notGiven : Copy -> List Int
+notGiven c = maybe c.dropped (\i -> i :: c.dropped) c.next
+
+directCall : Call -> IR.Expr
+directCall c = ECall (directKey c.copy.key) (without (notGiven c.copy) c.args)
+
+isAtom : IR.Expr -> Bool
+isAtom (EVar _) = True
+isAtom (EGlobal _) = True
+isAtom (EInt _) = True
+isAtom _ = False
+
+bound : List (String, IR.Expr) -> IR.Expr -> IR.Expr
+bound bs e = List.foldr (\b acc -> ELet (fst b) (snd b) acc) e bs
+
+atomised : List Int -> (Int, IR.Expr) -> S (List (String, IR.Expr), IR.Expr)
+atomised is (i, a) =
+  if isAtom a || not (List.elem i is) then pure (Nil, a)
+  else do
+    x <- freshVar "t"
+    pure ([(x, a)], EVar x)
+
+passedArgs : Copy -> List Int
+passedArgs c = justs c.passed
+
+callBound : List Int -> Call -> S (List (String, IR.Expr), Call)
+callBound is c = do
+  ps <- traverse (mo := instanceMonadS) (atomised is) (indexed c.args)
+  pure (List.concatMap fst ps, { c | args = List.map snd ps })
+
+answered : List IR.Expr -> IR.Expr
+answered [] = ETag "MkUnit" Nil Nil
+answered [e] = e
+answered es = ETag (answerTag (List.length es)) es (IR.anyTys es)
+
+received : String -> IR.Expr -> List String -> IR.Expr -> IR.Expr
+received u e [] b = ELet u e b
+received u e [x] b = ELet x e b
+received u e xs b = EMatch e [MkArm (answerTag (List.length xs)) xs b]
+
+passedValue : Call -> (Maybe Int, String) -> Maybe (String, IR.Expr)
+passedValue c (Just q, x) = Just (x, fromMaybe EAbandon (at c.args q))
+passedValue c (Nothing, x) = Nothing
+
+keptName : (Maybe Int, String) -> Maybe String
+keptName (Just q, x) = Nothing
+keptName (Nothing, x) = Just x
+
+continued : Call -> List String -> IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
+continued c xs b k =
+  let ps = List.zipWith (\q x -> (q, x)) c.copy.passed xs in
+  do
+  u <- freshVar "u"
+  b2 <- k (IR.subst (OrdMap.fromList (List.mapMaybe (passedValue c) ps)) b)
+  pure (received u (directCall c) (List.mapMaybe keptName ps) b2)
+
+handedOn : Call -> List String -> IR.Expr -> (IR.Expr -> S IR.Expr) -> S IR.Expr
+handedOn c0 ys b k = do
+  zs <- freshVars (List.length c0.copy.passed - List.length ys)
+  (bs, c) <- callBound (passedArgs c0.copy) c0
+  e <- continued c (ys ++ zs) (given zs b) k
+  pure (bound bs e)
+
+takesAll : Call -> List String -> Bool
+takesAll c ys = List.length ys <= List.length c.copy.passed
+
+type Me = { copy : Copy, next : String, copies : Copies }
+
+refused : Me -> S IR.Expr
+refused me = do
+  refute (NoCopy me.copy.key)
+  pure EAbandon
+
+isVar : String -> IR.Expr -> Bool
+isVar x (EVar y) = x == y
+isVar x e = False
+
+isParam : Me -> Int -> IR.Expr -> Bool
+isParam me q e = maybe False (\x -> isVar x e) (at me.copy.params q)
+
+answerAs : Me -> (Int, (Maybe Int, IR.Expr)) -> S Unit
+answerAs me (i, (Just q, e)) = whenS (not (isParam me q e)) (refute (NotPassed me.copy.key i))
+answerAs me (i, (Nothing, e)) = pure MkUnit
+
+each : {a : Type} -> (a -> S Unit) -> List a -> S Unit
+each f [] = pure MkUnit
+each f (x :: xs) = do
+  f x
+  each f xs
+
+answers : Me -> List IR.Expr -> S IR.Expr
+answers me args =
+  if List.length args /= List.length me.copy.passed || List.any (mentions me.next) args
+  then refused me
+  else let ps = List.zipWith (\q e -> (q, e)) me.copy.passed args in
+       do
+       each (answerAs me) (indexed ps)
+       pure
+           (answered
+              (List.mapMaybe
+                 (\p -> maybe (Just (snd p)) (\_ -> Nothing) (fst p))
+                 ps))
+
+hasPass : Maybe Int -> Bool
+hasPass (Just _) = True
+hasPass Nothing = False
+
+alike : Me -> Call -> (Int, (Maybe Int, Maybe Int)) -> S Unit
+alike me c (i, (Nothing, Nothing)) = pure MkUnit
+alike me c (i, (Nothing, Just r)) = refute (NotPassed c.copy.key i)
+alike me c (i, (Just q, Nothing)) = refute (NotPassed me.copy.key i)
+alike me c (i, (Just q, Just r)) =
+  whenS
+    (not (maybe False (isParam me q) (at c.args r)))
+    (refute (NotPassed me.copy.key i))
+
+lastCalled : Copies -> IR.Expr -> List String
+lastCalled cs e =
+  List.concatMap
+    (\w -> case called w of
+     (EGlobal g, args) ->
+       (if OrdMap.member g cs then [g] else Nil)
+       ++ List.concatMap (lastCalled cs) (handedBodies (EGlobal g, args))
+     _ -> Nil)
+    (IR.waysList e)
+
+endsIn : Copies -> String -> String -> Bool
+endsIn cs from to =
+  OrdMap.member
+    to
+    (Shake.reachedBy
+       (\k -> maybe Nil (\(c : Copy) -> lastCalled cs c.body) (OrdMap.lookup k cs))
+       OrdMap.empty
+       [from])
+
+lastCall : (IR.Expr -> S IR.Expr) -> Me -> Call -> S IR.Expr
+lastCall k me c =
+  let passes = List.zipWith (\q r -> (q, r)) me.copy.passed c.copy.passed in
+  if List.length c.copy.passed /= List.length me.copy.passed then refused me
+  else if List.all (\p -> hasPass (fst p) == hasPass (snd p)) passes
+          || endsIn me.copies c.copy.key me.copy.key
+  then do
+    each (alike me c) (indexed passes)
+    pure (directCall c)
+  else do
+    xs <- freshVars (List.length passes)
+    handedOn c xs (EApp (EVar me.next) (List.map EVar xs)) k
+
+mayMention : Call -> (Int, IR.Expr) -> Bool
+mayMention c (i, EVar x) = List.elem i (notGiven c.copy)
+mayMention c (i, e) = c.copy.next == Just i
+
+mentionedApart : Me -> Call -> Maybe Int
+mentionedApart me c =
+  firstJust
+    (\p ->
+       if not (mayMention c p) && mentions me.next (snd p)
+       then Just (fst p)
+       else Nothing)
+    (indexed c.args)
+
+directWay : (Me -> IR.Expr -> S IR.Expr) -> Me -> IR.Expr -> S IR.Expr
+directWay direct me EAbandon = pure EAbandon
+directWay direct me e = case called e of
+  (EVar x, args) -> if x == me.next then answers me args else refused me
+  h -> case callTo me.copies h of
+    Nothing -> refused me
+    Just c -> case mentionedApart me c of
+      Just i -> refused me
+      Nothing -> case nextOf c of
+        Just (EVar x) -> if x == me.next then lastCall (direct me) me c else refused me
+        Just (ELam ys b) -> if takesAll c ys then handedOn c ys b (direct me) else refused me
+        _ -> refused me
+
+direct : Me -> IR.Expr -> S IR.Expr
+direct me (ELet x a b) =
+  if mentions me.next a then refused me
+  else do
+    b2 <- direct me b
+    pure (ELet x a b2)
+direct me (ESet xs a b) =
+  if mentions me.next a then refused me
+  else do
+    b2 <- direct me b
+    pure (ESet xs a b2)
+direct me (EMatch s arms) =
+  if mentions me.next s then refused me
+  else do
+    arms2 <-
+      traverse
+        (mo := instanceMonadS)
+        (IR.traverseArmM (mo := instanceMonadS) (\_ b -> direct me b))
+        arms
+    pure (EMatch s arms2)
+direct me e = directWay direct me e
+
+notDropped : Copy -> IR.Expr -> S Unit
+notDropped c b =
+  each
+    (\q -> whenS (mentions (fromMaybe "" (at c.params q)) b) (refute (NotDropped c.key q)))
+    c.dropped
+
+directBody : Copies -> Copy -> Maybe Int -> S IR.Expr
+directBody cs c (Just i) = do
+  b <- direct { copy = c, next = fromMaybe "" (at c.params i), copies = cs } c.body
+  notDropped c b
+  pure b
+directBody cs c Nothing = pure c.body
+
+directDef : Copies -> Copy -> S IR.Def
+directDef cs c = do
+  b <- directBody cs c c.next
+  pure
+      (IR.mkDef
+         (directKey c.key)
+         (directKey c.name)
+         (ELam (without (notGiven c) c.params) b))
+
+changed : String -> (Copy -> Copy) -> Copies -> Copies
+changed key f cs = maybe cs (\c -> OrdMap.insert key (f c) cs) (OrdMap.lookup key cs)
+
+withDropped : List Int -> Copy -> Copy
+withDropped ds c = { c | dropped = ds }
+
+withPassed : List (Maybe Int) -> Copy -> Copy
+withPassed ps c =
+  { c
+  | passed = ps
+  , dropped = List.keepIf (\q -> List.elem q (justs ps)) c.dropped
+  }
+
+refutedBy : Copies -> Refuted -> Copies
+refutedBy cs (NoCopy key) = changed key withoutNext cs
+refutedBy cs (NotPassed key i) = changed key (\c -> withPassed (setAt i Nothing c.passed) c) cs
+refutedBy cs (NotDropped key q) =
+  changed key (\c -> withDropped (List.keepIf (\r -> r /= q) c.dropped) c) cs
+
+type Settled = { copies : Copies, defs : List IR.Def }
+
+settled : Copies -> S Settled
+settled cs = \s -> case traverse
+    (mo := instanceMonadS)
+    (directDef cs)
+    (OrdMap.values cs)
+    { s | refuted = Nil } of
+  (defs, s2) ->
+    if List.null s2.refuted then ({ copies = cs, defs = defs }, s2)
+    else settled (List.foldl refutedBy cs s2.refuted) s2
+
+handsLam : Copies -> String -> List IR.Expr -> Bool
+handsLam cs g args = case OrdMap.lookup g cs of
+  Just c ->
+    List.length args == List.length c.params
+    && maybe False (\i -> maybe False (\a -> lamLength a > 0) (at args i)) c.next
+  Nothing -> False
+
+handedLams : Copies -> List IR.Expr -> List String -> List String
+handedLams cs [] acc = acc
+handedLams cs (EApp (EGlobal g) args :: rest) acc =
+  handedLams cs (args ++ rest) (if handsLam cs g args then g :: acc else acc)
+handedLams cs (e :: rest) acc = handedLams cs (IR.partsOnto e rest) acc
+
+type Roots = OrdMap.OrdMap String (List String)
+
+type HandedCall = { from : String, to : String, after : List String }
+
+copyRoot : Copies -> String -> List String -> List String
+copyRoot cs g acc =
+  if OrdMap.member g cs && not (List.elem (Spec.rootOf g) acc) then Spec.rootOf g :: acc
+  else acc
+
+rootsIn : Copies -> List IR.Expr -> List String -> List String
+rootsIn cs [] acc = acc
+rootsIn cs (EGlobal g :: rest) acc = rootsIn cs rest (copyRoot cs g acc)
+rootsIn cs (ECall g args :: rest) acc = rootsIn cs (args ++ rest) (copyRoot cs g acc)
+rootsIn cs (e :: rest) acc = rootsIn cs (IR.partsOnto e rest) acc
+
+handedCall : Copies -> String -> String -> List IR.Expr -> List HandedCall -> List HandedCall
+handedCall cs from g args acc =
+  if handsLam cs g args
+  then { from = from, to = Spec.rootOf g, after = rootsIn cs args Nil } :: acc
+  else acc
+
+handedCalls : Copies -> String -> List IR.Expr -> List HandedCall -> List HandedCall
+handedCalls cs from [] acc = acc
+handedCalls cs from (EApp (EGlobal g) args :: rest) acc =
+  handedCalls cs from (args ++ rest) (handedCall cs from g args acc)
+handedCalls cs from (e :: rest) acc = handedCalls cs from (IR.partsOnto e rest) acc
+
+rootCalls : Copies -> Roots -> Copy -> Roots
+rootCalls cs m c =
+  let root = Spec.rootOf c.key in
+  OrdMap.insert root (rootsIn cs [c.body] (fromMaybe Nil (OrdMap.lookup root m))) m
+
+reaches : Roots -> String -> String -> Bool
+reaches m from to =
+  from == to
+  || OrdMap.member
+    to
+    (Shake.reachedBy (\k -> fromMaybe Nil (OrdMap.lookup k m)) OrdMap.empty [from])
+
+branches : Roots -> HandedCall -> Bool
+branches m h = List.any (\r -> reaches m r h.from) h.after
+
+listLike : Roots -> List HandedCall -> HandedCall -> Bool
+listLike m deeper h =
+  not
+    (List.any
+       (\(o : HandedCall) -> branches m o && reaches m h.from o.from && reaches m o.from h.from)
+       deeper)
+
+onlyBranching : Copies -> Copies
+onlyBranching cs =
+  let copies : List Copy = OrdMap.values cs in
+  let m = List.foldl (rootCalls cs) OrdMap.empty copies in
+  let deeper =
+    List.keepIf
+      (\(h : HandedCall) -> reaches m h.to h.from)
+      (List.foldl
+         (\acc (c : Copy) -> handedCalls cs (Spec.rootOf c.key) [c.body] acc)
+         Nil
+         copies)
+  in
+  let lists = List.map (\(h : HandedCall) -> h.from) (List.keepIf (listLike m deeper) deeper) in
+  OrdMap.fromList
+    (List.map
+       (\(c : Copy) ->
+          if List.elem (Spec.rootOf c.key) lists then (c.key, withoutNext c)
+          else (c.key, c))
+       copies)
+
+type HandedLams = { copy : Copy, given : List String }
+
+worthOf : Copies -> List IR.Def -> Copies
+worthOf cs defs =
+  let opened : List HandedLams =
+    List.map
+      (\(c : Copy) -> { copy = c, given = handedLams cs [c.body] Nil })
+      (OrdMap.values cs)
+  in
+  let outside = handedLams cs (List.map (\(d : IR.Def) -> d.body) defs) Nil in
+  let handed : OrdMap.OrdMap String Unit =
+    OrdMap.fromList
+      (List.map
+         (\k -> (k, MkUnit))
+         (List.concatMap (\(o : HandedLams) -> o.given) opened ++ outside))
+  in
+  let worth : HandedLams -> Bool = \o ->
+      OrdMap.member o.copy.key handed || o.copy.taken > 0 && not (List.null o.given)
+  in
+  OrdMap.fromList
+    (List.map
+       (\(o : HandedLams) -> (o.copy.key, o.copy))
+       (List.keepIf worth opened))
+
+handedVar : Call -> Int -> S IR.Expr
+handedVar c0 i = do
+  xs <- freshVars (List.length c0.copy.passed)
+  (bs, c) <- callBound (i :: passedArgs c0.copy) c0
+  e <- continued c xs (EApp (fromMaybe EAbandon (at c.args i)) (List.map EVar xs)) pure
+  pure (bound bs e)
+
+handedNext : Call -> Int -> S IR.Expr
+handedNext c i = case at c.args i of
+  Just (ELam ys b) -> if takesAll c ys then handedOn c ys b pure else handedVar c i
+  _ -> handedVar c i
+
+continuedCall : Call -> S IR.Expr
+continuedCall c = maybe (pure (directCall c)) (handedNext c) c.copy.next
+
+leastGiven : String -> Int -> List IR.Expr -> Int
+leastGiven x n [] = n
+leastGiven x n (EVar y :: rest) = leastGiven x (if x == y then 0 else n) rest
+leastGiven x n (EApp (EVar y) args :: rest) =
+  leastGiven
+    x
+    (if x == y then min n (List.length args) else n)
+    (args ++ rest)
+leastGiven x n (e :: rest) = leastGiven x n (IR.partsOnto e rest)
+
+lacking : Copies -> IR.Expr -> Int
+lacking cs e = case called e of
+  (EGlobal g, args) ->
+    maybe
+      0
+      (\(c : Copy) -> List.length c.params - List.length args)
+      (OrdMap.lookup g cs)
+  _ -> 0
+
+mostLacking : Copies -> IR.Expr -> Int
+mostLacking cs b = List.foldl (\n w -> max n (lacking cs w)) 0 (IR.waysList b)
+
+lamGiven : Copies -> String -> List String -> IR.Expr -> IR.Expr -> S IR.Expr
+lamGiven cs x ys b rest =
+  let more = mostLacking cs b in
+  if more > 0 && leastGiven x (List.length ys + more) [rest] == List.length ys + more
+  then do
+    zs <- freshVars more
+    pure (ELam (ys ++ zs) (given zs b))
+  else pure (ELam ys b)
+
+givenMore : IR.Expr -> List IR.Expr -> IR.Expr
+givenMore e more = case called e of
+  (h, args) -> EApp h (args ++ more)
+
+calledOn : String -> IR.Expr -> IR.Expr -> Maybe IR.Expr
+calledOn x a (EApp (EVar y) args) =
+  if x == y && List.all IR.isValue args && not (List.any (mentions x) args)
+  then Just (givenMore a args)
+  else Nothing
+calledOn x a e = Nothing
+
+joined : String -> IR.Expr -> IR.Expr -> Maybe IR.Expr
+joined x a (ELet y e rest) =
+  if mentions x rest then Nothing
+  else maybe Nothing (\e2 -> Just (ELet y e2 rest)) (calledOn x a e)
+joined x a (EMatch e arms) =
+  if List.any (\arm -> mentions x (IR.armBody arm)) arms then Nothing
+  else maybe Nothing (\e2 -> Just (EMatch e2 arms)) (calledOn x a e)
+joined x a e = calledOn x a e
+
+lateCall : Copies -> IR.Expr -> Maybe IR.Expr
+lateCall cs (ELet x a rest) = if lacking cs a > 0 then joined x a rest else Nothing
+lateCall cs e = Nothing
+
+rewritten : Copies -> IR.Expr -> S IR.Expr
+rewritten cs (ELet x (ELam ys b) rest) = do
+  rest2 <- rewritten cs rest
+  lam <- lamGiven cs x ys b rest2
+  lam2 <- rewritten cs lam
+  pure (ELet x lam2 rest2)
+rewritten cs e = case lateCall cs e of
+  Just e2 -> rewritten cs e2
+  Nothing -> do
+    e2 <- maybe (pure e) continuedCall (callTo cs (called e))
+    IR.traversePartsM (mo := instanceMonadS) (\_ p -> rewritten cs p) e2
+
+callsAny : Copies -> List IR.Expr -> Bool
+callsAny cs [] = False
+callsAny cs (EGlobal g :: rest) = OrdMap.member g cs || callsAny cs rest
+callsAny cs (ECall g args :: rest) = OrdMap.member g cs || callsAny cs (args ++ rest)
+callsAny cs (e :: rest) = callsAny cs (IR.partsOnto e rest)
+
+rewrittenDef : Copies -> IR.Def -> S IR.Def
+rewrittenDef cs d =
+  if callsAny cs [d.body]
+  then do
+    b <- rewritten cs d.body
+    pure (IR.mkDef d.key d.name b)
+  else pure d
+
+renamedDef : IR.Def -> S IR.Def
+renamedDef d = do
+  b <- freshened d.body
+  pure (IR.mkDef d.key d.name b)
+
+lamAmong : List IR.Expr -> Bool
+lamAmong [] = False
+lamAmong (ELam _ _ :: _) = True
+lamAmong (_ :: es) = lamAmong es
+
+copyHanded : String -> List IR.Expr -> List String -> List String
+copyHanded g args acc =
+  if lamAmong args && Spec.rootOf g /= g && not (List.elem g acc) then g :: acc
+  else acc
+
+handedIn : List IR.Expr -> List String -> List String
+handedIn [] acc = acc
+handedIn (EApp (EGlobal g) args :: rest) acc = handedIn (args ++ rest) (copyHanded g args acc)
+handedIn (ECall g args :: rest) acc = handedIn (args ++ rest) (copyHanded g args acc)
+handedIn (e :: rest) acc = handedIn (IR.partsOnto e rest) acc
+
+type Handed = { users : List String, given : List String }
+
+handedBy : Handed -> IR.Def -> Handed
+handedBy h d = case handedIn [d.body] Nil of
+  [] -> h
+  gs -> { users = d.key :: h.users, given = List.unique (gs ++ h.given) }
+
+bodyUnder : IR.Expr -> IR.Expr
+bodyUnder (ELam _ b) = bodyUnder b
+bodyUnder b = b
+
+endsWith : OrdMap.OrdMap String IR.Def -> String -> List String
+endsWith copies k =
+  maybe
+    Nil
+    (\(d : IR.Def) ->
+       List.mapMaybe
+         (\w -> case called (bodyUnder w) of
+          (EGlobal g, _) -> if OrdMap.member g copies then Just g else Nothing
+          _ -> Nothing)
+         (IR.waysList (bodyUnder d.body)))
+    (OrdMap.lookup k copies)
+
+candidates : Handed -> List IR.Def -> List IR.Def
+candidates handed defs =
+  if List.null handed.given then Nil
+  else let copies =
+         OrdMap.fromList
+           (List.mapMaybe
+              (\(d : IR.Def) -> if Spec.rootOf d.key == d.key then Nothing else Just (d.key, d))
+              defs)
+       in
+       let near = Shake.reachedBy (endsWith copies) OrdMap.empty (handed.users ++ handed.given) in
+       List.keepIf (\(d : IR.Def) -> OrdMap.member d.key near) defs
+
+directedBy : List String -> Handed -> List IR.Def -> S (List IR.Def)
+directedBy roots handed defs =
+  let users : OrdMap.OrdMap String Unit =
+    OrdMap.fromList (List.map (\k -> (k, MkUnit)) handed.users)
+  in
+  do
+  cs <- copiesOf (candidates handed defs)
+  done <- settled (onlyBranching cs)
+  let worth =
+    worthOf
+      done.copies
+      (List.keepIf (\(d : IR.Def) -> OrdMap.member d.key users) defs)
+  if OrdMap.size worth == 0 then pure defs
+  else do
+    made <-
+      traverse
+        (mo := instanceMonadS)
+        renamedDef
+        (Shake.shake (List.map directKey (OrdMap.keys worth)) done.defs)
+    all <- traverse (mo := instanceMonadS) (rewrittenDef worth) (defs ++ made)
+    pure (Shake.shake roots all)
+
+-- | >>> List.map (\(d : IR.Def) -> d.body) (fst (directStyle ["m"] 0 [IR.mkDef "m" "m" (ELam ["t"] (EApp (EGlobal "f$s1") [EVar "t", ELam ["r"] (EVar "r")])), IR.mkDef "f$s1" "f" (ELam ["x", "k"] (EMatch (EVar "x") [MkArm "L" ["n"] (EApp (EVar "k") [EVar "n"]), MkArm "N" ["a", "b"] (EApp (EGlobal "f$s1") [EVar "a", ELam ["y"] (EApp (EGlobal "f$s1") [EVar "b", ELam ["z"] (EApp (EVar "k") [ETag "P" [EVar "y", EVar "z"] []])])])]))]))
+-- | [ELam ["t"] (ELet "r" (ECall "f$s1$direct" [EVar "t"]) (EVar "r")), ELam ["x$2"] (EMatch (EVar "x$2") [MkArm "L" ["n$3"] (EVar "n$3"), MkArm "N" ["a$4", "b$5"] (ELet "y$6" (ECall "f$s1$direct" [EVar "a$4"]) (ELet "z$7" (ECall "f$s1$direct" [EVar "b$5"]) (ETag "P" [EVar "y$6", EVar "z$7"] [])))])]
+directStyle : List String -> Int -> List IR.Def -> (List IR.Def, Int)
+directStyle roots supply defs =
+  let handed = List.foldl handedBy { users = Nil, given = Nil } defs in
+  case directedBy roots handed defs { supply = supply, refuted = Nil } of
+  (out, s) -> (out, s.supply)
