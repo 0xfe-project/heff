@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.4
+
+Released 2026-12-27.
 
 ### Library
 
