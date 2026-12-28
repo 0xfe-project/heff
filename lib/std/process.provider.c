@@ -1545,6 +1545,12 @@ static V heff_provider_process(V p, V k) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int64_t n = si.dwNumberOfProcessors > 0 ? (int64_t)si.dwNumberOfProcessors : 1;
+#elif defined(__linux__)
+    unsigned long mask[128] = {0};
+    long bytes = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
+    int64_t n = 0;
+    for (long i = 0; i < bytes / (long)sizeof *mask; i++) n += __builtin_popcountl(mask[i]);
+    if (n < 1) n = 1;
 #elif defined(_SC_NPROCESSORS_ONLN)
     long c = sysconf(_SC_NPROCESSORS_ONLN);
     int64_t n = c > 0 ? (int64_t)c : 1;

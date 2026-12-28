@@ -9,6 +9,7 @@
 - std.uuid: UUIDs, `v4` (random), `v7` (by time) and `v5` (of a name), read by `parse` and written by `show`.
 - std.path: `withExtension ".c" p`, `withBasename`, `ancestors`, and paths are ordered (`List.sort`). `extension ".."` is `""`, once `"."`.
 - std.http.router: a path's type says what it captures, so `get`, `post` and the others take any number of captures, and `get1`, `get2`, `routeWith` and the rest are gone. `Router.get2 ("sum" / Router.int / Router.int) Sum` is `Router.get (Router.path "sum" // Router.int // Router.int) Sum`, with `import std.http.router as Router using ((//))`; a value that does not take the captures is a type error, once a `Conflict`.
+- On Linux with glibc too, boc's pool has as many threads as the cores the program may run on, and `Process.processors` says so: pinned to one core of 20 (`taskset`), a server ran 20 threads that spun on it. With musl it was so already.
 
 ### Compiler and tools
 
