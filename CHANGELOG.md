@@ -25,6 +25,7 @@
 - Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
 - A value given its type where it is projected from or applied compiles: `({ x = n, y = 2 } : R).x` passed `heff check` alone.
 - `heff: not compiled: ...` says the file and line of the definition.
+- A program made by `heff dump-c` says again why a top-level value abandoned when it is asked for again, once that it was defined by itself.
 
 ## 0.8.4
 
