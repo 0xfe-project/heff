@@ -24,6 +24,7 @@
 - `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
 - Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
 - An index of a loop's counter and what is the same each round, `i * n + j`, is tested once where the loop is entered: a product of matrices takes a sixth of the cycles.
+- A chain of `Int` operations on one or two variables, `(x - 503 * y + 37) % 1009`, tests those once for being small, not each operation: a tree explored with one at each node takes a fifth fewer cycles.
 
 ## 0.8.4
 

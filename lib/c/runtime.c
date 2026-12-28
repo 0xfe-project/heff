@@ -3468,6 +3468,19 @@ HEFF_FAST V heff_strAppend(V a, V b) { return heff_buf_append_short(a, b, K_STR)
 // not given is not looked at.)
 #define HEFF_GIVEN(give, k, v) do { if ((give) >> (k) & 1) heff_drop(v); } while (0)
 
+// (whether both are words below 2^31 either side of 0: a chain of
+// operations on them is then done on words, heff.compile.chains)
+HEFF_FAST int heff_int_small(V a) {
+  return (uint64_t)(INT_OF(a) + INT32_MAX) <= 2 * (uint64_t)INT32_MAX;
+}
+HEFF_FAST int heff_intsSmall_c_lent(V a, V b, int give) {
+  int small = BOTH_INT(a, b) && heff_int_small(a) && heff_int_small(b);
+  HEFF_GIVEN(give, 0, a);
+  HEFF_GIVEN(give, 1, b);
+  return small;
+}
+HEFF_FAST int heff_intsSmall_c(V a, V b) { return heff_intsSmall_c_lent(a, b, 3); }
+
 HEFF_FAST V heff_strLength_lent(V a, int give) {
   V n = MK_INT(((Str *)a)->len);
   HEFF_GIVEN(give, 0, a);
