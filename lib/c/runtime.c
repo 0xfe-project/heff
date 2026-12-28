@@ -2498,8 +2498,9 @@ static inline int heff_exact(V f, int n, V *a) {
 // A definition that is no function is computed when it is first asked
 // for, and kept (the emitter's `valDef`): its value
 // `g_X_val`, its state `g_X_st` (`HEFF_ONCE`), asked for by `g_X_get`,
-// which has it at once where it is computed (`HEFF_DONE`), and otherwise
-// asks `heff_global` to compute it by `g_X_init`.  One thread: the state
+// which has it at once where it is computed (`HEFF_DONE`; so has a use of
+// it, `HEFF_GLOBAL`, not calling), and otherwise asks `heff_global` to
+// compute it by `g_X_init`.  One thread: the state
 // 0, then 1 while it is computed -- asked for again then, it is defined
 // by itself -- then 2.  Threads (`HEFF_THREADS`): computed once, by the
 // first thread to ask, the others asking meanwhile waiting for it, and
@@ -2511,6 +2512,7 @@ static inline int heff_exact(V f, int n, V *a) {
 // computing one waits only for one before it, never for one waiting for
 // it.)  An abandon caught (`heff_try`) where values were being computed
 // leaves them to be computed again.
+#define HEFF_GLOBAL(g) (HEFF_DONE(g##_st) ? g##_val : g##_get())
 #ifdef HEFF_THREADS
 #define HEFF_ONCE uintptr_t
 #define HEFF_DONE(st) HEFF_LIKELY(__atomic_load_n(&(st), __ATOMIC_ACQUIRE) == 2)
@@ -3440,7 +3442,20 @@ HEFF_FN V heff_buf_append(V a, V b, uint16_t kind) {
   return (V)s;
 }
 
-HEFF_FN V heff_strAppend(V a, V b) { return heff_buf_append(a, b, K_STR); }
+// (one byte, where there is room for it in a string held only here: put
+// there, not a call.  A string of one byte is static, or is made here so
+// seldom that it is left to the call; so is what is held here and by a
+// thread before.  A view has no room, and is not looked at)
+HEFF_FAST V heff_buf_append_short(V a, V b, uint16_t kind) {
+  Str *x = (Str *)a, *y = (Str *)b;
+  if (y->len == 1 && y->h.rc == IMMORTAL && x->len < x->cap && heff_rc(&x->h) == 1) {
+    x->s[x->len++] = y->p[0];
+    return a;
+  }
+  return heff_buf_append(a, b, kind);
+}
+
+HEFF_FAST V heff_strAppend(V a, V b) { return heff_buf_append_short(a, b, K_STR); }
 
 // Lent strings: a primitive that only reads its strings has a `_lent`
 // form, given besides its operands a mask, `give`, of those given it
@@ -5064,7 +5079,8 @@ HEFF_FAST double heff_tflat_f64(V v, int64_t i) { return heff_f64_of_word(((Tag 
 HEFF_FAST int64_t heff_tflat_i64(V v, int64_t i) { return (int64_t)((Tag *)v)->f[i]; }
 HEFF_FAST uint64_t heff_tflat_u64(V v, int64_t i) { return (uint64_t)((Tag *)v)->f[i]; }
 #define HEFF_TGET_PEEK(S, T)                                                \
-  HEFF_FAST T heff_tget_##S(V v, int64_t i) { return heff_peek_##S(((Tag *)v)->f[i]); }
+  HEFF_FAST T heff_tget_##S(V v, int64_t i) { return heff_peek_##S(((Tag *)v)->f[i]); } \
+  HEFF_FAST T heff_tflat_##S(V v, int64_t i) { return heff_tget_##S(v, i); }
 HEFF_TGET_PEEK(i8, int8_t)
 HEFF_TGET_PEEK(i16, int16_t)
 HEFF_TGET_PEEK(i32, int32_t)
@@ -5072,6 +5088,7 @@ HEFF_TGET_PEEK(u8, uint8_t)
 HEFF_TGET_PEEK(u16, uint16_t)
 HEFF_TGET_PEEK(u32, uint32_t)
 HEFF_TGET_PEEK(f32, float)
+HEFF_TGET_PEEK(word, int64_t)
 HEFF_FAST V heff_tget_v(V v, int64_t i) {
   Tag *t = (Tag *)v;
   unsigned k = heff_flat_kind(t->flat, i);
@@ -5450,6 +5467,15 @@ HEFF_FAST V heff_arrayLength_lent(V a, int give) {
 }
 HEFF_FN V heff_arrayLength(V a) { return heff_arrayLength_lent(a, 1); }
 
+// (whether `i` is an index of the array)
+HEFF_FAST int heff_arrayHas_c_lent(V a, V i, int give) {
+  int b = heff_arr_in((Arr *)a, i);
+  HEFF_GIVEN(give, 0, a);
+  HEFF_GIVEN(give, 1, i);
+  return b;
+}
+HEFF_FN int heff_arrayHas_c(V a, V i) { return heff_arrayHas_c_lent(a, i, 3); }
+
 // (the element at `i`, a `V`; out of range, abandoned)
 HEFF_FAST V heff_arrayIndex_lent(V a, V i, int give) {
   Arr *r = (Arr *)a;
@@ -5460,6 +5486,21 @@ HEFF_FAST V heff_arrayIndex_lent(V a, V i, int give) {
   return x;
 }
 HEFF_FN V heff_arrayIndex(V a, V i) { return heff_arrayIndex_lent(a, i, 3); }
+
+// (... to be replaced, nothing else asked of the array before
+// (heff.compile.taken): taken out of an array held only here, a word left
+// in its place, so that it is held once)
+HEFF_FAST V heff_arrayTake_lent(V a, V i, int give) {
+  Arr *r = (Arr *)a;
+  if (HEFF_LIKELY(heff_arr_in(r, i) && heff_arr_mine(r, HEFF_ARR_V))) {
+    V x = r->a[INT_OF(i)];
+    r->a[INT_OF(i)] = MK_INT(0);
+    HEFF_GIVEN(give, 0, a);
+    return x;
+  }
+  return heff_arrayIndex_lent(a, i, give);
+}
+HEFF_FN V heff_arrayTake(V a, V i) { return heff_arrayTake_lent(a, i, 3); }
 
 // (... not counted, of an array of `V`s -- an `Int`'s never flat: the
 // element lent where the array is, which holds it)
@@ -6094,7 +6135,7 @@ HEFF_FN V heff_bytesSlice_lent(V a, V i, V j, int give) {
 }
 HEFF_FN V heff_bytesSlice(V a, V i, V j) { return heff_bytesSlice_lent(a, i, j, 1); }
 
-HEFF_FN V heff_bytesAppend(V a, V b) { return heff_buf_append(a, b, K_BYT); }
+HEFF_FAST V heff_bytesAppend(V a, V b) { return heff_buf_append_short(a, b, K_BYT); }
 
 // (a list's bytes, one after another: their length added up first, so
 // that they are made once, each copied once)

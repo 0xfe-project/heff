@@ -613,16 +613,23 @@ fieldLent ce after x (Just i) =
   else Nothing
 fieldLent ce after x Nothing = Nothing
 
-fieldLentOf : CE -> List String -> Maybe String -> Maybe Int -> Maybe Value
-fieldLentOf ce after (Just x) i = fieldLent ce after x i
-fieldLentOf ce after Nothing i = Nothing
+-- a definition's value outlives every call: lent, not counted
+globalLent : CE -> String -> Maybe Value
+globalLent ce g = if OrdMap.member g ce.funs then Nothing else Just (RGetRaw g)
 
--- a record that outlives the call (wanted after it, or lent to this code)
--- lends its field on, not counted
+fieldLentOf : CE -> List String -> Imperative.Val -> Maybe Int -> Maybe Value
+fieldLentOf ce after (SVar x) i = fieldLent ce after x i
+fieldLentOf ce after (SGlobal g) (Just i) =
+  maybe Nothing (\e -> Just (RField e i)) (globalLent ce g)
+fieldLentOf ce after e i = Nothing
+
+-- a record that outlives the call (wanted after it, lent to this code, or
+-- a definition's value) lends its field on, not counted
 lentField : CE -> List String -> Imperative.Val -> Maybe Value
 lentField ce after (SProj e l sh t) =
   if Repr.mayBeFlat t then Nothing
-  else fieldLentOf ce after (varOfV e) (List.indexWhere (\k -> l == k) sh)
+  else fieldLentOf ce after e (List.indexWhere (\k -> l == k) sh)
+lentField ce after (SGlobal g) = globalLent ce g
 lentField ce after _ = Nothing
 
 heldOfV : CE -> Imperative.Val -> Maybe String
@@ -1320,6 +1327,19 @@ relWith r ce live p args Nothing = CondRel p (operandsRc r ce live args)
 relTest : RcK -> CE -> List String -> Prim -> List Imperative.Val -> Test
 relTest r ce live p args = relWith r ce live p args (Repr.primShape p)
 
+-- | whether `x`, bound to the global `g`, is lent it: a value, kept as a
+-- | `V`
+lendsGlobal : CE -> String -> String -> Bool
+lendsGlobal ce x g = not (unboxedVar ce x) && not (OrdMap.member g ce.funs)
+
+condLet : RcK -> CE -> String -> Imperative.Comp -> Test -> Test
+condLet r ce x o c =
+  CondLet
+    x
+    (r.comp ce Nil (Repr.reprOf ce.reprs x) o)
+    c
+    (List.map (\y -> MkDrop y Nothing) (boxedOnly ce [x]))
+
 -- | a condition, its operands lent (`ce` as `lendingAllHeld` makes it); a name
 -- | bound in it lent to what follows in it, dropped after
 condRc : RcK -> CE -> Imperative.Cond -> Test
@@ -1329,13 +1349,11 @@ condRc r ce (PRel p a b) = relTest r ce Nil p [a, b]
 condRc r ce (PBool v) = CondBool (r.val ce Nil v)
 condRc r ce (PNot c) = CondNot (condRc r ce c)
 condRc r ce (PIf a b c) = CondIf (condRc r ce a) (condRc r ce b) (condRc r ce c)
-condRc r ce (PLet x o c) =
-  CondLet
-    x
-    (r.comp ce Nil (Repr.reprOf ce.reprs x) o)
-    (condRc r { ce | borrowed = x :: ce.borrowed } c)
-    (List.map (\y -> MkDrop y Nothing) (boxedOnly ce [x]))
-
+condRc r ce (PLet x (OSimple (SGlobal g)) c) =
+  if lendsGlobal ce x g
+  then CondLet x (RGetRaw g) (condRc r { ce | borrowed = x :: ce.borrowed } c) Nil
+  else condLet r ce x (OSimple (SGlobal g)) (condRc r { ce | borrowed = x :: ce.borrowed } c)
+condRc r ce (PLet x o c) = condLet r ce x o (condRc r { ce | borrowed = x :: ce.borrowed } c)
 compV : RcK -> CE -> List String -> Imperative.Comp -> Value
 compV r ce live (OApply f argv) = case operandsRc r ce live (f :: argv) of
   fv :: vs -> RApply fv vs
@@ -2506,6 +2524,30 @@ bindPeek r ce x a i rest after restWants =
        rest
        after)
 
+-- Globals lent: a definition's value is held to the program's end, so `x`
+-- of `let x = g` is lent it, not counted.
+
+bindGlobal : RcK
+           -> CE
+           -> String
+           -> String
+           -> List Imperative.St
+           -> Maybe Imperative.Tl
+           -> List String
+           -> List Statement
+bindGlobal r ce x g rest after restWants =
+  List.append
+    (dropsIn ce (deadIn ce.owned restWants))
+    (CLet x (RGetRaw g)
+     :: r.stmts
+       { ce
+       | borrowed = x :: ce.borrowed
+       , owned = deadKept ce.owned restWants
+       , takenFields = Nil
+       }
+       rest
+       after)
+
 -- Cells filled: `let x = setField d i v`, `d` a destination lent to this
 -- code (heff.compile.trmc), sets the field without giving `d` up
 -- (`heff_setFieldPeek`); `x`, held by `d` as long as `d` is, is lent too.
@@ -2555,17 +2597,14 @@ setting r ce (SIf (PRel p a b) ts fs) = condOf r ce p [a, b] (ASts ts) (ASts fs)
 setting r ce (SIf c ts fs) = condTest r ce c (ASts ts) (ASts fs)
 setting r ce st = [CAbandon]
 
-letOf : RcK
-      -> CE
-      -> String
-      -> Imperative.Comp
-      -> List Imperative.St
-      -> Maybe Imperative.Tl
-      -> Maybe (String, Imperative.Val)
-      -> List Statement
-letOf r ce x o rest after (Just (a, i)) =
-  bindPeek r ce x a i rest after (List.append (fvRest rest after) ce.after)
-letOf r ce x o rest after Nothing =
+letValue : RcK
+         -> CE
+         -> String
+         -> Imperative.Comp
+         -> List Imperative.St
+         -> Maybe Imperative.Tl
+         -> List Statement
+letValue r ce x o rest after =
   bindThen
     r
     ce
@@ -2578,6 +2617,22 @@ letOf r ce x o rest after Nothing =
     (takesFor ce o (restItems rest after))
     rest
     after
+
+letOf : RcK
+      -> CE
+      -> String
+      -> Imperative.Comp
+      -> List Imperative.St
+      -> Maybe Imperative.Tl
+      -> Maybe (String, Imperative.Val)
+      -> List Statement
+letOf r ce x o rest after (Just (a, i)) =
+  bindPeek r ce x a i rest after (List.append (fvRest rest after) ce.after)
+letOf r ce x (OSimple (SGlobal g)) rest after Nothing =
+  if lendsGlobal ce x g
+  then bindGlobal r ce x g rest after (List.append (fvRest rest after) ce.after)
+  else letValue r ce x (OSimple (SGlobal g)) rest after
+letOf r ce x o rest after Nothing = letValue r ce x o rest after
 
 letFill : RcK
         -> CE
