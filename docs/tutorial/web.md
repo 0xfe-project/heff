@@ -30,7 +30,7 @@ import exception
 import hello.todo
 import json as JSON
 import std.http as HTTP
-import std.http.bocserver as BocServer
+import std.http.handler as Handler
 import std.http.router as Router using ((//))
 import std.http.server as Server
 import std.http.sse as SSE
@@ -45,7 +45,7 @@ import string as String
 
 ## What it keeps
 
-The server, std.http.bocserver, runs on boc's behaviours. A cown holds a
+The server, std.http.server, runs on boc's behaviours. A cown holds a
 value; a behaviour on a cown is given what it holds, and gives back what
 it is to hold after it. The service keeps one: the todos, the events of
 their changes not yet told, its news, and the event streams open, to
@@ -57,7 +57,7 @@ tell them to.
 type Todos =
   { list : List Todo
   , news : List Bytes
-  , streams : OrdMap.OrdMap Int (BocServer.Sender Bytes)
+  , streams : OrdMap.OrdMap Int (Server.Sender Bytes)
   }
 
 -- | what the service keeps: the todos, in a cown
@@ -87,26 +87,26 @@ textAsked (Just "text/plain") = True
 textAsked _ = False
 
 -- (the todos, as text, a title a line; or as JSON)
-listing : Bool -> List Todo -> Server.Response
+listing : Bool -> List Todo -> Handler.Response
 listing True ts =
-  ts |> List.map (\t -> t.title ^ "\n") |> String.join "" |> Server.plain 200
-listing False ts = Server.json 200 (JArray (List.map todoJson ts))
+  ts |> List.map (\t -> t.title ^ "\n") |> String.join "" |> Handler.plain 200
+listing False ts = Handler.json 200 (JArray (List.map todoJson ts))
 
 -- | `GET /todos`: the todos, those of a `status` where one is asked for
-listed : Todos -> Server.Request -> Server.Response
+listed : Todos -> Handler.Request -> Handler.Response
 listed ts r =
   listing
-    (textAsked (Server.header "Accept" r))
-    (asked (Server.query "status" r) ts.list)
+    (textAsked (Handler.header "Accept" r))
+    (asked (Handler.query "status" r) ts.list)
 ```
 
 `listed` is a function, of what the todos hold, `ts`, and the request,
-to a response: text (`Server.plain`), or JSON (`Server.json`). It does
+to a response: text (`Handler.plain`), or JSON (`Handler.json`). It does
 nothing but compute the response, with no server around it.
 
-`Server.query "status" r` is the value the request's query gives `status`,
+`Handler.query "status" r` is the value the request's query gives `status`,
 if it gives one: `/todos?status=open` asks for the open todos.
-`Server.header "Accept" r` is the request's `Accept` header, its
+`Handler.header "Accept" r` is the request's `Accept` header, its
 name's case not minded: a client that asks for `text/plain` is given the
 titles, a line each.
 
@@ -121,32 +121,32 @@ response, read in the order it is done.
 joined : {f : HFunctor}
        -> {{bc : BOC.boc <: f}}
        -> BOC.Cown Todos
-       -> BocServer.Sender Bytes
+       -> Server.Sender Bytes
        -> Co f Unit
 joined todos out = do
   with ts := todos do
     ts :=
       { ts
-      | streams = OrdMap.insert (BocServer.senderNumber out) out ts.streams
+      | streams = OrdMap.insert (Server.senderNumber out) out ts.streams
       }
 
 -- (a stream gone, taken out)
 left : {f : HFunctor}
      -> {{bc : BOC.boc <: f}}
      -> BOC.Cown Todos
-     -> BocServer.Sender Bytes
+     -> Server.Sender Bytes
      -> Co f Unit
 left todos out = do
   with ts := todos do
     ts :=
-      { ts | streams = OrdMap.delete (BocServer.senderNumber out) ts.streams }
+      { ts | streams = OrdMap.delete (Server.senderNumber out) ts.streams }
 
 -- | `GET /events`: a stream of events, kept with the todos until it is
 -- | gone
 events : {e : HFunctor}
        -> {{bc : BOC.boc <: e}}
        -> Board
-       -> BocServer.Answer e Empty
+       -> Server.Answer e Empty
 events board =
   Streamed
     { status = 200, headers = SSE.headers }
@@ -178,9 +178,9 @@ added titles ts =
   }
 
 -- (how many were added, and how many there are)
-addedSaid : Int -> Todos -> Server.Response
+addedSaid : Int -> Todos -> Handler.Response
 addedSaid n ts =
-  Server.json
+  Handler.json
     201
     (JSON.obj
        [ JSON.kv "added" (JSON.num n)
@@ -188,12 +188,12 @@ addedSaid n ts =
        ])
 
 -- (a todo of this title added; none, where the title is empty)
-titled : Todos -> String -> (Todos, Server.Response)
-titled ts "" = (ts, Server.plain 400 "a title wanted\n")
+titled : Todos -> String -> (Todos, Handler.Response)
+titled ts "" = (ts, Handler.plain 400 "a title wanted\n")
 titled ts t = (added [t] ts, addedSaid 1 (added [t] ts))
 
 -- | `POST /todos`: the body a new todo
-posted : Todos -> Server.Request -> (Todos, Server.Response)
+posted : Todos -> Handler.Request -> (Todos, Handler.Response)
 posted ts r = r.body |> Bytes.asString |> String.trim |> titled ts
 ```
 
@@ -218,18 +218,18 @@ finishedAt n (t :: ts) = t :: finishedAt (n - 1) ts
 -- (the `n`th todo finished, a `done` event; or none there)
 -- | >>> (snd (finished 7 { list = [], news = [], streams = OrdMap.empty } Nothing)).status
 -- | 404
-finished : Int -> Todos -> Maybe Todo -> (Todos, Server.Response)
+finished : Int -> Todos -> Maybe Todo -> (Todos, Handler.Response)
 finished n ts (Just t) =
   ( { ts
     | list = finishedAt n ts.list
     , news = ts.news ++ [SSE.event [Event "done", Data t.title]]
     }
-  , Server.plain 200 ("done: " ^ t.title ^ "\n")
+  , Handler.plain 200 ("done: " ^ t.title ^ "\n")
   )
-finished n ts Nothing = (ts, Server.plain 404 "no such todo\n")
+finished n ts Nothing = (ts, Handler.plain 404 "no such todo\n")
 
 -- | `POST /todos/N/done`: the `N`th todo finished
-done : Todos -> Int -> (Todos, Server.Response)
+done : Todos -> Int -> (Todos, Handler.Response)
 done ts n = finished n ts (todoAt n ts.list)
 ```
 
@@ -243,12 +243,12 @@ as in [the chapter on tests](3724936e-1000-42d1-a355-8b246bb8a901).
 told : {f : HFunctor}
      -> {{bc : BOC.boc <: f}}
      -> List Bytes
-     -> List (Int, BocServer.Sender Bytes)
+     -> List (Int, Server.Sender Bytes)
      -> Co f Unit
 told news streams = do
   for b in news do
     for s in streams do
-      BocServer.send (snd s) b
+      Server.send (snd s) b
 
 -- (the todos' news told to every stream, and the todos left with none)
 settled : {f : HFunctor}
@@ -262,8 +262,8 @@ settled ts = ({ ts | news = [] }, told ts.news (OrdMap.toList ts.streams))
 shown : {e : HFunctor}
       -> {{bc : BOC.boc <: e}}
       -> Board
-      -> (Todos -> Server.Response)
-      -> BocServer.Responder e Empty
+      -> (Todos -> Handler.Response)
+      -> Server.Responder e Empty
       -> Co (exception Empty <+> e) Unit
 shown board answer respond = do
   with ts := board.todos do
@@ -274,8 +274,8 @@ shown board answer respond = do
 changed : {e : HFunctor}
         -> {{bc : BOC.boc <: e}}
         -> Board
-        -> (Todos -> (Todos, Server.Response))
-        -> BocServer.Responder e Empty
+        -> (Todos -> (Todos, Handler.Response))
+        -> Server.Responder e Empty
         -> Co (exception Empty <+> e) Unit
 changed board change respond = do
   with ts := board.todos do
@@ -297,7 +297,7 @@ runs once no other behaviour holds them. `shown` answers with what
 
 `settled` tells the news: given what the todos hold, it gives back the
 todos with no news, and what to do, each event sent on each stream
-(`BocServer.send`, which queues it on the stream's connection, never
+(`Server.send`, which queues it on the stream's connection, never
 waiting for the write). So each change's news is told in the behaviour
 that makes it, in the order the list took the changes.
 
@@ -332,20 +332,20 @@ importedFrom : {e : HFunctor}
              -> {{bc : BOC.boc <: e}}
              -> Board
              -> Either String (List String)
-             -> BocServer.Responder e Empty
+             -> Server.Responder e Empty
              -> Co (exception Empty <+> e) Unit
 importedFrom board (Right titles) respond =
   changed
     board
     (\ts ->
        ( added titles ts
-       , Server.json
+       , Handler.json
          201
          (JSON.obj [JSON.kv "added" (JSON.num (List.length titles))])
        ))
     respond
 importedFrom board (Left why) respond =
-  respond (Whole (Server.plain 502 (why ^ "\n")))
+  respond (Whole (Handler.plain 502 (why ^ "\n")))
 
 -- | `POST /import?from=URL`: the todos of the list at `URL`, added once
 -- | they have come
@@ -354,13 +354,13 @@ imported : {e : HFunctor}
          -> {{web : HTTP.http <: e}}
          -> Board
          -> Maybe String
-         -> BocServer.Responder e Empty
+         -> Server.Responder e Empty
          -> Co (exception Empty <+> e) Unit
 imported board (Just url) respond = do
   with got := BOC.await (fetched url) do
     importedFrom board (titlesOf got) respond
 imported board Nothing respond =
-  respond (Whole (Server.plain 400 "from=URL wanted\n"))
+  respond (Whole (Handler.plain 400 "from=URL wanted\n"))
 ```
 
 `with got := BOC.await (fetched url) do` awaits an act: `fetched url`
@@ -388,7 +388,7 @@ later : {e : HFunctor}
       -> {{bc : BOC.boc <: e}}
       -> Board
       -> Int
-      -> BocServer.Responder e Empty
+      -> Server.Responder e Empty
       -> Co (exception Empty <+> e) Unit
 later board n respond = do
   with ts := board.todos once List.length ts.list > n do
@@ -431,8 +431,8 @@ answered : {e : HFunctor}
          -> {{web : HTTP.http <: e}}
          -> Board
          -> Ask
-         -> Server.Request
-         -> BocServer.Responder e Empty
+         -> Handler.Request
+         -> Server.Responder e Empty
          -> Co (exception Empty <+> e) Unit
 answered board (Waiting n) r respond = later board n respond
 answered board Reading r respond = shown board (\ts -> listed ts r) respond
@@ -449,8 +449,8 @@ handled : {e : HFunctor}
         -> {{web : HTTP.http <: e}}
         -> Board
         -> Router.Routes Ask
-        -> Server.Request
-        -> BocServer.Responder e Empty
+        -> Handler.Request
+        -> Server.Responder e Empty
         -> Co (exception Empty <+> e) Unit
 handled board table r respond = case Router.found r table of
   Left refusal -> respond (Whole refusal)
@@ -514,7 +514,7 @@ served board port = case Router.compiled routes of
     printErr ("web: " ^ String.join "; " (List.map show conflicts))
   Right table -> do
     listened <-
-      BocServer.served
+      Server.served
         Empty
         { host = "127.0.0.1", port = port }
         (handled (e := e) board table)
@@ -547,7 +547,7 @@ is found its route by; where it cannot be, two routes of one method and
 path, say, it is a `Left`, each conflict said, before anything is
 listened on.
 
-`BocServer.served Empty address handler` listens on the address and
+`Server.served Empty address handler` listens on the address and
 comes back at once, with the address it listens on, or why it does not:
 the server runs in its behaviours, each connection a cown of its own,
 each request handed to `handled` in a behaviour on it. The table is a

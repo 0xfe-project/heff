@@ -4,6 +4,7 @@
 
 ### Library
 
+- std.http.bocserver is `std.http.server` (`Server.served`), and what was std.http.server, a request read and a response made, is `std.http.handler` (`Handler.plain`, `Handler.json`).
 - std.uuid: UUIDs, `v4` (random), `v7` (by time) and `v5` (of a name), read by `parse` and written by `show`.
 - std.path: `withExtension ".c" p`, `withBasename`, `ancestors`, and paths are ordered (`List.sort`). `extension ".."` is `""`, once `"."`.
 - std.http.router: a path's type says what it captures, so `get`, `post` and the others take any number of captures, and `get1`, `get2`, `routeWith` and the rest are gone. `Router.get2 ("sum" / Router.int / Router.int) Sum` is `Router.get (Router.path "sum" // Router.int // Router.int) Sum`, with `import std.http.router as Router using ((//))`; a value that does not take the captures is a type error, once a `Conflict`.
