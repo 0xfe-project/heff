@@ -31,7 +31,7 @@ import hello.todo
 import json as JSON
 import std.http as HTTP
 import std.http.bocserver as BocServer
-import std.http.router as Router
+import std.http.router as Router using ((//))
 import std.http.server as Server
 import std.http.sse as SSE
 import std.io
@@ -418,12 +418,12 @@ data Ask
 -- | them asks
 routes : Router.Table Ask
 routes = do
-  Router.get1 ("todos" + Router.query "after") Waiting
-  Router.get "todos" Reading
-  Router.post "todos" Adding
-  Router.post1 ("todos" / Router.int / "done") Finishing
-  Router.post1 ("import" + Router.query "from") Importing
-  Router.get "events" Listening
+  Router.get (Router.path "todos" // Router.query "after") Waiting
+  Router.get (Router.path "todos") Reading
+  Router.post (Router.path "todos") Adding
+  Router.post (Router.path "todos" // Router.int // Router.at "done") Finishing
+  Router.post (Router.path "import" // Router.query "from") Importing
+  Router.get (Router.path "events") Listening
 
 -- | what a request asks, answered
 answered : {e : HFunctor}
@@ -465,16 +465,16 @@ path, and the tag a request of them is. `answered` is a function of an
 `Ask`, a case for each tag: a route with no case, or a case with no
 route, is said when the program is checked.
 
-A path is its segments, joined by `/`. A string is a segment of that
-text, and `Router.int` a segment read as an `Int`. A route that captures
-is named by how many captures it has, `Router.post1` of one, and given a
-tag of as many fields: `/todos/2/done` is `Finishing 2`.
-`+ Router.query "from"` captures the query's `from`, read as the tag's
-field takes it, a `Maybe String`: `Nothing` where there is none.
-`Waiting`'s `after` is an `Int`, so a request with no `after`, or one
-that is no number, is not its route's. The first route of a path and
-method that takes a request is the one, so `Waiting`'s comes before
-`Reading`'s.
+A path begins with `Router.path "todos"`, a segment of that text, and
+goes on by steps, each after a `//`: `Router.int` is a segment read as
+an `Int`, `Router.at "done"` one more of a text. A path that captures is
+given a tag of as many fields, and one that does not take them is a type
+error: `/todos/2/done` is `Finishing 2`. `Router.query "from"` captures
+the query's `from`, read as the tag's field takes it, a `Maybe String`:
+`Nothing` where there is none. `Waiting`'s `after` is an `Int`, so a
+request with no `after`, or one that is no number, is not its route's.
+The first route of a path and method that takes a request is the one, so
+`Waiting`'s comes before `Reading`'s.
 
 `Router.found r table` is a request's `Ask`, or what it is refused with:
 a path the table has, asked for by a method it has not, `405`, its
