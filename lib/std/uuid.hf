@@ -1,0 +1,176 @@
+-- UUIDs, RFC 9562's: 16 bytes that name a thing with no one to ask for
+-- the name, written as `f81d4fae-7dec-11d0-a765-00a0c91e6bf6`.  `v4` is
+-- random; `v7` begins with the time it was made, so that ones made
+-- later sort later, which a database's index likes; `v5` is of a name in
+-- a namespace, the same each time.  Import it by a name, `import std.uuid
+-- as UUID`.
+--
+-- ```haskell
+-- import co
+-- import std.entropy as Entropy
+-- import std.uuid as UUID
+--
+-- -- | a new session's name
+-- session : {e : HFunctor} -> {{ev : Entropy.entropy <: e}} -> Co e String
+-- session = do
+--   u <- UUID.v4
+--   pure (show u)
+--
+-- -- | >>> page
+-- -- | "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+-- page : String
+-- page = show (UUID.v5 UUID.dns "www.example.com")
+-- ```
+--
+-- A UUID is no secret: `v7` says when it was made, and `v5` can be made
+-- by anyone who has the name.  `v4`'s 122 bits are std.entropy's.
+
+module std.uuid
+  ( UUID
+  , parse
+  , fromBytes
+  , toBytes
+  , version
+  , nil
+  , max
+  , v4
+  , v5
+  , v7
+  , dns
+  , url
+  , instanceShowUUID
+  , instanceDebugUUID
+  , instanceEqualityUUID
+  , instanceOrderUUID
+  )
+
+import bytes as Bytes
+import co
+import std.entropy as Entropy
+import std.hex as Hex
+import std.instant as Instant
+import std.sha1 as SHA1
+import std.time as Time
+import string as String
+import uint8 as UInt8
+
+-- | A UUID: 16 bytes.  Made only by this module.
+data UUID = MkUUID Bytes
+
+-- (as `show`)
+text : UUID -> String
+text (MkUUID b) =
+  let digits = Hex.encode b in
+  String.join
+    "-"
+    [ String.slice 0 8 digits
+    , String.slice 8 12 digits
+    , String.slice 12 16 digits
+    , String.slice 16 20 digits
+    , String.slice 20 32 digits
+    ]
+
+-- | As RFC 9562 writes it, its letters in lower case.
+instance instanceShowUUID : Show UUID
+instanceShowUUID = { show = text }
+
+-- | Its text, quoted.
+instance instanceDebugUUID : Debug UUID
+instanceDebugUUID = { debug = \u -> debug (text u) }
+
+-- | Its 16 bytes.
+toBytes : UUID -> Bytes
+toBytes (MkUUID b) = b
+
+-- | The UUID of 16 bytes, whatever its version; `Nothing` of any other
+-- | number of them.
+-- | >>> fromBytes b[1, 2]
+-- | Nothing
+fromBytes : Bytes -> Maybe UUID
+fromBytes b = if Bytes.length b == 16 then Just (MkUUID b) else Nothing
+
+-- | The same 16 bytes.
+instance instanceEqualityUUID : Equality UUID
+instanceEqualityUUID = { equal = \a b -> toBytes a == toBytes b }
+
+-- | The UUID of no bit, for none.
+-- | >>> show nil
+-- | "00000000-0000-0000-0000-000000000000"
+nil : UUID
+nil = MkUUID b[0::64, 0::64]
+
+-- | The UUID of every bit, after all others.
+-- | >>> show max
+-- | "ffffffff-ffff-ffff-ffff-ffffffffffff"
+max : UUID
+max = MkUUID b[0xffffffffffffffff::64, 0xffffffffffffffff::64]
+
+-- | The namespace of domain names.
+dns : UUID
+dns = MkUUID b[0x6ba7b8109dad11d1::64, 0x80b400c04fd430c8::64]
+
+-- | The namespace of URLs.
+url : UUID
+url = MkUUID b[0x6ba7b8119dad11d1::64, 0x80b400c04fd430c8::64]
+
+-- | By their bytes: of `v7`s, by when they were made, to the millisecond.
+-- | >>> nil < dns && dns < max
+-- | True
+instance instanceOrderUUID : Order UUID
+instanceOrderUUID =
+  orderByCompare (\a b -> compare (Bytes.asString (toBytes a)) (Bytes.asString (toBytes b)))
+
+-- | A UUID read from its text, its letters in either case, its `-`s
+-- | where they are written and nowhere else: `Nothing` of anything else.
+-- | >>> maybe "" show (parse "F81D4FAE-7dec-11d0-a765-00a0c91e6bf6")
+-- | "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+-- | >>> List.map parse ["", "f81d4fae7dec11d0a76500a0c91e6bf6", "f81d4fa-e7dec-11d0-a765-00a0c91e6bf6", "g81d4fae-7dec-11d0-a765-00a0c91e6bf6", "{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}"]
+-- | [Nothing, Nothing, Nothing, Nothing, Nothing]
+parse : String -> Maybe UUID
+parse s =
+  if List.map String.length (String.split "-" s) == [8, 4, 4, 4, 12]
+  then maybe Nothing fromBytes (Hex.decode (String.replace "-" "" s))
+  else Nothing
+
+-- (the first 16 bytes, the version and RFC 9562's variant written over
+-- them)
+versioned : Int -> Bytes -> UUID
+versioned v b[a::48, _::4, b::12, _::2, c::62, _::binary] =
+  MkUUID b[a::48, v::4, b::12, 2::2, c::62]
+versioned v b = nil
+
+-- | The UUID of a name in a namespace, by SHA-1: the same each time.
+-- | >>> show (v5 dns "www.example.com")
+-- | "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+v5 : UUID -> String -> UUID
+v5 (MkUUID space) name = versioned 5 (SHA1.digest (Bytes.append space (Bytes.fromString name)))
+
+-- | Its version, the number its 7th byte begins with.
+-- | >>> List.map version [nil, dns, v5 dns "a"]
+-- | [0, 1, 5]
+version : UUID -> Int
+version (MkUUID b) = maybe 0 (\x -> UInt8.toInt x / 16) (Bytes.index 6 b)
+
+-- | A new UUID of 122 random bits, the system's.
+v4 : {e : HFunctor} -> {{ev : Entropy.entropy <: e}} -> Co e UUID
+v4 = do
+  b <- Entropy.bytes 16
+  pure (versioned 4 b)
+
+-- | The UUID of a time, the milliseconds since 1970, and random bytes.
+-- | >>> show (ordered 0x017F22E279B0 b[0, 0, 0, 0, 0, 0, 0xcc3::16, 0x18c4dc0c0c07398f::64])
+-- | "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+ordered : Int -> Bytes -> UUID
+ordered ms b = versioned 7 b[ms::48, Bytes.slice 6 16 b::binary]
+
+-- | A new UUID of the time, to the millisecond, then 74 random bits: one
+-- | made in a later millisecond sorts later, two in the same one in any
+-- | order.
+v7 : {e : HFunctor}
+   -> {{clock : Time.time <: e}}
+   -> {{ev : Entropy.entropy <: e}}
+   -> Co e UUID
+v7 = do
+  now <- Time.now
+  b <- Entropy.bytes 16
+  pure (ordered (Instant.unixMilliseconds now) b)
