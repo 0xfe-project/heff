@@ -10227,6 +10227,7 @@ HEFF_FN void heff_check_one(Buf *out, const Global *g) {
     buf_str(out, "{\"threw\": ");
     buf_json_string(out, heff_str_ascii(heff_caught));
     buf_str(out, "}");
+    heff_reopen(0);
   }
   heff_catch = NULL;
 }

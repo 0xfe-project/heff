@@ -131,6 +131,9 @@
 #include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 static char *bc_strdup(const char *s) {
@@ -144,6 +147,12 @@ static int64_t bc_cores(void) {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   return si.dwNumberOfProcessors > 0 ? (int64_t)si.dwNumberOfProcessors : 1;
+#elif defined(__linux__)
+  unsigned long mask[128] = {0};
+  long bytes = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
+  int64_t n = 0;
+  for (long i = 0; i < bytes / (long)sizeof *mask; i++) n += __builtin_popcountl(mask[i]);
+  return n > 0 ? n : 1;
 #elif defined(_SC_NPROCESSORS_ONLN)
   long c = sysconf(_SC_NPROCESSORS_ONLN);
   return c > 0 ? (int64_t)c : 1;
