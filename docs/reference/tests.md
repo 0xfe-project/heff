@@ -115,8 +115,10 @@ An integration test can also run commands and use files: it gets
 (`exception ProcessError`, `exception FileError`). A throw the test does
 not hear fails it, saying the program or the path it was of.
 
-- `heff test` builds the file's tests into a C program, and runs each
-  integration test in a process of its own.
+- `heff test` builds the tests of all its files into one C program, and
+  runs each integration test in a process of its own. If that program
+  does not build, each file is built alone, and only those that do not
+  build fail.
 - Each runs in a new, empty directory, removed afterwards.
 - Each has a time limit, a minute unless `withinTime MS` says otherwise.
   At the limit, it and every process it started are killed.

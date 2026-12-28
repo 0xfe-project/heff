@@ -12,11 +12,13 @@ import heff.build.watch as Watch
 import heff.lsp.report as Report
 import heff.syntax.import as Import
 import heff.util.files as Files
+import heff.util.hash as Hash
 import heff.util.hostpath as HostPath
 import json as JSON
 import regex as Regex
 import std.filesystem
 import std.io
+import std.ordmap as OrdMap
 import std.path as Path
 import std.process
 import std.progress as Progress
@@ -529,20 +531,6 @@ prefixOf : Maybe String -> String
 prefixOf (Just alias) = alias ^ "."
 prefixOf Nothing = ""
 
-integrationText : String -> List Driver.Own -> String
-integrationText q ts =
-  "\n\n"
-  ^ integrationMainName
-  ^ " : "
-  ^ q
-  ^ "Integrations\n"
-  ^ integrationMainName
-  ^ " = "
-  ^ q
-  ^ "integrationMain ["
-  ^ String.join ", " (List.map (\(o : Driver.Own) -> o.name) ts)
-  ^ "]\n"
-
 withProgram : String -> Driver.Source -> Driver.Source
 withProgram text s = { s | source = s.source ^ text }
 
@@ -558,26 +546,137 @@ sourcesWith m text sources =
 loadedWith : Load.Loaded -> List Driver.Source -> Load.Loaded
 loadedWith l sources = { l | sources = sources }
 
-programAdded : Pending -> Driver.Source -> Either String Load.Loaded
-programAdded p src = case List.find
-    (\(i : Import.Import) -> i.name == "check")
-    (writtenImports (Driver.importsOfSource src)) of
-  Nothing -> Left "its file does not import check, which runs it"
-  Just i ->
-    Right
-      (loadedWith
-         p.loaded
-         (sourcesWith
-            p.checked.module
-            (integrationText (prefixOf i.alias) (Driver.testsOf p.checked))
-            p.loaded.sources))
+programModule : String
+programModule = "heffTestProgram"
 
-integrationLoaded : Pending -> Either String Load.Loaded
-integrationLoaded p = case List.find
-    (\(src : Driver.Source) -> src.module == p.checked.module)
-    p.loaded.sources of
-  Nothing -> Left "its file is not among those loaded"
-  Just src -> programAdded p src
+type Suite = { at : Int, pending : Pending }
+
+suiteModule : Suite -> String
+suiteModule s = s.pending.checked.module
+
+suiteTests : Suite -> List String
+suiteTests s = List.map (\(o : Driver.Own) -> o.name) (Driver.testsOf s.pending.checked)
+
+suiteText : (Int, Suite) -> String
+suiteText (i, s) =
+  "("
+  ^ debug (suiteModule s)
+  ^ ", ["
+  ^ String.join ", " (List.map (\n -> "T" ^ debug i ^ "." ^ n) (suiteTests s))
+  ^ "])"
+
+suiteImport : (Int, Suite) -> String
+suiteImport (i, s) = "import " ^ suiteModule s ^ " as T" ^ debug i ^ "\n"
+
+programText : List (Int, Suite) -> String
+programText suites =
+  "module "
+  ^ programModule
+  ^ "\n\nimport check as Check\n"
+  ^ String.join "" (List.map suiteImport suites)
+  ^ "\n"
+  ^ integrationMainName
+  ^ " : Check.Integrations\n"
+  ^ integrationMainName
+  ^ " =\n  Check.integrationMain\n    [ "
+  ^ String.join "\n    , " (List.map suiteText suites)
+  ^ "\n    ]\n"
+
+programSource : List Suite -> Driver.Source
+programSource suites =
+  { module = programModule
+  , named = programModule
+  , path = programModule ^ ".hf"
+  , shown = programModule ^ ".hf"
+  , source = programText (List.zip (List.range 0 (List.length suites - 1)) suites)
+  , renames = Nil
+  , implicit = Import.implicitModules
+  , library = False
+  }
+
+-- | >>> alsoExposing ["t"] "module a (x)\n"
+-- | "module a (t, x)\n"
+-- | >>> alsoExposing ["t", "x"] "module a (x)\n"
+-- | "module a (t, x)\n"
+-- | >>> alsoExposing ["t"] "module a\n"
+-- | "module a\n"
+alsoExposing : List String -> String -> String
+alsoExposing names src = case (Import.importsOf Nil src).claim of
+  Nothing -> src
+  Just claim -> case claim.exposes of
+    [] -> src
+    first :: _ ->
+      String.slice 0 first.span.start src
+      ^ String.join
+        ""
+        (List.map
+           (\n -> n ^ ", ")
+           (List.keepIf
+              (\n -> not (List.any (\(x : Import.Exposed) -> x.name == n) claim.exposes))
+              names))
+      ^ String.slice first.span.start (String.length src) src
+
+withTestsExposed : List Suite -> Driver.Source -> Driver.Source
+withTestsExposed suites s = case List.find (\x -> suiteModule x == s.module) suites of
+  Just x -> { s | source = alsoExposing (suiteTests x) s.source }
+  Nothing -> s
+
+type Sources =
+  { byModule : OrdMap.OrdMap String Driver.Source
+  , newestFirst : List Driver.Source
+  }
+
+noSources : Sources
+noSources = { byModule = OrdMap.empty, newestFirst = Nil }
+
+withSource : Sources -> Driver.Source -> Sources
+withSource acc s =
+  if OrdMap.member s.module acc.byModule then acc
+  else { byModule = OrdMap.insert s.module s acc.byModule
+       , newestFirst = s :: acc.newestFirst
+       }
+
+type Program = { suites : List Suite, sources : Sources }
+
+emptyProgram : Program
+emptyProgram = { suites = Nil, sources = noSources }
+
+withSuite : Program -> Suite -> Program
+withSuite p s =
+  { suites = List.append p.suites [s]
+  , sources = List.foldl withSource p.sources s.pending.loaded.sources
+  }
+
+agrees : Sources -> Driver.Source -> Bool
+agrees acc s = case OrdMap.lookup s.module acc.byModule of
+  Just t -> t.path == s.path && t.source == s.source
+  Nothing -> True
+
+rootOf : Suite -> String
+rootOf s = s.pending.loaded.paths.root
+
+admits : Program -> Suite -> Bool
+admits p s =
+  List.all (\x -> rootOf x == rootOf s) p.suites
+  && List.all (agrees p.sources) s.pending.loaded.sources
+
+suiteAdded : List Program -> Suite -> List Program
+suiteAdded [] s = [withSuite emptyProgram s]
+suiteAdded (p :: rest) s = if admits p s then withSuite p s :: rest else p :: suiteAdded rest s
+
+-- | the fewest programs whose files are of one project, no two of them
+-- | with a module of the same name that is not the same file
+programsOf : List Suite -> List Program
+programsOf suites = List.foldl suiteAdded Nil suites
+
+programLoaded : Program -> Load.Loaded -> Load.Loaded
+programLoaded p l =
+  { l
+  | sources =
+      List.append
+        (List.map (withTestsExposed p.suites) (List.reverse p.sources.newestFirst))
+        [programSource p.suites]
+  }
 
 brokenTest : String -> String -> Driver.TestOutcome
 brokenTest name why =
@@ -676,7 +775,7 @@ ranSubtests (Just text) = subtestsOfJson (JSON.parse text)
 -- | `env` sets `HEFF` and `HEFF_TEST_ROOT`, so that a test of heff runs
 -- | the heff tested, on the project's files; and `HEFF_TEST_JOBS`, 1, so
 -- | that a `heff test` it runs takes no more than its own slot
-type Launch = { program : String, env : List (String, String) }
+type Launch = { program : String, module : String, env : List (String, String) }
 
 type Job =
   { owner : Int
@@ -755,7 +854,7 @@ ranJob sel j dir = do
     ran <-
       withProcess
         { command = j.launch.program
-        , args = j.top :: j.path
+        , args = j.launch.module :: j.top :: j.path
         , dir = dir
         , env = (outcomeVariable, outcomeFile dir) :: j.launch.env
         , timeout = j.limit
@@ -849,11 +948,22 @@ pathOr st given (Left err) = given
 pathOr st given (Right real) = Path.render (os := st) real
 
 testDir : Load.Paths -> String -> String
-testDir paths file =
-  Load.under
+testDir paths name = Load.under paths (Load.under paths paths.root ".heff/test") name
+
+-- | a directory for each set of files, so that runs of different files
+-- | at once do not write over each other
+programDir : Load.Paths -> List Suite -> String
+programDir paths [s] =
+  testDir paths (String.join "_" (HostPath.components paths.style s.pending.file))
+programDir paths suites =
+  testDir
     paths
-    (Load.under paths paths.root ".heff/test")
-    (String.join "_" (HostPath.components paths.style file))
+    ("files-"
+     ^ Hash.strHash (String.join "\n" (List.map (\(s : Suite) -> s.pending.file) suites)))
+
+programSaid : List Suite -> String
+programSaid [s] = s.pending.file
+programSaid suites = debug (List.length suites) ^ " files"
 
 testedHere : {e : HFunctor}
            -> {{io : stdio <: e}}
@@ -891,7 +1001,7 @@ reported opts p os =
 
 type Ready = { at : Int, pending : Pending, launch : Launch }
 
-data Prepared = Done TestRes | Later Ready
+type Built = { ready : List Ready, res : TestRes }
 
 reportedWith : {e : HFunctor}
              -> {{io : stdio <: e}}
@@ -912,107 +1022,139 @@ unbuilt : {e : HFunctor}
         -> {{disk : filesystem <: e}}
         -> {{rep : Report.report <: e}}
         -> TestOpts
-        -> Pending
         -> String
-        -> (Prepared -> Co e Unit)
-        -> Co e Unit
-unbuilt opts p why k = do
+        -> Built
+        -> Suite
+        -> Co e Built
+unbuilt opts why b s = do
   r <-
     reportedWith
       opts
-      p
+      s.pending
       (List.map
          (\(i : (String, Int)) -> brokenTest (fst i) ("its program could not be built: " ^ why))
-         p.integrations)
-  k (Done r)
+         s.pending.integrations)
+  pure { b | res = addRes b.res r }
 
-buildIntegrations : {e : HFunctor}
-                  -> {{self : Identity.identity <: e}}
-                  -> {{io : stdio <: e}}
-                  -> {{sys : process <: e}}
-                  -> {{disk : filesystem <: e}}
-                  -> {{rep : Report.report <: e}}
-                  -> {{prog : Progress.progress <: e}}
-                  -> TestOpts
-                  -> Int
-                  -> Pending
-                  -> (Prepared -> Co e Unit)
-                  -> Co e Unit
-buildIntegrations opts at p k = case integrationLoaded p of
-  Left why -> unbuilt opts p why k
-  Right l -> do
-    task <- Progress.start Progress.root (p.file ^ ": integration tests") 2
-    c <- Progress.start task "compiling to C" 0
-    cLoadedOr
-        opts.fuel
-        (\why -> do
-         Progress.end c
-         Progress.end task
-         unbuilt opts p why k)
-        l
-        (Just integrationMainName)
-        (testDir l.paths p.file ^ "/")
-        p.file
-        (ended
-           c
-           (zigBuildOr
-              (\why -> do
-               Progress.end task
-               unbuilt opts p why k)
-              "heff test"
-              l.paths.style
-              "-O1"
-              task
-              (testDir l.paths p.file)
-              (Load.under
-                 l.paths
-                 (testDir l.paths p.file)
-                 (programFile l.paths.style "main")) (do
-                real <-
-                  Files.realPath
-                    (Load.under
-                       l.paths
-                       (testDir l.paths p.file)
-                       (programFile l.paths.style "main"))
-                self <- selfPath
-                heff <- Files.realPath self
-                root <- Files.realPath l.paths.root
-                Progress.end task
-                k
-                    (Later
-                       { at = at
-                       , pending = p
-                       , launch =
-                           { program = pathOr l.paths.style "" real
-                           , env =
-                               [ ("HEFF", pathOr l.paths.style self heff)
-                               , ( "HEFF_TEST_ROOT"
-                                 , pathOr l.paths.style l.paths.root root
-                                 )
-                               , ("HEFF_TEST_JOBS", "1")
-                               ]
-                           }
-                       }))))
+builtWith : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> Load.Paths
+          -> String
+          -> Built
+          -> List Suite
+          -> Co e Built
+builtWith paths program b suites = do
+  real <- Files.realPath program
+  self <- selfPath
+  heff <- Files.realPath self
+  root <- Files.realPath paths.root
+  let launched : Suite -> Ready = \s ->
+      { at = s.at
+      , pending = s.pending
+      , launch =
+          { program = pathOr paths.style "" real
+          , module = suiteModule s
+          , env =
+              [ ("HEFF", pathOr paths.style self heff)
+              , ("HEFF_TEST_ROOT", pathOr paths.style paths.root root)
+              , ("HEFF_TEST_JOBS", "1")
+              ]
+          }
+      }
+  pure { b | ready = List.append b.ready (List.map launched suites) }
 
-prepare : {e : HFunctor}
-        -> {{self : Identity.identity <: e}}
-        -> {{io : stdio <: e}}
-        -> {{sys : process <: e}}
-        -> {{disk : filesystem <: e}}
-        -> {{rep : Report.report <: e}}
-        -> {{prog : Progress.progress <: e}}
-        -> TestOpts
-        -> Int
-        -> Tested
-        -> (Prepared -> Co e Unit)
-        -> Co e Unit
-prepare opts at (Settled r) k = k (Done r)
-prepare opts at (Pend p) k =
-  if List.null p.integrations
-  then do
-    r <- reportedWith opts p Nil
-    k (Done r)
-  else buildIntegrations opts at p k
+buildProgram : {e : HFunctor}
+             -> {{self : Identity.identity <: e}}
+             -> {{io : stdio <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{rep : Report.report <: e}}
+             -> {{prog : Progress.progress <: e}}
+             -> TestOpts
+             -> Program
+             -> Load.Loaded
+             -> (String -> Co e Unit)
+             -> (String -> Co e Unit)
+             -> Co e Unit
+buildProgram opts p l failed built = do
+  let dir = programDir l.paths p.suites
+  let program = Load.under l.paths dir (programFile l.paths.style "main")
+  task <- Progress.start Progress.root (programSaid p.suites ^ ": integration tests") 2
+  c <- Progress.start task "compiling to C" 0
+  cLoadedOr
+      opts.fuel
+      (\why -> do
+       Progress.end c
+       Progress.end task
+       failed why)
+      (programLoaded p l)
+      (Just integrationMainName)
+      (dir ^ "/")
+      (programSaid p.suites)
+      (ended
+         c
+         (zigBuildOr
+            (\why -> do
+             Progress.end task
+             failed why)
+            "heff test"
+            l.paths.style
+            "-O1"
+            task
+            dir
+            program
+            (ended task (built program))))
+
+buildAlone : {e : HFunctor}
+           -> {{self : Identity.identity <: e}}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{rep : Report.report <: e}}
+           -> {{prog : Progress.progress <: e}}
+           -> TestOpts
+           -> List Suite
+           -> Built
+           -> (Built -> Co e Unit)
+           -> Co e Unit
+buildAlone opts [] b k = k b
+buildAlone opts (s :: rest) b k =
+  buildProgram
+    opts
+    (withSuite emptyProgram s)
+    s.pending.loaded
+    (\why -> do
+     b2 <- unbuilt opts why b s
+     buildAlone opts rest b2 k) (\program -> do
+      b2 <- builtWith s.pending.loaded.paths program b [s]
+      buildAlone opts rest b2 k)
+
+-- | files that do not build as one program are built one by one, so that
+-- | only those at fault fail
+buildPrograms : {e : HFunctor}
+              -> {{self : Identity.identity <: e}}
+              -> {{io : stdio <: e}}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> {{rep : Report.report <: e}}
+              -> {{prog : Progress.progress <: e}}
+              -> TestOpts
+              -> List Program
+              -> Built
+              -> (Built -> Co e Unit)
+              -> Co e Unit
+buildPrograms opts [] b k = k b
+buildPrograms opts (p :: rest) b k = case p.suites of
+  first :: _ :: _ ->
+    buildProgram
+      opts
+      p
+      first.pending.loaded
+      (\why -> buildAlone opts p.suites b (\b2 -> buildPrograms opts rest b2 k)) (\program -> do
+        b2 <- builtWith first.pending.loaded.paths program b p.suites
+        buildPrograms opts rest b2 k)
+  _ -> buildAlone opts p.suites b (\b2 -> buildPrograms opts rest b2 k)
 
 readyJobs : List Ready -> List Job
 readyJobs rs =
@@ -1182,23 +1324,37 @@ testCmd : {e : HFunctor}
         -> TestOpts
         -> List String
         -> TestRes
-        -> List Ready
+        -> List Suite
         -> Co e Unit
-testCmd tk opts [] acc ready = do
+testCmd tk opts [] acc suites = do
   Progress.end tk
-  res <- runReady opts ready acc
-  testSummary opts res
-testCmd tk opts (f :: rest) acc ready = do
+  buildPrograms
+      opts
+      (programsOf suites)
+      { ready = Nil, res = acc } (\b -> do
+        res <- runReady opts (List.sortOn (\(r : Ready) -> r.at) b.ready) b.res
+        testSummary opts res)
+testCmd tk opts (f :: rest) acc suites = do
   ft <- Progress.start tk f 0
   t <- testOneFile opts f
-  prepare
-      opts
-      (List.length ready)
-      t (\pr -> do
+  case t of
+    Settled r -> do
+      Progress.end ft
+      testCmd tk opts rest (addRes acc r) suites
+    Pend p ->
+      if List.null p.integrations
+      then do
+        r <- reportedWith opts p Nil
         Progress.end ft
-        case pr of
-          Done r -> testCmd tk opts rest (addRes acc r) ready
-          Later r -> testCmd tk opts rest acc (List.append ready [r]))
+        testCmd tk opts rest (addRes acc r) suites
+      else do
+        Progress.end ft
+        testCmd
+            tk
+            opts
+            rest
+            acc
+            (List.append suites [{ at = List.length suites, pending = p }])
 
 testsCmd : {e : HFunctor}
          -> {{self : Identity.identity <: e}}
