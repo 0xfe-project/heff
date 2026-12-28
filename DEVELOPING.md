@@ -125,8 +125,8 @@ heff under AddressSanitizer (by clang; `make test-asan JOBS=4
 TIMEOUT=120` sets `HEFF_ASAN_JOBS` and `HEFF_ASAN_TIMEOUT`; `heff test
 --run asan/check/wire.hf test/asan.hf` checks one program; where there
 is no clang with ASan's runtime, it is skipped), and the compiler's,
-every other file.  `heff test` runs the integration tests of all the
-files it is given in one pool, as many at once as `HEFF_TEST_JOBS`
+every other file.  `heff test` builds the integration tests of all the
+files it is given into one program, and runs them in one pool, as many at once as `HEFF_TEST_JOBS`
 says, else half the cores; so there is no need for `make -j`, and the
 targets run one after another even with it.  Without `RUN`, `make
 test` checks the fixpoint after them, as `make test-fixpoint` does.

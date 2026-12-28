@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
+
 ## 0.8.4
 
 Released 2026-12-27.
