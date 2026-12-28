@@ -8,8 +8,10 @@
 -- dump-c`: the program shows the definitions it is asked for)
 -- -- and each definition the interpreter has a value of (`heff
 -- dump-eval`) compared: a subtest a program and a backend.  The C is
--- built by `zig cc` (`cc` where there is no zig); `HEFF_SANITIZE=1`, with
--- AddressSanitizer and UBSan, so that a reference count wrong shows.
+-- built by `zig cc` (`cc` where there is no zig), of some fifteen
+-- programs at once, each then run apart (`together`: each of these builds
+-- made); `HEFF_SANITIZE=1`, with AddressSanitizer and UBSan, so that a
+-- reference count wrong shows.
 --
 -- Programs: those of `test/node`, compiled to C (`--name`), built and run,
 -- held to what they are to do (the interpreter runs no provider): what
@@ -37,9 +39,11 @@ import json as JSON
 import state
 import std.file as File
 import std.filesystem
+import std.hex as Hex
 import std.path as Path
 import std.port as Port
 import std.process
+import std.sha1 as Sha1
 import string as String
 import uint8 as UInt8
 import resource
@@ -138,6 +142,85 @@ buildC cs bin flags = do
       , timeout = 300000
       }
   pure (if succeeded r then Nothing else Just (said r))
+
+-- Builds kept
+--------------------------------------------------------------------------------
+
+-- What several tests build alike is built once, by the first of them to
+-- ask for it, and kept: in `.heff/test/backends/`, in a directory named by
+-- the compilers and the library it was made by, those of others removed.
+-- Tests that ask for the same at once hold no lock: what is C is kept in a
+-- file named by its text, and zig, given the same file twice, compiles it
+-- once, the second waiting for the first.
+
+-- (a text's name: its hash)
+hashed : String -> String
+hashed text = Hex.encode (Sha1.digest (Bytes.fromString text))
+
+-- (a file written whole, at once, whoever else writes it)
+written : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
+        -> String
+        -> String
+        -> Co e Unit
+written path text = do
+  f <- File.open path (replacing := True)
+  Port.write f text
+  Port.close f
+
+-- (which file is at each path: its size, and when it was written)
+stampOf : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
+        -> List Path.Path
+        -> Co e String
+stampOf [] = pure ""
+stampOf (p :: rest) = do
+  st <- pathStatus p
+  others <- stampOf rest
+  pure (show p ^ " " ^ debug st.size ^ " " ^ debug st.modified ^ "\n" ^ others)
+
+isRegularFile : Path.Path -> Kind -> Bool
+isRegularFile p Regular = True
+isRegularFile p _ = False
+
+-- (every file but the one kept, removed)
+removedBut : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> String
+           -> List Path.Path
+           -> Co e Unit
+removedBut kept [] = pure MkUnit
+removedBut kept (p :: rest) = do
+  if Path.basename p == kept then pure MkUnit else remove p
+  removedBut kept rest
+
+-- | the directory of what is kept of this heff, its library and this C
+-- | compiler with its flags
+keptDirectory : {e : HFunctor}
+              -> {{chk : check <: e}}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> {{fx : exception FileError <: e}}
+              -> Co e String
+keptDirectory = do
+  root <- given "HEFF_TEST_ROOT"
+  heff <- given "HEFF"
+  library <- findFiles (root ^ "/lib") isRegularFile
+  stamp <- stampOf (Path.parse heff :: library)
+  zig <- run { command = "zig", args = ["version"] }
+  cc <- compiler
+  let all = root ^ "/.heff/test/backends"
+  let name = hashed (stamp ^ zig.out ^ String.join " " cc)
+  there <- isDirectory (all ^ "/" ^ name)
+  if there then pure MkUnit
+  else do
+    makeDirectory (all ^ "/" ^ name)
+    olds <- readDirectory all
+    removedBut name olds
+  pure (all ^ "/" ^ name)
 
 -- Values
 --------------------------------------------------------------------------------
@@ -293,18 +376,18 @@ differs want g =
     _ -> True
 
 -- | the definitions compared, each that differs said
-diffs : String -> JSON.Json -> List (String, String) -> List String
-diffs at j interp =
+diffs : String -> (String -> Shown) -> List (String, String) -> List String
+diffs at shown interp =
   List.concatMap
     (\p ->
        if snd p == "#erased" || snd p == "<diverged>" then Nil
-       else if differs (snd p) (shownOf j (fst p))
+       else if differs (snd p) (shown (fst p))
        then [ "DIFF "
               ^ at
               ^ "."
               ^ fst p
               ^ ": compiled "
-              ^ showing (shownOf j (fst p))
+              ^ showing (shown (fst p))
               ^ ", interpreted "
               ^ snd p
             ]
@@ -319,33 +402,120 @@ backendName : Backend -> String
 backendName JavaScript = "js"
 backendName C = "c"
 
--- (the program made by a backend, run: what failed to be, or what it
--- said)
-shownBy : {e : HFunctor}
-        -> {{chk : check <: e}}
-        -> {{sys : process <: e}}
-        -> Backend
-        -> String
-        -> String
-        -> List String
-        -> Co e (Either String String)
-shownBy JavaScript file base wanted = do
+-- | programs built as one: their files, the modules those are (`prefix`,
+-- | then the file's own name), and all their text
+type Together = { prefix : String, files : List String, text : String }
+
+moduleIn : Together -> String -> String
+moduleIn t file = t.prefix ^ baseName file
+
+-- | how many programs are put in one build, at most: more take the C
+-- | compiler longer than the builds of fewer do, side by side
+togetherSize : Int
+togetherSize = 15
+
+-- (the C of several programs, kept, built)
+keptBuilt : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> String
+          -> String
+          -> String
+          -> Co e (Either String String)
+keptBuilt bin own text = do
+  written (bin ^ ".c") text
+  b <- buildC [bin ^ ".c"] own Nil
+  case b of
+    Just why -> pure (Left why)
+    Nothing -> do
+      replace own bin
+      pure (Right bin)
+
+-- (where these programs do not build as one, why, kept too: each of them
+-- is then built alone)
+notTogether : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> {{fx : exception FileError <: e}}
+            -> String
+            -> Either String String
+            -> Co e (Either String String)
+notTogether bin (Right b) = do
+  remove (bin ^ ".failed")
+  pure (Right b)
+notTogether bin (Left why) = do
+  written (bin ^ ".failed") why
+  pure (Left why)
+
+-- (where the program of these programs is kept)
+keptTogether : {e : HFunctor}
+             -> {{chk : check <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
+             -> Together
+             -> Co e String
+keptTogether t = do
+  kept <- keptDirectory
+  pure
+      (kept
+       ^ "/"
+       ^ hashed (String.join " " (List.map (moduleIn t) t.files) ^ "\n" ^ t.text))
+
+-- (the program of these programs, built, and kept there)
+builtAnew : {e : HFunctor}
+          -> {{chk : check <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> Together
+          -> String
+          -> Co e (Either String String)
+builtAnew t bin = do
   root <- given "HEFF_TEST_ROOT"
-  r <- heffIn root ["compile", file, base ^ ".mjs", "--backend=esm"]
-  if not (succeeded r) then pure (Left ("NOT COMPILED: " ^ said r))
+  working <- workingDir
+  let c = show working ^ "/together.c"
+  r <- heffIn root ("dump-c" :: c :: t.files)
+  if not (succeeded r) then notTogether bin (Left ("NOT COMPILED: " ^ said r))
   else do
-    loaded <-
-      run
-        { command = "node"
-        , args = List.append [root ^ "/test/load-js.mjs", base ^ ".mjs"] wanted
-        , timeout = 30000
-        }
-    pure
-        (if succeeded loaded then Right loaded.out
-         else Left ("LOAD FAILED: " ^ said loaded))
-shownBy C file base wanted = do
+    text <- readFile c
+    b <- keptBuilt bin (bin ^ "-" ^ Path.basename working) text
+    notTogether bin b
+
+-- | the program of these programs, built unless one is kept; or why they
+-- | do not build as one
+builtTogether : {e : HFunctor}
+              -> {{chk : check <: e}}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> {{fx : exception FileError <: e}}
+              -> Together
+              -> Co e (Either String String)
+builtTogether t = do
+  bin <- keptTogether t
+  done <- exists bin
+  failed <- exists (bin ^ ".failed")
+  if done then pure (Right bin)
+  else if failed
+  then do
+    why <- readFile (bin ^ ".failed")
+    pure (Left why)
+  else builtAnew t bin
+
+-- (what a program said, or that it did not run)
+loadedSaid : Ran -> Either String String
+loadedSaid r = if succeeded r then Right r.out else Left ("LOAD FAILED: " ^ said r)
+
+shownAlone : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> String
+           -> String
+           -> List String
+           -> Co e (Either String String)
+shownAlone file base wanted = do
   root <- given "HEFF_TEST_ROOT"
-  r <- heffIn root ["dump-c", file, base ^ ".c"]
+  r <- heffIn root ["dump-c", base ^ ".c", file]
   if not (succeeded r) then pure (Left ("NOT COMPILED: " ^ said r))
   else do
     b <- buildC [base ^ ".c"] base Nil
@@ -353,9 +523,59 @@ shownBy C file base wanted = do
       Just why -> pure (Left ("NOT BUILT: " ^ why))
       Nothing -> do
         loaded <- run { command = base, args = wanted, timeout = 30000 }
-        pure
-            (if succeeded loaded then Right loaded.out
-             else Left ("LOAD FAILED: " ^ said loaded))
+        pure (loadedSaid loaded)
+
+-- (each definition by the name its program shows it by)
+type Showing = { prefix : String, out : Either String String }
+
+shownInC : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> Maybe Together
+         -> String
+         -> String
+         -> List String
+         -> Co e Showing
+shownInC Nothing file base wanted = do
+  out <- shownAlone file base wanted
+  pure { prefix = "", out = out }
+shownInC (Just t) file base wanted = do
+  b <- builtTogether t
+  case b of
+    Left why -> shownInC Nothing file base wanted
+    Right bin -> do
+      let prefix = moduleIn t file ^ "."
+      loaded <- run { command = bin, args = List.map (\n -> prefix ^ n) wanted, timeout = 30000 }
+      pure { prefix = prefix, out = loadedSaid loaded }
+
+-- (the program made by a backend, run: what failed to be, or what it
+-- said)
+shownBy : {e : HFunctor}
+        -> {{chk : check <: e}}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
+        -> Backend
+        -> Maybe Together
+        -> String
+        -> String
+        -> List String
+        -> Co e Showing
+shownBy C t file base wanted = shownInC t file base wanted
+shownBy JavaScript t file base wanted = do
+  root <- given "HEFF_TEST_ROOT"
+  r <- heffIn root ["compile", file, base ^ ".mjs", "--backend=esm"]
+  if not (succeeded r) then pure { prefix = "", out = Left ("NOT COMPILED: " ^ said r) }
+  else do
+    loaded <-
+      run
+        { command = "node"
+        , args = List.append [root ^ "/test/load-js.mjs", base ^ ".mjs"] wanted
+        , timeout = 30000
+        }
+    pure { prefix = "", out = loadedSaid loaded }
 
 -- | the program of the file compiled by the backend, each definition
 -- | held to the interpreter's value of it
@@ -363,10 +583,12 @@ heldTo : {e : HFunctor}
        -> {{chk : check <: e}}
        -> {{sys : process <: e}}
        -> {{disk : filesystem <: e}}
+       -> {{fx : exception FileError <: e}}
+       -> Maybe Together
        -> String
        -> Backend
        -> Co e Unit
-heldTo file be = do
+heldTo t file be = do
   root <- given "HEFF_TEST_ROOT"
   ev <- heffIn root ["dump-eval", file]
   -- (a value the interpreter met a bug of the compiler in agrees with
@@ -396,14 +618,15 @@ heldTo file be = do
     shown <-
       shownBy
         be
+        t
         file
         (here ^ "/" ^ baseName file ^ "-" ^ backendName be)
         wanted
-    case shown of
+    case shown.out of
       Left why -> failure why
       Right out -> case JSON.parse out of
         Left err -> failure ("not JSON: " ^ out)
-        Right j -> failingWith (diffs (backendName be) j interp)
+        Right j -> failingWith (diffs (backendName be) (\n -> shownOf j (shown.prefix ^ n)) interp)
 
 -- (the backends of a program: the browser's modules are JavaScript's, a
 -- C program refuses them)
@@ -417,29 +640,98 @@ eachBackend : {e : HFunctor}
             -> {{chk : check <: e}}
             -> {{sys : process <: e}}
             -> {{disk : filesystem <: e}}
+            -> {{fx : exception FileError <: e}}
+            -> Maybe Together
             -> String
             -> List Backend
             -> Co e Unit
-eachBackend file [] = pure MkUnit
-eachBackend file (be :: rest) = do
-  subtest (backendName be) $ heldTo file be
-  eachBackend file rest
+eachBackend t file [] = pure MkUnit
+eachBackend t file (be :: rest) = do
+  subtest (backendName be) $ heldTo t file be
+  eachBackend t file rest
 
--- (each program of `test/programs` a subtest)
+-- | every `n`th of these, from the `i`th: programs next to each other,
+-- | tested at once, are so put in builds apart, made at once
+-- | >>> strided 1 3 [0, 1, 2, 3, 4, 5]
+-- | [1, 4]
+strided : {a : Type} -> Int -> Int -> List a -> List a
+strided i n xs =
+  List.map
+    (\p -> snd p)
+    (List.keepIf
+       (\p -> fst p % n == i)
+       (List.zip (List.range 0 (List.length xs - 1)) xs))
+
+-- | how many builds these many programs are put together in
+-- | >>> List.map togetherCount [0, 1, 15, 16]
+-- | [1, 1, 1, 2]
+togetherCount : Int -> Int
+togetherCount n = max 1 ((n + togetherSize - 1) / togetherSize)
+
+-- | programs put together: each a file, and its text
+putTogether : String -> List (String, String) -> List Together
+putTogether prefix files =
+  let n = togetherCount (List.length files) in
+  List.map
+    (\i ->
+       { prefix = prefix
+       , files = List.map (\p -> fst p) (strided i n files)
+       , text = String.join "\n" (List.map (\p -> snd p) (strided i n files))
+       })
+    (List.range 0 (n - 1))
+
+-- (the build this file is put in, if it is in one)
+togetherOf : List Together -> String -> Maybe Together
+togetherOf ts file = List.find (\(t : Together) -> List.elem file t.files) ts
+
+-- (every build of programs put together built: one that is not is a
+-- fault, of one of its programs or of the compiler putting them
+-- together; one that was not before is tried again)
+allBuilt : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> List Together
+         -> Co e (List String)
+allBuilt [] = pure Nil
+allBuilt (t :: rest) = do
+  bin <- keptTogether t
+  done <- exists bin
+  b <- if done then pure (Right bin) else builtAnew t bin
+  others <- allBuilt rest
+  pure (case b of
+    Right _ -> others
+    Left why ->
+      ("not built as one: " ^ String.join ", " (List.map baseName t.files) ^ "\n" ^ why)
+      :: others)
+
+-- (each program of `test/programs` a subtest, given with its text)
 eachProgram : {e : HFunctor}
             -> {{chk : check <: e}}
             -> {{sys : process <: e}}
             -> {{disk : filesystem <: e}}
             -> {{fx : exception FileError <: e}}
-            -> String
-            -> List String
+            -> List Together
+            -> List (String, String)
             -> Co e Unit
-eachProgram dir [] = pure MkUnit
-eachProgram dir (f :: rest) = do
-  subtest f $ do
-    src <- readFile (dir ^ "/" ^ f)
-    eachBackend (dir ^ "/" ^ f) (backendsOf src)
-  eachProgram dir rest
+eachProgram ts [] = pure MkUnit
+eachProgram ts ((file, src) :: rest) = do
+  subtest (baseName file ^ ".hf")
+    $ eachBackend (togetherOf ts file) file (backendsOf src)
+  eachProgram ts rest
+
+-- (each file, with its text)
+withTexts : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> List String
+          -> Co e (List (String, String))
+withTexts [] = pure Nil
+withTexts (f :: rest) = do
+  text <- readFile f
+  others <- withTexts rest
+  pure ((f, text) :: others)
 
 -- Random programs
 --------------------------------------------------------------------------------
@@ -976,27 +1268,37 @@ seeded =
 generated : Int -> Int -> List String
 generated n seed = fst (handle seeded (genPrograms (rng := _) n) seed)
 
--- (each generated program a subtest, `gen0` from `i`)
+-- (the generated programs, `gen0` from `i`, each its file in this
+-- directory, and its text)
+generatedFiles : String -> Int -> List String -> List (String, String)
+generatedFiles here i [] = Nil
+generatedFiles here i (src :: rest) =
+  (here ^ "/gen" ^ debug i ^ ".hf", "module gen" ^ debug i ^ "\n\n" ^ src)
+  :: generatedFiles here (i + 1) rest
+
+allWritten : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> List (String, String)
+           -> Co e Unit
+allWritten [] = pure MkUnit
+allWritten ((path, text) :: rest) = do
+  written path text
+  allWritten rest
+
+-- (each generated program a subtest)
 eachGenerated : {e : HFunctor}
               -> {{chk : check <: e}}
               -> {{sys : process <: e}}
               -> {{disk : filesystem <: e}}
               -> {{fx : exception FileError <: e}}
-              -> Int
+              -> List Together
               -> List String
               -> Co e Unit
-eachGenerated i [] = pure MkUnit
-eachGenerated i (src :: rest) = do
-  subtest ("gen" ^ debug i) $ do
-    working <- workingDir
-    let here = show working
-    f <- File.open (here ^ "/gen" ^ debug i ^ ".hf") (replacing := True)
-    Port.write
-        f
-        ("module gen" ^ debug i ^ "\n\n" ^ src)
-    Port.close f
-    eachBackend (here ^ "/gen" ^ debug i ^ ".hf") [JavaScript, C]
-  eachGenerated (i + 1) rest
+eachGenerated ts [] = pure MkUnit
+eachGenerated ts (file :: rest) = do
+  subtest (baseName file) $ eachBackend (togetherOf ts file) file [JavaScript, C]
+  eachGenerated ts rest
 
 -- | how many programs are generated, and from what seed: `HEFF_GEN`
 -- | (`N SEED`), else 60 from 1
@@ -1009,8 +1311,16 @@ genConfig = do
       , fromMaybe 1 (parseInt (fromMaybe "" (List.head (List.drop 1 ws))))
       )
 
+-- | the programs of `test/programs` built alone in C: some, as what is
+-- | compiled with others may hide what is wrong alone -- those whose C is
+-- | looked at below among them -- and `seqs`, which does not build in one
+-- | with `statics`: `heff_tget_word`, which its C then asks for, is not
+-- | in the runtime
+builtAlone : List String
+builtAlone = ["defun", "dollar", "fallback", "runes", "seqs"]
+
 -- | the programs of `test/programs`, each held to the interpreter by
--- | each backend
+-- | each backend, their C put together in a few builds
 programs : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
@@ -1020,12 +1330,26 @@ programs : {e : HFunctor}
 programs = do
   root <- given "HEFF_TEST_ROOT"
   names <- readDirectory (root ^ "/test/programs")
-  eachProgram
-      (root ^ "/test/programs")
-      (List.sort
-         (List.keepIf
-            (\n -> String.endsWith ".hf" n)
-            (List.map Path.basename names)))
+  files <-
+    withTexts
+      (List.map
+         (\n -> root ^ "/test/programs/" ^ n)
+         (List.sort
+            (List.keepIf
+               (\n -> String.endsWith ".hf" n)
+               (List.map Path.basename names))))
+  let together =
+    putTogether
+      "test.programs."
+      (List.keepIf
+         (\p ->
+            List.length (backendsOf (snd p)) == 2
+            && not (List.elem (baseName (fst p)) builtAlone))
+         files)
+  eachProgram together files
+  subtest "together" $ do
+    whys <- allBuilt together
+    failingWith whys
 
 -- | a module's definitions of a `mutual` block, used from another
 -- | module, held to the interpreter by each backend
@@ -1033,13 +1357,14 @@ knotImported : {e : HFunctor}
              -> {{chk : check <: e}}
              -> {{sys : process <: e}}
              -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
              -> Co e Unit
 knotImported = do
   root <- given "HEFF_TEST_ROOT"
-  eachBackend (root ^ "/test/modules/knot-use.hf") [JavaScript, C]
+  eachBackend Nothing (root ^ "/test/modules/knot-use.hf") [JavaScript, C]
 
 -- | programs generated at random, each held to the interpreter by each
--- | backend
+-- | backend, their C put together in a few builds, one in ten alone
 randomPrograms : {e : HFunctor}
                -> {{chk : check <: e}}
                -> {{sys : process <: e}}
@@ -1048,7 +1373,20 @@ randomPrograms : {e : HFunctor}
                -> Co e Unit
 randomPrograms = do
   config <- genConfig
-  eachGenerated 0 (generated (fst config) (snd config))
+  working <- workingDir
+  let files = generatedFiles (show working) 0 (generated (fst config) (snd config))
+  allWritten files
+  let alone = strided 0 10 files
+  let together =
+    putTogether
+      ""
+      (List.keepIf
+         (\p -> not (List.any (\q -> fst q == fst p) alone))
+         files)
+  eachGenerated together (List.map (\p -> fst p) files)
+  subtest "together" $ do
+    whys <- allBuilt together
+    failingWith whys
 
 -- | `f $ x` inlined, a call of `f`: the prelude's `$` is not in the code
 -- | either backend makes of the test program `dollar` (`op_dollar` in
@@ -1074,7 +1412,7 @@ dollar = do
   c <-
     heffIn
       root
-      ["dump-c", "test/programs/dollar.hf", here ^ "/dollar.c"]
+      ["dump-c", here ^ "/dollar.c", "test/programs/dollar.hf"]
   jsCode <- readFile (here ^ "/dollar.mjs")
   cCode <- readFile (here ^ "/dollar.c")
   failingWith
@@ -1124,7 +1462,7 @@ fallbackOnce = do
   c <-
     heffIn
       root
-      ["dump-c", "test/programs/fallback.hf", here ^ "/fallback.c"]
+      ["dump-c", here ^ "/fallback.c", "test/programs/fallback.hf"]
   jsCode <- readFile (here ^ "/fallback.mjs")
   cCode <- readFile (here ^ "/fallback.c")
   failingWith
@@ -1202,7 +1540,7 @@ defunTags = do
   c <-
     heffIn
       root
-      ["dump-c", "test/programs/defun.hf", here ^ "/defun.c"]
+      ["dump-c", here ^ "/defun.c", "test/programs/defun.hf"]
   jsCode <- readFile (here ^ "/defun.mjs")
   cCode <- readFile (here ^ "/defun.c")
   failingWith
@@ -1273,7 +1611,7 @@ runesOnce = do
   c <-
     heffIn
       root
-      ["dump-c", "test/programs/runes.hf", here ^ "/runes.c"]
+      ["dump-c", here ^ "/runes.c", "test/programs/runes.hf"]
   jsCode <- readFile (here ^ "/runes.mjs")
   cCode <- readFile (here ^ "/runes.c")
   failingWith
@@ -1404,6 +1742,83 @@ builtParts m name = do
     Just why -> failure ("not compiled as parts: " ^ why)
     Nothing -> pure (dir ^ "/" ^ name)
 
+-- (a file kept, not written again)
+keptAs : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{fx : exception FileError <: e}}
+       -> String
+       -> String
+       -> Co e String
+keptAs path text = do
+  there <- exists path
+  if there then pure MkUnit else written path text
+  pure path
+
+-- (a part, named by its text)
+keptPart : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
+         -> String
+         -> Path.Path
+         -> Co e String
+keptPart kept p = do
+  text <- readFile p
+  keptAs (kept ^ "/" ^ hashed text ^ ".c") text
+
+keptParts : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> String
+          -> List Path.Path
+          -> Co e (List String)
+keptParts kept [] = pure Nil
+keptParts kept (p :: rest) = do
+  part <- keptPart kept p
+  others <- keptParts kept rest
+  pure (part :: others)
+
+-- (zig names what it makes of a file by the first it is given too: the
+-- same first for every program, a part compiled for one is another's)
+firstPart : String
+firstPart = "typedef int heff_first_part;\n"
+
+-- | the program `name` of a file, compiled to C as parts, as `heff build`
+-- | builds one, and built, each part kept: a part it has in common with
+-- | another program, the library's most of all, is compiled once for
+-- | both, and the parts at once; else the test fails.  For a program of
+-- | much C, or built more than once: one of little is built sooner by
+-- | `built`.  (Under `HEFF_TSAN`, `built`, whose C is built again.)
+builtOfParts : {e : HFunctor}
+             -> {{chk : check <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
+             -> String
+             -> String
+             -> Co e String
+builtOfParts file name = do
+  tsan <- isSet "HEFF_TSAN"
+  root <- given "HEFF_TEST_ROOT"
+  working <- workingDir
+  let base = show working ^ "/" ^ baseName file ^ "-" ^ name
+  if tsan then built file name Nil ""
+  else do
+    r <- heffIn root ["compile", file, base ^ "-parts/", "--name", name, "--backend=c"]
+    if not (succeeded r) then failure ("not compiled: " ^ said r)
+    else do
+      header <- readFile (base ^ "-parts/heff.h")
+      all <- keptDirectory
+      let kept = all ^ "/" ^ hashed header
+      makeDirectory kept
+      _ <- keptAs (kept ^ "/heff.h") header
+      first <- keptAs (kept ^ "/first.c") firstPart
+      names <- readDirectory (base ^ "-parts")
+      parts <- keptParts kept (List.keepIf (\n -> String.endsWith ".c" (Path.basename n)) names)
+      b <- buildC (first :: List.unique parts) base Nil
+      case b of
+        Just why -> failure ("not compiled: " ^ why)
+        Nothing -> pure base
+
 -- | what a program is to do: write these to its output and its error
 -- | stream (each, if said) and end so
 type Want =
@@ -1471,6 +1886,22 @@ ran file name arguments w =
     ""
     (\bin -> { command = bin, args = arguments, timeout = 60000 })
     w
+
+-- | ... built of parts kept
+ranOfParts : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> String
+           -> String
+           -> List String
+           -> Want
+           -> Co e Unit
+ranOfParts file name arguments w = do
+  bin <- builtOfParts file name
+  r <- run { command = bin, args = arguments, timeout = 60000 }
+  failingWith (against name w r)
 
 -- | `n` ports nothing listens on, as the system picked them (by Node.js)
 freePorts : {e : HFunctor}
@@ -1905,7 +2336,7 @@ clocks = do
   working <- workingDir
   let here = show working
   made <- makeDirectory (here ^ "/basics")
-  ran
+  ranOfParts
       "test/node/basics.hf"
       "main"
       ["clocks", here ^ "/basics"]
@@ -1924,21 +2355,25 @@ clocks = do
 binaryOut : {e : HFunctor}
           -> {{chk : check <: e}}
           -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
           -> Co e Unit
 binaryOut = do
   let every = Bytes.asString (Bytes.fromList (List.map UInt8.fromInt (List.range 0 255)))
-  ran "test/node/basics.hf" "main" ["binary"] { out = Just (every ^ every) }
+  ranOfParts "test/node/basics.hf" "main" ["binary"] { out = Just (every ^ every) }
 
 -- | a line printed and flushed, to a pipe: read while the program
 -- | sleeps, long before its end
 flushedOut : {e : HFunctor}
            -> {{chk : check <: e}}
            -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
            -> {{ex : exception ProcessError <: e}}
            -> {{cu : Custodian.custodian <: e}}
            -> Co e Unit
 flushedOut = do
-  bin <- built "test/node/basics.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/basics.hf" "main"
   withProcess
       { command = bin
       , args = ["flushed"]
@@ -2577,9 +3012,10 @@ routerServed : {e : HFunctor}
              -> {{chk : check <: e}}
              -> {{sys : process <: e}}
              -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
              -> Co e Unit
 routerServed = do
-  bin <- built "test/node/router-served.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/router-served.hf" "main"
   ports <- freePorts 1
   let port = firstOf ports
   let asked =
@@ -2670,10 +3106,11 @@ filesServed : {e : HFunctor}
             -> {{chk : check <: e}}
             -> {{sys : process <: e}}
             -> {{disk : filesystem <: e}}
+            -> {{fx : exception FileError <: e}}
             -> Co e Unit
 filesServed = do
   root <- given "HEFF_TEST_ROOT"
-  bin <- built "test/node/files-served.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/files-served.hf" "main"
   ports <- freePorts 1
   let port = firstOf ports
   served <-
@@ -3196,6 +3633,7 @@ bocHttpTo : {e : HFunctor}
           -> {{chk : check <: e}}
           -> {{sys : process <: e}}
           -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
           -> With s Started
           -> String
           -> Co e Unit
@@ -3216,7 +3654,7 @@ bocHttpTo started port = do
          0
          (parseInt
             (String.trim (String.slice 5 (String.length ended.out) ended.out))))
-  self <- built "test/node/boc-http.hf" "self" Nil ""
+  self <- builtOfParts "test/node/boc-http.hf" "self"
   own <- run { command = self, timeout = 60000 }
   failingWith
       (List.append
@@ -3251,6 +3689,7 @@ bocHttp : {e : HFunctor}
         -> {{chk : check <: e}}
         -> {{sys : process <: e}}
         -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
         -> {{ex : exception ProcessError <: e}}
         -> {{cu : Custodian.custodian <: e}}
         -> Co e Unit
@@ -3266,10 +3705,12 @@ bocHttp = withPeer ["slow", "500"] bocHttpTo
 timeouts : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
          -> Co e Unit
 timeouts = do
   one <- built "test/node/timeouts.hf" "main" Nil ""
-  threaded <- built "test/node/timeouts.hf" "threads" Nil ""
+  threaded <- builtOfParts "test/node/timeouts.hf" "threads"
   r <- run { command = one, timeout = 60000 }
   g <- run { command = threaded, timeout = 60000 }
   failingWith
@@ -3360,6 +3801,8 @@ httpTimeouts = do
 headLimited : {e : HFunctor}
             -> {{chk : check <: e}}
             -> {{sys : process <: e}}
+            -> {{disk : filesystem <: e}}
+            -> {{fx : exception FileError <: e}}
             -> {{ex : exception ProcessError <: e}}
             -> {{cu : Custodian.custodian <: e}}
             -> String
@@ -3369,7 +3812,7 @@ headLimited : {e : HFunctor}
 headLimited file before served = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built file "burst" Nil ""
+  bin <- builtOfParts file "burst"
   both <-
     withProcess
       { command = bin
@@ -3411,13 +3854,15 @@ headLimited file before served = do
 bocBurst : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
          -> {{ex : exception ProcessError <: e}}
          -> {{cu : Custodian.custodian <: e}}
          -> Co e Unit
 bocBurst = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-served.hf" "burst" Nil ""
+  bin <- builtOfParts "test/node/boc-served.hf" "burst"
   both <-
     withProcess
       { command = bin, args = List.take 1 ports, timeout = 60000 } (\p -> do
@@ -3450,13 +3895,15 @@ bocBurst = do
 bocDescriptors : {e : HFunctor}
                -> {{chk : check <: e}}
                -> {{sys : process <: e}}
+               -> {{disk : filesystem <: e}}
+               -> {{fx : exception FileError <: e}}
                -> {{ex : exception ProcessError <: e}}
                -> {{cu : Custodian.custodian <: e}}
                -> Co e Unit
 bocDescriptors = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-served.hf" "burst" Nil ""
+  bin <- builtOfParts "test/node/boc-served.hf" "burst"
   both <-
     withProcess
       { command = "sh"
@@ -3498,13 +3945,15 @@ bocDescriptors = do
 bocIdle : {e : HFunctor}
         -> {{chk : check <: e}}
         -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{fx : exception FileError <: e}}
         -> {{ex : exception ProcessError <: e}}
         -> {{cu : Custodian.custodian <: e}}
         -> Co e Unit
 bocIdle = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-served.hf" "burst" Nil ""
+  bin <- builtOfParts "test/node/boc-served.hf" "burst"
   both <-
     withProcess
       { command = bin, args = List.take 1 ports, timeout = 60000 } (\p -> do
@@ -3543,10 +3992,12 @@ bocIdle = do
 bocServed : {e : HFunctor}
           -> {{chk : check <: e}}
           -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
           -> Co e Unit
 bocServed = do
   root <- given "HEFF_TEST_ROOT"
-  bin <- built "test/node/boc-served.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/boc-served.hf" "main"
   r <-
     run
       { command = "node"
@@ -3589,13 +4040,15 @@ bocServed = do
 bocStreams : {e : HFunctor}
            -> {{chk : check <: e}}
            -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
            -> {{ex : exception ProcessError <: e}}
            -> {{cu : Custodian.custodian <: e}}
            -> Co e Unit
 bocStreams = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-streams.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/boc-streams.hf" "main"
   both <-
     withProcess
       { command = bin
@@ -3668,13 +4121,15 @@ bocStreams = do
 bocHooks : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{fx : exception FileError <: e}}
          -> {{ex : exception ProcessError <: e}}
          -> {{cu : Custodian.custodian <: e}}
          -> Co e Unit
 bocHooks = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-hooks.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/boc-hooks.hf" "main"
   both <-
     withProcess
       { command = bin, args = List.take 1 ports, timeout = 60000 } (\p -> do
@@ -3719,13 +4174,15 @@ bocHooks = do
 bocBroadcast : {e : HFunctor}
              -> {{chk : check <: e}}
              -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{fx : exception FileError <: e}}
              -> {{ex : exception ProcessError <: e}}
              -> {{cu : Custodian.custodian <: e}}
              -> Co e Unit
 bocBroadcast = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/boc-broadcast.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/boc-broadcast.hf" "main"
   both <-
     withProcess
       { command = bin, args = List.take 1 ports, timeout = 60000 } (\p -> do
@@ -3763,10 +4220,11 @@ remote : {e : HFunctor}
        -> {{chk : check <: e}}
        -> {{sys : process <: e}}
        -> {{disk : filesystem <: e}}
+       -> {{fx : exception FileError <: e}}
        -> Co e Unit
 remote = do
   ports <- freePorts 1
-  ran
+  ranOfParts
       "test/node/remote.hf"
       "main"
       (List.take 1 ports)
@@ -3894,13 +4352,14 @@ httpServer : {e : HFunctor}
            -> {{chk : check <: e}}
            -> {{sys : process <: e}}
            -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
            -> {{ex : exception ProcessError <: e}}
            -> {{cu : Custodian.custodian <: e}}
            -> Co e Unit
 httpServer = do
   root <- given "HEFF_TEST_ROOT"
   ports <- freePorts 1
-  bin <- built "test/node/served.hf" "main" Nil ""
+  bin <- builtOfParts "test/node/served.hf" "main"
   both <-
     withProcess
       { command = bin, args = List.take 1 ports, timeout = 60000 } (\p -> do
@@ -4430,10 +4889,9 @@ lentFirstThread = do
       }
   else pure MkUnit
 
--- (a program of a file's that runs threads, run, under ThreadSanitizer
--- too where it is asked for; what it says on its error stream wanted,
--- or none)
-threadedRun : {e : HFunctor}
+-- (a program that runs threads, run, under ThreadSanitizer too where
+-- it is asked for; what it says on its error stream wanted, or none)
+threadedBin : {e : HFunctor}
             -> {{chk : check <: e}}
             -> {{sys : process <: e}}
             -> String
@@ -4441,8 +4899,7 @@ threadedRun : {e : HFunctor}
             -> List String
             -> Want
             -> Co e Unit
-threadedRun file name arguments w = do
-  bin <- built file name Nil ""
+threadedBin bin name arguments w = do
   bins <- withTsan bin
   msgs <-
     eachRan
@@ -4460,15 +4917,33 @@ threadedRun file name arguments w = do
            r)
   failingWith msgs
 
--- (a program of boc-shared.hf's run)
+-- (... of a file's)
+threadedRun : {e : HFunctor}
+            -> {{chk : check <: e}}
+            -> {{sys : process <: e}}
+            -> String
+            -> String
+            -> List String
+            -> Want
+            -> Co e Unit
+threadedRun file name arguments w = do
+  bin <- built file name Nil ""
+  threadedBin bin name arguments w
+
+-- (a program of boc-shared.hf's run, of parts kept: they have most of
+-- them in common)
 sharedRun : {e : HFunctor}
           -> {{chk : check <: e}}
           -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
           -> String
           -> List String
           -> Want
           -> Co e Unit
-sharedRun name arguments w = threadedRun "test/node/boc-shared.hf" name arguments w
+sharedRun name arguments w = do
+  bin <- builtOfParts "test/node/boc-shared.hf" name
+  threadedBin bin name arguments w
 
 -- (what boc-shared.hf's `main` says)
 sharedMain : String
@@ -4516,7 +4991,8 @@ shared : {e : HFunctor}
        -> {{fx : exception FileError <: e}}
        -> Co e Unit
 shared = do
-  subtest "main" $ sharedRun "main" Nil { out = Just sharedMain }
+  subtest "main"
+    $ threadedRun "test/node/boc-shared.hf" "main" Nil { out = Just sharedMain }
   subtest "parts" sharedParts
   subtest "generic"
     $ sharedRun
@@ -4534,7 +5010,7 @@ shared = do
   sanitized <- isSet "HEFF_SANITIZE"
   subtest "overflowing"
     $ if sanitized then skip "a sanitizer handles faults itself"
-    else ran
+    else ranOfParts
         "test/node/boc-shared.hf"
         "overflowing"
         Nil
@@ -5634,8 +6110,8 @@ backends : Test
 backends =
   group
     "backends"
-    [ integration "programs" programs
-    , integration "generated" randomPrograms
+    [ withinTime 180000 $ integration "programs" programs
+    , withinTime 180000 $ integration "generated" randomPrograms
     , integration "dollar inlined" dollar
     , integration "a default compiled once" fallbackOnce
     , integration "continuations of a copy as tags" defunTags
@@ -5665,7 +6141,7 @@ backends =
       , integration "bytes to the output" binaryOut
       , integration "the output flushed" flushedOut
       , withinTime 180000 $ integration "http" http
-      , integration "files" files
+      , withinTime 180000 $ integration "files" files
       , integration "a tree walked and globbed" walkGlob
       , integration "stdin a line at a time" stdinLines
       , withinTime 180000 $ integration "threaded stdin" threadedStdin
@@ -5706,9 +6182,9 @@ backends =
       , withinTime 180000 $ integration "boc server, hooks" bocHooks
       , withinTime 180000 $ integration "boc broadcast" bocBroadcast
       , withinTime 180000 $ integration "remote" remote
-      , integration "http server" httpServer
-      , integration "router served" routerServed
-      , integration "files served" filesServed
+      , withinTime 180000 $ integration "http server" httpServer
+      , withinTime 180000 $ integration "router served" routerServed
+      , withinTime 180000 $ integration "files served" filesServed
       , integration "a module named main, as parts" mainParts
       , integration "an app is not a program" appNotProgram
       , integration "evidence" evidence
