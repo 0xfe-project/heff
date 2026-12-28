@@ -3442,7 +3442,20 @@ HEFF_FN V heff_buf_append(V a, V b, uint16_t kind) {
   return (V)s;
 }
 
-HEFF_FN V heff_strAppend(V a, V b) { return heff_buf_append(a, b, K_STR); }
+// (one byte, where there is room for it in a string held only here: put
+// there, not a call.  A string of one byte is static, or is made here so
+// seldom that it is left to the call; so is what is held here and by a
+// thread before.  A view has no room, and is not looked at)
+HEFF_FAST V heff_buf_append_short(V a, V b, uint16_t kind) {
+  Str *x = (Str *)a, *y = (Str *)b;
+  if (y->len == 1 && y->h.rc == IMMORTAL && x->len < x->cap && heff_rc(&x->h) == 1) {
+    x->s[x->len++] = y->p[0];
+    return a;
+  }
+  return heff_buf_append(a, b, kind);
+}
+
+HEFF_FAST V heff_strAppend(V a, V b) { return heff_buf_append_short(a, b, K_STR); }
 
 // Lent strings: a primitive that only reads its strings has a `_lent`
 // form, given besides its operands a mask, `give`, of those given it
@@ -6120,7 +6133,7 @@ HEFF_FN V heff_bytesSlice_lent(V a, V i, V j, int give) {
 }
 HEFF_FN V heff_bytesSlice(V a, V i, V j) { return heff_bytesSlice_lent(a, i, j, 1); }
 
-HEFF_FN V heff_bytesAppend(V a, V b) { return heff_buf_append(a, b, K_BYT); }
+HEFF_FAST V heff_bytesAppend(V a, V b) { return heff_buf_append_short(a, b, K_BYT); }
 
 // (a list's bytes, one after another: their length added up first, so
 // that they are made once, each copied once)
