@@ -10,9 +10,8 @@
 -- tests (`HEFF`), on the project's files (`HEFF_TEST_ROOT`), both set by
 -- `heff test`.
 --
--- The files are those of the repository's directories when the test
--- runs, each listing sorted, those hidden and the few passed over below
--- left out; the cases those of `format/`.  A file's subtest is named by
+-- The files are those git has when the test runs, and those new and not
+-- ignored; the cases those of `format/`.  A file's subtest is named by
 -- its directory (`.` the root's), its `/`s dots, then the file; a case's
 -- by its name:
 --
@@ -102,72 +101,50 @@ again first = do
 -- The repository's files
 --------------------------------------------------------------------------------
 
--- | names of the root's directories not walked, besides those hidden:
--- | what is installed or built there
-passedOver : List String
-passedOver = ["node_modules", "zig-out"]
+-- | the repository's `.hf` files, those git has and those new and not
+-- | ignored, less those deleted from the disk, which git lists until
+-- | that is staged: paths from the root, sorted
+repositoryFiles : {e : HFunctor}
+                -> {{chk : check <: e}}
+                -> {{sys : process <: e}}
+                -> {{disk : filesystem <: e}}
+                -> String
+                -> Co e (List String)
+repositoryFiles root = do
+  r <-
+    run
+      { command = "git"
+      , args =
+          [ "-C"
+          , root
+          , "ls-files"
+          , "-z"
+          , "--cached"
+          , "--others"
+          , "--exclude-standard"
+          , "*.hf"
+          ]
+      }
+  if succeeded r
+  then filterM
+      (m := Co e)
+      (\path -> isFile (root ^ "/" ^ path))
+      (List.sort (List.keepIf (\path -> not (path == "")) (String.split "\x00" r.out)))
+  else failure ("git ls-files:\n" ^ said r)
 
--- | a directory walked: its path (`.` the root) and its `.hf` files,
--- | sorted
-type Held = { dir : String, files : List String }
+-- (a directory's segments, dots between them, `.` the root's)
+dotted : List String -> String
+dotted [] = "."
+dotted names = String.join "." names
 
--- (a name under a directory, as a path from the root)
-under : String -> String -> String
-under "." n = n
-under dir n = dir ^ "/" ^ n
-
--- (the names of a directory, sorted, those starting with `.` and those
--- passed over left out: so that each run names its subtests alike)
-listed : {e : HFunctor}
-       -> {{disk : filesystem <: e}}
-       -> {{fx : exception FileError <: e}}
-       -> String
-       -> Co e (List String)
-listed path = do
-  names <- readDirectory path
-  pure
-      (List.sort
-         (List.keepIf
-            (\n ->
-               not (String.startsWith "." n)
-               && not (List.any (\m -> m == n) passedOver))
-            (List.map Path.basename names)))
-
--- (the directories among these names of `dir`, each a path)
-directoriesAmong : {e : HFunctor}
-                 -> {{disk : filesystem <: e}}
-                 -> String
-                 -> String
-                 -> List String
-                 -> Co e (List String)
-directoriesAmong root dir [] = pure Nil
-directoriesAmong root dir (n :: rest) = do
-  isDir <- isDirectory (root ^ "/" ^ under dir n)
-  others <- directoriesAmong root dir rest
-  pure (if isDir then under dir n :: others else others)
-
--- | the directories walked from these: each, then those under it, in
--- | the order of their names
-heldUnder : {e : HFunctor}
-          -> {{disk : filesystem <: e}}
-          -> {{fx : exception FileError <: e}}
-          -> String
-          -> List String
-          -> Co e (List Held)
-heldUnder root [] = pure Nil
-heldUnder root (dir :: rest) = do
-  names <- listed (root ^ "/" ^ dir)
-  below <- directoriesAmong root dir names
-  more <- heldUnder root (List.append below rest)
-  pure
-      ({ dir = dir, files = List.keepIf (\n -> String.endsWith ".hf" n) names }
-       :: more)
-
--- | a directory's name as a subtest's, one level: its `/`s dots
--- | >>> dotted "lib/std/http"
+-- | the directory a file is in, as a subtest's name, one level: its `/`s
+-- | dots
+-- | >>> directoryOf "lib/std/http/router.hf"
 -- | "lib.std.http"
-dotted : String -> String
-dotted dir = String.join "." (String.split "/" dir)
+-- | >>> directoryOf "package.hf"
+-- | "."
+directoryOf : String -> String
+directoryOf path = dotted (Path.segments (Path.dirname path))
 
 -- (a refusal for not parsing or lexing)
 unparsed : Ran -> Bool
@@ -192,32 +169,31 @@ formatsAgain path = do
   then pure MkUnit
   else failure (said (fst first))
 
--- (each file of the directory, a subtest)
+-- (each file, a subtest)
 eachFile : {e : HFunctor}
          -> {{chk : check <: e}}
          -> {{sys : process <: e}}
          -> {{disk : filesystem <: e}}
          -> {{fx : exception FileError <: e}}
-         -> String
          -> List String
          -> Co e Unit
-eachFile dir [] = pure MkUnit
-eachFile dir (f :: rest) = do
-  subtest f $ formatsAgain (under dir f)
-  eachFile dir rest
+eachFile [] = pure MkUnit
+eachFile (path :: rest) = do
+  subtest (Path.basename path) $ formatsAgain path
+  eachFile rest
 
--- (each directory that has files, a subtest)
+-- (each directory's files, a subtest)
 eachDirectory : {e : HFunctor}
               -> {{chk : check <: e}}
               -> {{sys : process <: e}}
               -> {{disk : filesystem <: e}}
               -> {{fx : exception FileError <: e}}
-              -> List Held
+              -> List (List String)
               -> Co e Unit
 eachDirectory [] = pure MkUnit
-eachDirectory (d :: rest) = do
-  if List.null d.files then pure MkUnit
-  else subtest (dotted d.dir) $ eachFile d.dir d.files
+eachDirectory ([] :: rest) = eachDirectory rest
+eachDirectory ((path :: more) :: rest) = do
+  subtest (directoryOf path) $ eachFile (path :: more)
   eachDirectory rest
 
 -- | each `.hf` file of the repository formatted, and formatted again the
@@ -230,8 +206,8 @@ repository : {e : HFunctor}
            -> Co e Unit
 repository = do
   root <- given "HEFF_TEST_ROOT"
-  held <- heldUnder root ["."]
-  eachDirectory held
+  files <- repositoryFiles root
+  eachDirectory (List.groupOn directoryOf (List.sortOn directoryOf files))
 
 -- The cases
 --------------------------------------------------------------------------------
@@ -254,6 +230,21 @@ formatsCase name = do
     again (snd first)
     golden (name ^ ".out") (snd first)
   else golden (name ^ ".out") (fst first).err
+
+-- (the names of the cases, sorted: so that each run names its subtests
+-- alike)
+caseNames : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> String
+          -> Co e (List String)
+caseNames dir = do
+  paths <- readDirectory dir
+  pure
+      (List.sort
+         (List.map
+            Path.stem
+            (List.keepIf (\p -> Path.extension p == ".in") paths)))
 
 -- (each case, a subtest)
 eachCase : {e : HFunctor}
@@ -278,11 +269,8 @@ cases : {e : HFunctor}
       -> Co e Unit
 cases = do
   root <- given "HEFF_TEST_ROOT"
-  names <- listed (root ^ "/test/format")
-  eachCase
-      (List.map
-         (\n -> String.slice 0 (String.length n - 3) n)
-         (List.keepIf (\n -> String.endsWith ".in" n) names))
+  names <- caseNames (root ^ "/test/format")
+  eachCase names
 
 -- | the formatter, on the repository's files and on its cases
 format : Test
