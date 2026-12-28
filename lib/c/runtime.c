@@ -5452,6 +5452,15 @@ HEFF_FAST V heff_arrayLength_lent(V a, int give) {
 }
 HEFF_FN V heff_arrayLength(V a) { return heff_arrayLength_lent(a, 1); }
 
+// (whether `i` is an index of the array)
+HEFF_FAST int heff_arrayHas_c_lent(V a, V i, int give) {
+  int b = heff_arr_in((Arr *)a, i);
+  HEFF_GIVEN(give, 0, a);
+  HEFF_GIVEN(give, 1, i);
+  return b;
+}
+HEFF_FN int heff_arrayHas_c(V a, V i) { return heff_arrayHas_c_lent(a, i, 3); }
+
 // (the element at `i`, a `V`; out of range, abandoned)
 HEFF_FAST V heff_arrayIndex_lent(V a, V i, int give) {
   Arr *r = (Arr *)a;

@@ -16,6 +16,7 @@
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
 - A top-level value read in a loop is not counted at each read, and an index into it tested in range not tested again: SHA-256 and base64, by their tables, take two thirds of the cycles.
 - `Array.modify` and `Unsafe.modify` give `f` the element itself where nothing else holds the array: an array of records modified in a loop copies none, and takes 30% fewer cycles.
+- `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
 
 ## 0.8.4
 
