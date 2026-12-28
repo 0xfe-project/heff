@@ -24,6 +24,7 @@
 - `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
 - Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
 - A record taken apart and built again, once or many times in a row, is asked once whether it is held elsewhere, and its fields stored once: a simulation of particles takes a third fewer cycles.
+- A match on a value wanted after it counts none of the fields it takes out: an LRU cache, its hash table looked up in a loop, takes a tenth fewer instructions.
 
 ## 0.8.4
 

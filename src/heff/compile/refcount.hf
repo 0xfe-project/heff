@@ -16,7 +16,8 @@
 --   is dropped (`CDrop`).
 -- - A match only looks at what it matches: an arm takes a reference to
 --   each field it wants, and the matched value is dropped there if the
---   arm does not want it.
+--   arm does not want it.  Fields of one wanted longer than they are
+--   are lent, not counted ("Fields lent").
 -- - A definition's value is the definition's, never dropped: a use of it
 --   takes a reference.  A lambda's closure holds what it mentions: its
 --   body takes what it holds, and gives the closure up, where it starts
@@ -303,6 +304,7 @@ type CE =
   , owned : List String
   , after : List String
   , borrowed : List String
+  , lentHere : List String
   , bor : OrdMap.OrdMap String (List Int)
   , known : OrdMap.OrdMap String Known
   , takenFields : List (String, String)
@@ -336,6 +338,7 @@ ceOfFacts facts reprs =
   , owned = Nil
   , after = Nil
   , borrowed = Nil
+  , lentHere = Nil
   , bor = facts.lent
   , known = OrdMap.empty
   , takenFields = Nil
@@ -2027,6 +2030,92 @@ armFb : RcK
       -> CaseArm
 armFb r ce held lent t vs b fb = armTaken r ce lent t vs b fb (givenUpScrutinee ce held vs fb)
 
+-- Fields lent: what a match takes out of a value still wanted is held by
+-- that value, so an arm is lent it, not counted, where on each way through
+-- the arm the value is wanted after the last use of what was taken out, and
+-- of what is matched out of that in turn.  An array so lent (`lentHere`)
+-- does not lend its elements ("Elements lent"), which may be wanted longer.
+
+anyOf : List String -> List String -> Bool
+anyOf xs ys = List.any (\x -> List.elem x ys) xs
+
+lentOnOp : List String -> String -> Imperative.Comp -> List String
+lentOnOp ds x (OSimple (SVar y)) = if List.elem y ds then x :: ds else ds
+lentOnOp ds x o = ds
+
+lentOnSt : List String -> Imperative.St -> List String
+lentOnSt ds (SLet x o) = lentOnOp ds x o
+lentOnSt ds st = ds
+
+lentOnArm : List String -> Imperative.Val -> List String -> List String
+lentOnArm ds v vs = if anyOf ds (fvVal v) then List.append vs ds else ds
+
+mutual
+  -- | whether `y` is wanted after each use of the names `ds`, lent of it
+  -- | (`after`: what is wanted after all of this)
+  outlivesTl : String -> List String -> List String -> Imperative.Tl -> Bool
+  outlivesTl y after ds t =
+    List.elem y after || not (anyOf ds (fvTl t)) || outlivesOnTl y after ds t
+
+  outlivesOnTl : String -> List String -> List String -> Imperative.Tl -> Bool
+  outlivesOnTl y after ds (TSeq ss t) = outlivesSts y after ds ss (Just t)
+  outlivesOnTl y after ds (TIf c a b) =
+    (not (anyOf ds (freeIn Nil [ICond c])) || List.elem y (freeIn Nil [ITl a, ITl b]))
+    && outlivesTl y after ds a
+    && outlivesTl y after ds b
+  outlivesOnTl y after ds (TCase v arms) =
+    (not (anyOf ds (fvVal v)) || List.any (\arm -> List.elem y (fvTlArm arm)) arms)
+    && List.all
+      (\arm -> case arm of
+       MkArm _ vs b -> outlivesTl y after (lentOnArm ds v vs) b)
+      arms
+  outlivesOnTl y after ds t = False
+
+  outlivesSts : String
+              -> List String
+              -> List String
+              -> List Imperative.St
+              -> Maybe Imperative.Tl
+              -> Bool
+  outlivesSts y after ds [] (Just t) = outlivesTl y after ds t
+  outlivesSts y after ds [] Nothing = True
+  outlivesSts y after ds (st :: rest) t =
+    let later = List.append (fvRest rest t) after in
+    let more = lentOnSt ds st in
+    if List.elem y later
+    then outlivesSts y after more rest t
+    else not (anyOf ds later) && outlivesSt y later ds st
+
+  outlivesSt : String -> List String -> List String -> Imperative.St -> Bool
+  outlivesSt y after ds (SIf c a b) =
+    (not (anyOf ds (freeIn Nil [ICond c])) || List.elem y (freeIn Nil [ISts a, ISts b]))
+    && outlivesSts y after ds a Nothing
+    && outlivesSts y after ds b Nothing
+  outlivesSt y after ds (SCase v arms) =
+    (not (anyOf ds (fvVal v)) || List.any (\arm -> List.elem y (fvStsArm arm)) arms)
+    && List.all
+      (\arm -> case arm of
+       MkArm _ vs b -> outlivesSts y after (lentOnArm ds v vs) b Nothing)
+      arms
+  outlivesSt y after ds st = not (anyOf ds (fvSts [st]))
+
+  fvTlArm : Imperative.Arm Imperative.Tl -> List String
+  fvTlArm (MkArm _ _ b) = fvTl b
+
+  fvStsArm : Imperative.Arm (List Imperative.St) -> List String
+  fvStsArm (MkArm _ _ b) = fvSts b
+
+outlivesIn : String -> List String -> List String -> ArmBody -> Bool
+outlivesIn y after ds (ATail t) = outlivesTl y after ds t
+outlivesIn y after ds (ASts ss) = outlivesSts y after ds ss Nothing
+
+-- | whether an arm is lent the fields it wants (`fb` the names it mentions)
+lentOf : CE -> Maybe String -> List String -> ArmBody -> List String -> Bool
+lentOf ce Nothing vs b fb = False
+lentOf ce (Just y) vs b fb =
+  anyOf vs fb
+  && (List.elem y ce.after || List.elem y fb && outlivesIn y ce.after vs b)
+
 armOf : RcK
       -> CE
       -> Maybe String
@@ -2043,7 +2132,7 @@ armOf r ce0 held lent t vs b =
       r
       (knowingScrutinee held (List.length vs) ce0)
       held
-      lent
+      (lent || lentOf ce0 held vs b (fvArm b))
       t
       vs
       b
@@ -2056,6 +2145,13 @@ heldVar ce _ = Nothing
 lentScrut : CE -> Imperative.Val -> Bool
 lentScrut ce (SVar x) = List.elem x ce.borrowed
 lentScrut ce _ = False
+
+-- | the fields `vs` of what is matched, lent only as long as it is
+fieldsOfHere : CE -> Imperative.Val -> List String -> CE
+fieldsOfHere ce (SVar x) vs =
+  if List.elem x ce.borrowed && not (List.elem x ce.lentHere) then ce
+  else { ce | lentHere = List.append vs ce.lentHere }
+fieldsOfHere ce v vs = ce
 
 scrutineeRc : RcK -> CE -> Imperative.Val -> Value
 scrutineeRc r ce (SVar x) = RLocal x
@@ -2074,7 +2170,7 @@ matchOf r ce returns v arms =
     (scrutineeRc r ce v)
     (List.map
        (\p -> case p of
-        ((t, vs), b) -> armOf r ce (heldVar ce v) (lentScrut ce v) t vs b)
+        ((t, vs), b) -> armOf r (fieldsOfHere ce v vs) (heldVar ce v) (lentScrut ce v) t vs b)
        arms)
     returns
 
@@ -2482,6 +2578,7 @@ peekArgs : CE
          -> Maybe (String, Imperative.Val)
 peekArgs ce x [SVar a, i] rest =
   if List.elem a ce.borrowed
+     && not (List.elem a ce.lentHere)
      && Repr.isBoxed (Repr.reprOf ce.reprs x)
      && anyInWorklist (notFlatAt ce.self x) rest
   then Just (a, i)
@@ -2639,6 +2736,41 @@ letOf r ce x (OSimple (SGlobal g)) rest after Nothing =
   else letValue r ce x (OSimple (SGlobal g)) rest after
 letOf r ce x o rest after Nothing = letValue r ce x o rest after
 
+-- | whether `x`, bound to `y`, is lent it (see "Fields lent"): matched on,
+-- | `y` held here and wanted after each use of it, or lent itself
+lendsVar : CE -> String -> String -> List Imperative.St -> Maybe Imperative.Tl -> Bool
+lendsVar ce x y rest after =
+  not (unboxedVar ce x)
+  && anyInWorklist (matchAt x) (restItems rest after)
+  && (List.elem y ce.borrowed
+      || List.elem y ce.owned
+         && (List.elem y ce.after || outlivesSts y ce.after [x] rest after))
+
+bindLent : RcK
+         -> CE
+         -> String
+         -> String
+         -> List Imperative.St
+         -> Maybe Imperative.Tl
+         -> List String
+         -> List Statement
+bindLent r ce x y rest after restWants =
+  List.append
+    (dropsIn ce (deadIn ce.owned restWants))
+    (CLet x (RLocal y)
+     :: r.stmts
+       { ce
+       | borrowed = x :: ce.borrowed
+       , lentHere =
+           if List.elem y ce.borrowed && not (List.elem y ce.lentHere)
+           then ce.lentHere
+           else x :: ce.lentHere
+       , owned = deadKept ce.owned restWants
+       , takenFields = Nil
+       }
+       rest
+       after)
+
 letFill : RcK
         -> CE
         -> String
@@ -2712,6 +2844,10 @@ stmtsRc : RcK
         -> List Statement
 stmtsRc r ce [] (Just t) = r.tail ce t
 stmtsRc r ce [] Nothing = Nil
+stmtsRc r ce (SLet x (OSimple (SVar y)) :: rest) after =
+  if lendsVar ce x y rest after
+  then bindLent r ce x y rest after (List.append (fvRest rest after) ce.after)
+  else letFill r ce x (OSimple (SVar y)) rest after Nothing
 stmtsRc r ce (SLet x o :: rest) after = letFill r ce x o rest after (fillOf ce o)
 stmtsRc r ce (SDecl x :: SDecl y :: more) after = declsThen r ce (declRun [x, y] more) after
 stmtsRc r ce (SDecl x :: st :: rest) after =
