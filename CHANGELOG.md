@@ -24,6 +24,7 @@
 - `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
 - Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
 - A value given its type where it is projected from or applied compiles: `({ x = n, y = 2 } : R).x` passed `heff check` alone.
+- `heff: not compiled: ...` says the file and line of the definition.
 
 ## 0.8.4
 
