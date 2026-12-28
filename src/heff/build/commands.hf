@@ -216,16 +216,60 @@ heffErrors running (project :: deps) =
 withError : Load.Loaded -> String -> Load.Loaded
 withError l e = { l | errors = e :: l.errors }
 
+loadBy : {e : HFunctor}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> (String -> Co e (Maybe String))
+       -> String
+       -> Co e Load.Loaded
+loadBy read file = do
+  h <- hostNow
+  l <- Load.loadProgramWith read h file
+  running <- ownVersion
+  pure (List.foldl withError l (heffErrors running l.packages))
+
 load : {e : HFunctor}
      -> {{sys : process <: e}}
      -> {{disk : filesystem <: e}}
      -> String
      -> Co e Load.Loaded
-load file = do
-  h <- hostNow
-  l <- Load.loadProgram h file
-  running <- ownVersion
-  pure (List.foldl withError l (heffErrors running l.packages))
+load file = loadBy (\p -> Files.readFile p) file
+
+importLine : (Int, String) -> String
+importLine (i, m) = "import " ^ m ^ " as T" ^ debug i ^ "\n"
+
+importingModule : String
+importingModule = "heffImporting"
+
+importing : List String -> String
+importing modules =
+  "module "
+  ^ importingModule
+  ^ "\n\n"
+  ^ String.join
+    ""
+    (List.map importLine (List.zip (List.range 0 (List.length modules - 1)) modules))
+
+readImporting : {e : HFunctor}
+              -> {{disk : filesystem <: e}}
+              -> String
+              -> List String
+              -> String
+              -> Co e (Maybe String)
+readImporting path modules p =
+  if p == path then pure (Just (importing modules)) else Files.readFile p
+
+-- | one program of files of one project: a module, on no disk, that
+-- | imports each
+loadImporting : {e : HFunctor}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> Load.Paths
+              -> List String
+              -> Co e Load.Loaded
+loadImporting paths modules = do
+  let path = Load.under paths paths.root (importingModule ^ ".hf")
+  loadBy (readImporting path modules) path
 
 readAll : {e : HFunctor}
         -> {{io : stdio <: e}}
@@ -1548,6 +1592,21 @@ linkWritten outPath flags failed done = do
     printErr ("cannot write " ^ linkOf outPath)
     failed ("cannot write " ^ linkOf outPath)
 
+-- | what a C program is made to do: run a definition of the last module,
+-- | or show those its arguments name, of the last module, or, where some
+-- | are named, of these modules, each `MODULE.NAME`
+data Purpose = Runs String | Shows (List String)
+
+listedOf : (String -> String) -> Driver.Checked -> List (String, String)
+listedOf named c = List.map (\(o : Driver.Own) -> (named o.name, o.key)) (Driver.listedOwn c)
+
+shownDefinitions : List String -> List Driver.Checked -> Driver.Checked -> List (String, String)
+shownDefinitions [] cs c = listedOf (\n -> n) c
+shownDefinitions modules cs c =
+  List.concatMap
+    (\(m : Driver.Checked) -> listedOf (\n -> m.module ^ "." ^ n) m)
+    (List.keepIf (\(m : Driver.Checked) -> List.elem m.module modules) cs)
+
 compileLastC : {e : HFunctor}
              -> {{self : Identity.identity <: e}}
              -> {{io : stdio <: e}}
@@ -1556,13 +1615,13 @@ compileLastC : {e : HFunctor}
              -> BackIn
              -> List Driver.Source
              -> String
-             -> Maybe String
+             -> Purpose
              -> String
              -> (String -> Co e Unit)
              -> Co e Unit
              -> List Driver.Checked
              -> Co e Unit
-compileLastC bi sources file name outPath failed done cs = case Driver.lastChecked
+compileLastC bi sources file purpose outPath failed done cs = case Driver.lastChecked
     cs of
   Nothing -> do
     printErr "no files given"
@@ -1578,18 +1637,13 @@ compileLastC bi sources file name outPath failed done cs = case Driver.lastCheck
       Left why -> do
         printErr why
         failed why
-      Right rt -> case name of
-        Nothing ->
+      Right rt -> case purpose of
+        Shows modules ->
           compileJsOut
             outPath
             False
-            (EmitC.compileCheckC
-               rt.c
-               c.top.globals
-               (List.map
-                  (\(o : Driver.Own) -> MkPair o.name o.key)
-                  (Driver.listedOwn c)))
-        Just _ -> case Glue.gluesOf
+            (EmitC.compileCheckC rt.c c.top.globals (shownDefinitions modules cs c))
+        Runs name -> case Glue.gluesOf
             c.top.globals
             (providesLeafC found)
             (Driver.candidateLeaves c) of
@@ -1611,7 +1665,7 @@ compileLastC bi sources file name outPath failed done cs = case Driver.lastCheck
                   compileFoundC
                     bi
                     file
-                    name
+                    (Just name)
                     outPath
                     rt
                     failed
@@ -1628,12 +1682,12 @@ cLoadedOr : {e : HFunctor}
           -> Bool
           -> (String -> Co e Unit)
           -> Load.Loaded
-          -> Maybe String
+          -> Purpose
           -> String
           -> String
           -> Co e Unit
           -> Co e Unit
-cLoadedOr fuel failed l name outPath file done = do
+cLoadedOr fuel failed l purpose outPath file done = do
   badL <- printErrs "heff" l.errors 0
   store <- Store.open (Session.storeDir l.paths)
   cached <- Session.cachedAcc AsImported store l
@@ -1650,7 +1704,7 @@ cLoadedOr fuel failed l name outPath file done = do
       (backInOf fuel l cached)
       l.sources
       file
-      name
+      purpose
       outPath
       failed
       done
@@ -1664,12 +1718,13 @@ cLoaded : {e : HFunctor}
         -> {{rep : Report.report <: e}}
         -> Bool
         -> Load.Loaded
-        -> Maybe String
+        -> Purpose
         -> String
         -> String
         -> Co e Unit
         -> Co e Unit
-cLoaded fuel l name outPath file done = cLoadedOr fuel (\why -> exit 1) l name outPath file done
+cLoaded fuel l purpose outPath file done =
+  cLoadedOr fuel (\why -> exit 1) l purpose outPath file done
 
 cThen : {e : HFunctor}
       -> {{self : Identity.identity <: e}}
@@ -1678,14 +1733,14 @@ cThen : {e : HFunctor}
       -> {{disk : filesystem <: e}}
       -> {{rep : Report.report <: e}}
       -> Bool
-      -> Maybe String
+      -> Purpose
       -> String
       -> String
       -> Co e Unit
       -> Co e Unit
-cThen fuel name outPath file done = do
+cThen fuel purpose outPath file done = do
   l <- load file
-  cLoaded fuel l name outPath file done
+  cLoaded fuel l purpose outPath file done
 
 cCmd : {e : HFunctor}
      -> {{self : Identity.identity <: e}}
@@ -1694,14 +1749,14 @@ cCmd : {e : HFunctor}
      -> {{disk : filesystem <: e}}
      -> {{rep : Report.report <: e}}
      -> Bool
-     -> Maybe String
+     -> String
      -> String
      -> String
      -> Co e Unit
 cCmd fuel name outPath file =
   cThen
     fuel
-    name
+    (Runs name)
     outPath
     file
     (print
@@ -1720,9 +1775,18 @@ dumpCCmd : {e : HFunctor}
          -> {{disk : filesystem <: e}}
          -> {{rep : Report.report <: e}}
          -> String
-         -> String
+         -> List String
          -> Co e Unit
-dumpCCmd file outPath = cThen False Nothing outPath file (pure MkUnit)
+dumpCCmd outPath [] = do
+  printErr "no files given"
+  exit 1
+dumpCCmd outPath [file] = cThen False (Shows Nil) outPath file (pure MkUnit)
+dumpCCmd outPath (file :: more) = do
+  h <- hostNow
+  paths <- Load.pathsFor h file
+  let modules = List.map (Load.moduleOf paths) (file :: more)
+  l <- loadImporting paths modules
+  cLoaded False l (Shows modules) outPath file (pure MkUnit)
 
 notRunSaid : Ended -> String
 notRunSaid (NotRun err) = show err ^ "\n"
@@ -2003,7 +2067,7 @@ runCmd file fuel progArgs = do
   cLoaded
       fuel
       l
-      (Just "main")
+      (Runs "main")
       (runDir l.paths file ^ "/")
       file
       (ended
@@ -2038,7 +2102,7 @@ buildApp st t bp x a next =
     c <- Progress.start p "compiling to C" 0
     cThen
         a.fuel
-        (Just a.run)
+        (Runs a.run)
         (partsDir st t x ^ "/")
         (appFile st t x "main.hf")
         (ended c (zigCc st t p x a (ended p next)))
@@ -2565,7 +2629,7 @@ compileThere o = do
       if o.backend == "page"
       then appCmd o.fuel (Just (fromMaybe "main" o.name)) o.outPath o.file
       else if o.backend == "esm" then compileJsCmd o.file o.outPath
-      else cCmd o.fuel (Just (fromMaybe "main" o.name)) o.outPath o.file
+      else cCmd o.fuel (fromMaybe "main" o.name) o.outPath o.file
 
 compileTo : {e : HFunctor}
           -> {{self : Identity.identity <: e}}
