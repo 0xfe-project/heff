@@ -2498,8 +2498,9 @@ static inline int heff_exact(V f, int n, V *a) {
 // A definition that is no function is computed when it is first asked
 // for, and kept (the emitter's `valDef`): its value
 // `g_X_val`, its state `g_X_st` (`HEFF_ONCE`), asked for by `g_X_get`,
-// which has it at once where it is computed (`HEFF_DONE`), and otherwise
-// asks `heff_global` to compute it by `g_X_init`.  One thread: the state
+// which has it at once where it is computed (`HEFF_DONE`; so has a use of
+// it, `HEFF_GLOBAL`, not calling), and otherwise asks `heff_global` to
+// compute it by `g_X_init`.  One thread: the state
 // 0, then 1 while it is computed -- asked for again then, it is defined
 // by itself -- then 2.  Threads (`HEFF_THREADS`): computed once, by the
 // first thread to ask, the others asking meanwhile waiting for it, and
@@ -2511,6 +2512,7 @@ static inline int heff_exact(V f, int n, V *a) {
 // computing one waits only for one before it, never for one waiting for
 // it.)  An abandon caught (`heff_try`) where values were being computed
 // leaves them to be computed again.
+#define HEFF_GLOBAL(g) (HEFF_DONE(g##_st) ? g##_val : g##_get())
 #ifdef HEFF_THREADS
 #define HEFF_ONCE uintptr_t
 #define HEFF_DONE(st) HEFF_LIKELY(__atomic_load_n(&(st), __ATOMIC_ACQUIRE) == 2)
