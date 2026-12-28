@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef HEFF_COMPILER_IDENTITY
 static FILE *heff_identity_executable(void) {
   char path[4096];
 #if defined(_WIN32)
@@ -55,9 +54,6 @@ static V heff_identity(void) {
   snprintf(text, sizeof text, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
   return heff_str_text(text);
 }
-#else
-static V heff_identity(void) { return heff_str_text(HEFF_COMPILER_IDENTITY); }
-#endif
 
 static V heff_provider_identity(V p, V k) {
   switch (heff_tag_of(p)) {
