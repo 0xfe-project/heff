@@ -134,7 +134,11 @@ test` checks the fixpoint after them, as `make test-fixpoint` does.
 The backends' tests are `heff test test/backends.hf`, a subtest a
 program and a backend (`--run backends/programs/dollar.hf/c`,
 `--run 'backends/c/boc, values shared'`); `HEFF_GEN="N SEED"`
-generates other programs.  `make sanitize` (`HEFF_SANITIZE=1 heff test
+generates other programs.  The C of `test/programs` and of the
+generated programs is built some fifteen programs at once, and the
+servers' in parts they have in common, kept in `.heff/test/backends/`
+until heff, `lib/` or zig changes; so one of these run alone builds
+those it is put with too, some ten seconds, the first time.  `make sanitize` (`HEFF_SANITIZE=1 heff test
 test/backends.hf`) builds the backends' C programs under
 AddressSanitizer, and `make tsan` (`HEFF_TSAN=1`) runs the tests of
 boc's threads under ThreadSanitizer too (see
