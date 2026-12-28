@@ -14,6 +14,8 @@
 
 - A heff installed by `heff install` keeps its cache: it checked and compiled the whole project again at every build. A 48-module project with nothing changed builds in 1.4 s, from 16 s.
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
+- E0310 says what was found where a type is wanted: `f : File -> Int`, with `import std.file as File` alone, is told that `File` is a module and that no type `File` is in scope.
+- A `let` that binds a pattern to an `if` or a `case` and gives its type compiles, as does a `case` on one: `let (x, y) : (Int, Int) = if b then (0, 1) else (1, 0)` passed `heff check` alone.
 
 ## 0.8.4
 
