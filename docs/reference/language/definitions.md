@@ -100,8 +100,7 @@ whether or not `main` reaches the function.
 - The function is checked as it is compiled on its own: a generic one for
   every type, so what drops or copies an element, or calls a function it
   is given, is not in place, though a call of it at `Int` may be.
-- A definition that is compiled to a value and not a function is refused,
-  as is, for now, any function of a `mutual` block.
+- A definition that is compiled to a value and not a function is refused.
 - It is checked once the file and what it imports have no other error.
 
 `heff explain --in-place FILE` says it of every function, marked or not.
