@@ -10,7 +10,8 @@
 -- (`form`); a header by its name (`header`); a cookie by its name
 -- (`cookie`).  It answers with text (`plain`), with `json`, with `html`,
 -- by a `redirect`, and a method a path has not with `notAllowed`, its
--- `Allow` the methods it has; `setCookie` adds a cookie to a response;
+-- `Allow` the methods it has; `setCookie` adds a cookie to a response, and
+-- `clearCookie` lets one go;
 -- `compressed` answers in gzip a request that takes it.
 --
 -- ```haskell
@@ -46,8 +47,10 @@ module std.http.handler
   , cookies
   , cookie
   , Cookie
+  , SameSite(..)
   , cookieOf
   , setCookie
+  , clearCookie
   , httpDate
   , acceptsGzip
   , compressible
@@ -66,6 +69,7 @@ import std.localdate as LocalDate
 import std.net as Net
 import std.url as URL
 import string as String
+import uint8 as UInt8
 
 -- | A request, as a server is sent it: its method (`GET`), its target as
 -- | the request line says it (`/items?id=3`), its version (`HTTP/1.1`),
@@ -348,13 +352,25 @@ httpDate t =
 -- Cookies
 --------------------------------------------------------------------------------
 
+-- (each `%XX` of a cookie's value the byte it is, a `%` before anything
+-- else kept)
+decoded : String -> String
+decoded v = case String.split "%" v of
+  [] -> ""
+  before :: rest -> before ^ String.join "" (List.map afterPercent rest)
+  where
+  afterPercent : String -> String
+  afterPercent t = case URL.unescape ("%" ^ String.slice 0 2 t) of
+    Just byte -> byte ^ String.slice 2 (String.length t) t
+    Nothing -> "%" ^ t
+
 -- (a cookie pair of a `Cookie` header, `name=value`, a value's quotes
--- taken off; none where there is no `=`)
+-- taken off and its escapes read; none where there is no `=`)
 pairOf : String -> List (String, String)
 pairOf t = case String.indexOf "=" 0 t of
   Just i ->
     [ ( String.trim (String.slice 0 i t)
-      , unquoted (String.trim (String.slice (i + 1) (String.length t) t))
+      , decoded (unquoted (String.trim (String.slice (i + 1) (String.length t) t)))
       )
     ]
   Nothing -> []
@@ -368,9 +384,12 @@ pairOf t = case String.indexOf "=" 0 t of
     else v
 
 -- | The request's cookies, a name and a value each, in the order sent:
--- | its `Cookie` headers', as they are, nothing decoded.
+-- | its `Cookie` headers', each `%XX` of a value read as the byte it is,
+-- | as `setCookie` writes it, and any other `%` kept.
 -- | >>> cookies { asking "/" | headers = [("Cookie", "sid=abc; theme=\"dark\""), ("cookie", "n=1")] }
 -- | [MkPair "sid" "abc", MkPair "theme" "dark", MkPair "n" "1"]
+-- | >>> cookies { asking "/" | headers = [("Cookie", "a=x%3B%20y%25; b=100%; c=%zz%4%41")] }
+-- | [MkPair "a" "x; y%", MkPair "b" "100%", MkPair "c" "%zz%4A"]
 -- | >>> cookies (asking "/")
 -- | []
 cookies : Request -> List (String, String)
@@ -386,13 +405,17 @@ cookies r =
 cookie : String -> Request -> Maybe String
 cookie name r = cookies r |> List.lookup name
 
+-- | To which requests from other sites a cookie is sent: to none
+-- | (`Strict`); to a link followed and no other (`Lax`); to all (`None`);
+-- | or as the browser will, nothing said (`Unsaid`).
+data SameSite = Strict | Lax | None | Unsaid
+
 -- | A cookie to set: its name and value, the path and the domain it is
--- | sent back to, how many seconds it is kept (`Nothing`, until the
--- | browser is closed; 0 or less, let go of at once), whether it is sent
--- | over HTTPS alone (`secure`), kept from the page's scripts
--- | (`httpOnly`), and to which requests from other sites it is sent
--- | (`sameSite`: `"Strict"`, `"Lax"` or `"None"`; `""`, as the browser
--- | will).
+-- | sent back to (`""`, not said), how many seconds it is kept
+-- | (`Nothing`, until the browser is closed; 0 or less, let go of at
+-- | once), whether it is sent over HTTPS alone (`secure`), kept from the
+-- | page's scripts (`httpOnly`), and to which requests from other sites
+-- | it is sent (`sameSite`).
 type Cookie =
   { name : String
   , value : String
@@ -401,7 +424,7 @@ type Cookie =
   , maxAge : Maybe Int
   , secure : Bool
   , httpOnly : Bool
-  , sameSite : String
+  , sameSite : SameSite
   }
 
 -- | A cookie of this name and value, for every path of the site, kept
@@ -417,28 +440,98 @@ cookieOf name value =
   , maxAge = Nothing
   , secure = False
   , httpOnly = True
-  , sameSite = "Lax"
+  , sameSite = Lax
   }
+
+-- (a cookie's value as it is written: each byte that is not RFC 6265's
+-- cookie-octet, and `%`, as `%XX`)
+encoded : String -> String
+encoded v = String.foldBytes (\acc c -> acc ^ octet c) "" v
+  where
+  octet : Int -> String
+  octet c =
+    let byte = String.fromByte (UInt8.fromInt c) in
+    if c <= 32 || c >= 127 || String.contains byte "\",;\\%"
+    then URL.escapePath byte
+    else byte
+
+-- (whether a path or a domain can be an attribute's value: ASCII, no
+-- control byte and no `;`)
+attributeFits : String -> Bool
+attributeFits s = String.foldBytes (\ok c -> ok && c >= 32 && c < 127 && c /= 59) True s
+
+-- (whether a cookie goes over HTTPS alone, as it says or as a browser
+-- asks of its `SameSite=None`)
+securely : SameSite -> Bool -> Bool
+securely None _ = True
+securely _ secure = secure
+
+-- (a cookie with what a browser asks of it, or drops it)
+asBrowsersAsk : Cookie -> Cookie
+asBrowsersAsk c =
+  let name = String.toLower c.name in
+  if String.startsWith "__host-" name
+  then { c | secure = True, path = "/", domain = "" }
+  else { c | secure = String.startsWith "__secure-" name || securely c.sameSite c.secure }
+
+sameSiteText : SameSite -> String
+sameSiteText Strict = "; SameSite=Strict"
+sameSiteText Lax = "; SameSite=Lax"
+sameSiteText None = "; SameSite=None"
+sameSiteText Unsaid = ""
 
 -- (a cookie as a `Set-Cookie` header's value)
 cookieText : Cookie -> String
 cookieText c =
   c.name
   ^ "="
-  ^ c.value
+  ^ encoded c.value
   ^ (if c.path == "" then "" else "; Path=" ^ c.path)
   ^ (if c.domain == "" then "" else "; Domain=" ^ c.domain)
   ^ maybe "" (\n -> "; Max-Age=" ^ debug n) c.maxAge
   ^ (if c.secure then "; Secure" else "")
   ^ (if c.httpOnly then "; HttpOnly" else "")
-  ^ (if c.sameSite == "" then "" else "; SameSite=" ^ c.sameSite)
+  ^ sameSiteText c.sameSite
+
+-- (a cookie's header; one with no name, which no server writes, where
+-- the cookie's name, path or domain is not one)
+cookieHeader : Cookie -> (String, String)
+cookieHeader c =
+  if HTTP.isToken c.name && attributeFits c.path && attributeFits c.domain
+  then ("Set-Cookie", cookieText c)
+  else ("", "")
 
 -- | The response, and a cookie it sets: a `Set-Cookie` header after its
--- | others.
+-- | others.  Its value is any string, `cookie` reading it back: a byte a
+-- | cookie cannot have, and `%`, is written `%XX`.
 -- | >>> (plain 200 "ok" |> setCookie { cookieOf "sid" "abc" | maxAge = Just 60, secure = True }).headers
 -- | [MkPair "Content-Type" "text/plain; charset=utf-8", MkPair "Set-Cookie" "sid=abc; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax"]
+-- | >>> List.map snd (setCookie (cookieOf "theme" "dark; Domain=é, 5%") { status = 200, headers = [], body = Bytes.empty }).headers
+-- | ["theme=dark%3B%20Domain=%C3%A9%2C%205%25; Path=/; HttpOnly; SameSite=Lax"]
+-- |
+-- | What a browser asks of a cookie, or drops it, is written whether it
+-- | is said or not: `Secure` where `sameSite` is `None` or the name
+-- | starts with `__Secure-` or `__Host-`, and for `__Host-` the path `/`
+-- | and no domain.
+-- | >>> List.map (\c -> cookieText (asBrowsersAsk c)) [{ cookieOf "a" "1" | sameSite = None }, { cookieOf "__Secure-a" "1" | sameSite = Unsaid }, { cookieOf "__Host-a" "1" | path = "/x", domain = "example.com" }]
+-- | ["a=1; Path=/; Secure; HttpOnly; SameSite=None", "__Secure-a=1; Path=/; Secure; HttpOnly", "__Host-a=1; Path=/; Secure; HttpOnly; SameSite=Lax"]
+-- |
+-- | A name that is not a token, or a path or a domain with a `;`, a
+-- | control byte or a byte not ASCII's, is a mistake of the program's:
+-- | the response is then one that cannot be written, and the server
+-- | answers `500`.
+-- | >>> List.map (\c -> fst (cookieHeader c)) [cookieOf "a b" "1", cookieOf "" "1", { cookieOf "a" "1" | path = "/; Secure" }, { cookieOf "a" "1" | domain = "x\n" }, cookieOf "a" "1"]
+-- | ["", "", "", "", "Set-Cookie"]
 setCookie : Cookie -> Response -> Response
-setCookie c res = { res | headers = res.headers ++ [("Set-Cookie", cookieText c)] }
+setCookie c res = { res | headers = res.headers ++ [cookieHeader (asBrowsersAsk c)] }
+
+-- | The response, and a cookie the browser is to let go of: given the
+-- | cookie as it was set, as a browser keeps apart those of one name and
+-- | another path or domain.  Its value is not sent.
+-- | >>> List.map snd (clearCookie { cookieOf "sid" "abc" | path = "/app", maxAge = Just 60 } { status = 200, headers = [], body = Bytes.empty }).headers
+-- | ["sid=; Path=/app; Max-Age=0; HttpOnly; SameSite=Lax"]
+clearCookie : Cookie -> Response -> Response
+clearCookie c res = setCookie { c | value = "", maxAge = Just 0 } res
 
 -- | Whether a request takes a body in gzip: its `Accept-Encoding` names
 -- | `gzip` (or `x-gzip`), or `*` where it does not, with a weight not 0.
