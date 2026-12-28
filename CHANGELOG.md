@@ -31,6 +31,7 @@
 - A program made by `heff dump-c` says again why a top-level value abandoned when it is asked for again, once that it was defined by itself.
 - A record taken apart and built again, once or many times in a row, is asked once whether it is held elsewhere, and its fields stored once: a simulation of particles takes a third fewer cycles.
 - A match on a value wanted after it counts none of the fields it takes out: an LRU cache, its hash table looked up in a loop, takes a tenth fewer instructions.
+- E0200 on a `let` says that the type wanted is of the whole `let`, and how to give it: it said to give one where it is bound.
 
 ## 0.8.4
 
