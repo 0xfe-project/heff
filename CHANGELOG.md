@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Library
+
+- std.http.router: a path's type says what it captures, so `get`, `post` and the others take any number of captures, and `get1`, `get2`, `routeWith` and the rest are gone. `Router.get2 ("sum" / Router.int / Router.int) Sum` is `Router.get (Router.path "sum" // Router.int // Router.int) Sum`, with `import std.http.router as Router using ((//))`; a value that does not take the captures is a type error, once a `Conflict`.
+
 ### Compiler and tools
 
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
