@@ -15,6 +15,7 @@
 - A heff installed by `heff install` keeps its cache: it checked and compiled the whole project again at every build. A 48-module project with nothing changed builds in 1.4 s, from 16 s.
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
 - A top-level value read in a loop is not counted at each read, and an index into it tested in range not tested again: SHA-256 and base64, by their tables, take two thirds of the cycles.
+- `Array.modify` and `Unsafe.modify` give `f` the element itself where nothing else holds the array: an array of records modified in a loop copies none, and takes 30% fewer cycles.
 
 ## 0.8.4
 

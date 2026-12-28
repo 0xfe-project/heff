@@ -1,0 +1,282 @@
+-- Elements taken: `modify i f xs` is `arraySet xs i (f (arrayIndex xs i))`,
+-- its element read while the array holds it, so counted twice and never
+-- written in place by `f`.  Where what is read is replaced on every path
+-- before anything else is done with the array, it is taken out of an
+-- array held only here (`arrayTake`), a word left in its place: held once,
+-- it is `f`'s to build in.  An array held elsewhere too, by a closure
+-- that is given it as by any other, is read as it was.
+--
+-- What is asked of the references counted: after the read, the array is
+-- mentioned first where it is given up, to a `set` at the same index or
+-- dropped.  A path ending with neither never gives back what it holds.
+-- An element an arithmetic primitive or a number's variable is given is
+-- a number, better read than moved.
+
+module heff.compile.taken
+
+import heff.compile.bounds as Bounds
+import heff.compile.owned as Owned
+import heff.elab.primitive
+import heff.compile.refcount as RefCount
+import heff.compile.repr as Repr
+import heff.compile.tested as Tested
+
+-- | what a path does of the array first: replaces the element (or drops
+-- | the array), does something else with it, nothing, or ends without it
+data Fate = Replaced | Used | Unmet | Ended
+
+type Read = { array : String, index : Tested.Index }
+
+lentArg : String -> RefCount.Operand -> Bool
+lentArg a (LentVar x _) = x == a
+lentArg a e = False
+
+namesHere : String -> RefCount.Value -> Bool
+namesHere a (RLocal x) = x == a
+namesHere a (RDup x) = x == a
+namesHere a (RTakeField x _) = x == a
+namesHere a (RRecIn x _ _ _ _ _ _ _) = x == a
+namesHere a (RCall _ _ _ args) = List.any (lentArg a) args
+namesHere a e = False
+
+-- | how many times a value names the array (not in a lambda's body, which
+-- | names what the closure holds)
+times : String -> RefCount.Value -> Int
+times a e = (if namesHere a e then 1 else 0) + List.sum (List.map (times a) (Owned.kids e))
+
+timesInTest : String -> RefCount.Test -> Int
+timesInTest a c = List.sum (List.map (times a) (Owned.condKids c))
+
+indexOf : RefCount.Value -> Maybe Tested.Index
+indexOf (RLocal x) = Just (AtVar x)
+indexOf (RDup x) = Just (AtVar x)
+indexOf e = Tested.readIndex e
+
+isIndex : Tested.Index -> RefCount.Value -> Bool
+isIndex i e = maybe False (Tested.sameIndex i) (indexOf e)
+
+isSet : Prim -> Bool
+isSet ArraySet = True
+isSet ArraySetOwned = True
+isSet ArraySetOwnedIn = True
+isSet p = False
+
+bothFates : Fate -> Fate -> Fate
+bothFates Used g = Used
+bothFates f Used = Used
+bothFates Ended g = g
+bothFates f Ended = f
+bothFates Replaced Replaced = Replaced
+bothFates Unmet Unmet = Unmet
+bothFates f g = Used
+
+allFates : List Fate -> Fate
+allFates fs = List.foldl bothFates Ended fs
+
+thenFate : Fate -> Fate -> Fate
+thenFate Unmet g = g
+thenFate f g = f
+
+setsAt : Read -> RefCount.Value -> Bool
+setsAt r (RPrim p [RLocal x, i, v]) =
+  isSet p && x == r.array && isIndex r.index i && times r.array v == 0
+setsAt r e = False
+
+-- | the operands of one step, each computed before it: one at most names
+-- | the array
+mutual
+  valueFate : Read -> RefCount.Value -> Fate
+  valueFate r e =
+    if setsAt r e then Replaced
+    else if namesHere r.array e then Used
+    else insideFate r e
+
+  insideFate : Read -> RefCount.Value -> Fate
+  insideFate r (RBool c) = testFate r c
+  insideFate r e = valuesFate r (Owned.kids e)
+
+  valuesFate : Read -> List RefCount.Value -> Fate
+  valuesFate r [] = Unmet
+  valuesFate r (e :: es) =
+    if List.sum (List.map (times r.array) es) == 0 then valueFate r e
+    else if times r.array e == 0 then valuesFate r es
+    else Used
+
+  testFate : Read -> RefCount.Test -> Fate
+  testFate r c = if timesInTest r.array c == 0 then Unmet else Used
+
+endFate : Fate -> Fate
+endFate Unmet = Ended
+endFate f = f
+
+bindFate : Read -> String -> RefCount.Value -> Fate
+bindFate r x e =
+  if x == r.array || Tested.isVarIndex x r.index then Used
+  else valueFate r e
+
+dropFate : Read -> RefCount.Drop -> Fate
+dropFate r (MkDrop x _) = if x == r.array then Replaced else Unmet
+
+statementFate : (Read -> List RefCount.Statement -> Fate)
+              -> Read
+              -> RefCount.Statement
+              -> Fate
+statementFate fate r (CDrop d) = dropFate r d
+statementFate fate r (CLet x e) = bindFate r x e
+statementFate fate r (CSet x e) = bindFate r x e
+statementFate fate r (CIf c a b) = thenFate (testFate r c) (bothFates (fate r a) (fate r b))
+statementFate fate r (CSwitch e arms _) =
+  if times r.array e == 0
+  then allFates (List.map (\arm -> fate r (RefCount.caseArmBody arm)) arms)
+  else Used
+statementFate fate r (CReturn e) = endFate (valueFate r e)
+statementFate fate r (CInPlace f es) = endFate (valuesFate r (f :: es))
+statementFate fate r (CRoomed f es) = endFate (valuesFate r (f :: es))
+statementFate fate r (CTail f es) = endFate (valuesFate r (f :: es))
+statementFate fate r (CLoop _ es) = endFate (valuesFate r es)
+statementFate fate r (CLoopTo _ _ es) = endFate (valuesFate r es)
+statementFate fate r (CJump _ _ es) = endFate (valuesFate r es)
+statementFate fate r (CLabel _) = Used
+statementFate fate r s = Unmet
+
+fateOf : Read -> List RefCount.Statement -> Fate
+fateOf r [] = Unmet
+fateOf r (s :: rest) = thenFate (statementFate fateOf r s) (fateOf r rest)
+
+isReplaced : Fate -> Bool
+isReplaced Replaced = True
+isReplaced f = False
+
+isRead : Prim -> Bool
+isRead ArrayIndex = True
+isRead ArrayIndexIn = True
+isRead p = False
+
+readHere : RefCount.Value -> Maybe Read
+readHere (RPrim p [RDup a, i]) =
+  if isRead p then maybe Nothing (\k -> Just { array = a, index = k }) (indexOf i)
+  else Nothing
+readHere e = Nothing
+
+ofNumbers : RefCount.Value -> Bool
+ofNumbers (RUnbox _ _) = True
+ofNumbers (RPeek _ _) = True
+ofNumbers (RPrim p _) = RefCount.intPrim p
+ofNumbers (RBool _) = True
+ofNumbers (RLam _ _ _ _) = False
+ofNumbers e = False
+
+-- | the reads a value does each time it is computed, their elements not
+-- | known to be numbers
+readsIn : RefCount.Value -> List Read
+readsIn e =
+  if ofNumbers e then Nil
+  else maybe (List.concatMap readsIn (Owned.kids e)) (\r -> [r]) (readHere e)
+
+sameRead : Read -> Maybe Read -> Bool
+sameRead r (Just q) = r.array == q.array && Tested.sameIndex r.index q.index
+sameRead r Nothing = False
+
+takeHere : Read -> RefCount.Value -> RefCount.Value
+takeHere r (RPrim p es) =
+  if sameRead r (readHere (RPrim p es)) then RPrim ArrayTake es else RPrim p es
+takeHere r e = e
+
+-- | the reads of a value taken, where the array it names once is what
+-- | `gone` says of it after
+takenWhere : (Read -> Bool) -> RefCount.Value -> RefCount.Value
+takenWhere gone e =
+  List.foldl
+    (\acc r ->
+       if times r.array e == 1 && gone r then Bounds.mapExp (takeHere r) acc
+       else acc)
+    e
+    (readsIn e)
+
+-- | a `set`, what it is given made of the element there taken
+takenInSet : RefCount.Value -> RefCount.Value
+takenInSet (RPrim p [RLocal a, i, v]) =
+  if isSet p
+  then RPrim p [RLocal a, i, takenWhere (\r -> r.array == a && isIndex r.index i) v]
+  else RPrim p [RLocal a, i, v]
+takenInSet e = e
+
+isNumberOf : String -> RefCount.Value -> Bool
+isNumberOf x (RUnbox _ e) = Bounds.varOf e == Just x
+isNumberOf x (RPeek _ e) = Bounds.varOf e == Just x
+isNumberOf x (RPrim p es) = RefCount.intPrim p && List.any (\e -> Bounds.varOf e == Just x) es
+isNumberOf x e = False
+
+numberIn : String -> RefCount.Value -> Bool
+numberIn x e = isNumberOf x e || List.any (numberIn x) (Owned.kids e)
+
+numberInTest : String -> RefCount.Test -> Bool
+numberInTest x (CondRel p es) = numberIn x (RPrim p es)
+numberInTest x (CondNot c) = numberInTest x c
+numberInTest x (CondIf a b c) = numberInTest x a || numberInTest x b || numberInTest x c
+numberInTest x (CondLet _ e c _) = numberIn x e || numberInTest x c
+numberInTest x c = List.any (numberIn x) (Owned.condKids c)
+
+statementNumbers : (String -> List RefCount.Statement -> Bool)
+                 -> String
+                 -> RefCount.Statement
+                 -> Bool
+statementNumbers numbers x (CLet _ e) = numberIn x e
+statementNumbers numbers x (CSet _ e) = numberIn x e
+statementNumbers numbers x (CReturn e) = numberIn x e
+statementNumbers numbers x (CIf c a b) = numberInTest x c || numbers x a || numbers x b
+statementNumbers numbers x (CSwitch _ arms _) =
+  List.any (\arm -> numbers x (RefCount.caseArmBody arm)) arms
+statementNumbers numbers x (CLoop _ es) = List.any (numberIn x) es
+statementNumbers numbers x (CLoopTo _ _ es) = List.any (numberIn x) es
+statementNumbers numbers x (CJump _ _ es) = List.any (numberIn x) es
+statementNumbers numbers x s = False
+
+-- | whether a variable is used as an `Int`, or another number
+numbers : String -> List RefCount.Statement -> Bool
+numbers x ss = List.any (statementNumbers numbers x) ss
+
+isJust : Maybe Read -> Bool
+isJust (Just _) = True
+isJust Nothing = False
+
+takenBefore : String
+            -> RefCount.Value
+            -> List RefCount.Statement
+            -> RefCount.Value
+takenBefore x e rest =
+  if isJust (readHere e) && numbers x rest then e
+  else takenWhere (\r -> isReplaced (fateOf r rest)) e
+
+mutual
+  takenIn : RefCount.Value -> RefCount.Value
+  takenIn e = Bounds.mapExp takenAt e
+
+  takenAt : RefCount.Value -> RefCount.Value
+  takenAt (RLam xs fv held (MkCode body)) = RLam xs fv held (MkCode (takenStmts body))
+  takenAt e = takenInSet e
+
+  takenStatement : RefCount.Statement -> RefCount.Statement
+  takenStatement (CLet x e) = CLet x (takenIn e)
+  takenStatement (CSet x e) = CSet x (takenIn e)
+  takenStatement (CReturn e) = CReturn (takenIn e)
+  takenStatement (CIf c a b) = CIf (Owned.mapCond takenIn c) (takenStmts a) (takenStmts b)
+  takenStatement (CSwitch e arms r) =
+    CSwitch (takenIn e) (List.map (Bounds.fixArm takenStmts) arms) r
+  takenStatement (CInPlace f es) = CInPlace (takenIn f) (List.map takenIn es)
+  takenStatement (CRoomed f es) = CRoomed (takenIn f) (List.map takenIn es)
+  takenStatement (CTail f es) = CTail (takenIn f) (List.map takenIn es)
+  takenStatement (CLoop ps es) = CLoop ps (List.map takenIn es)
+  takenStatement (CLoopTo l ps es) = CLoopTo l ps (List.map takenIn es)
+  takenStatement (CJump g w es) = CJump g w (List.map takenIn es)
+  takenStatement s = s
+
+  takenStmts : List RefCount.Statement -> List RefCount.Statement
+  takenStmts [] = Nil
+  takenStmts (CLet x e :: rest) = CLet x (takenBefore x (takenIn e) rest) :: takenStmts rest
+  takenStmts (s :: rest) = takenStatement s :: takenStmts rest
+
+-- | a definition of the C backend's, the elements it replaces taken
+takenDef : RefCount.Def -> RefCount.Def
+takenDef (DFun f) = DFun { f | entry = takenStmts f.entry, body = takenStmts f.body }
+takenDef (DVal k ss rs) = DVal k (takenStmts ss) rs

@@ -5463,6 +5463,21 @@ HEFF_FAST V heff_arrayIndex_lent(V a, V i, int give) {
 }
 HEFF_FN V heff_arrayIndex(V a, V i) { return heff_arrayIndex_lent(a, i, 3); }
 
+// (... to be replaced, nothing else asked of the array before
+// (heff.compile.taken): taken out of an array held only here, a word left
+// in its place, so that it is held once)
+HEFF_FAST V heff_arrayTake_lent(V a, V i, int give) {
+  Arr *r = (Arr *)a;
+  if (HEFF_LIKELY(heff_arr_in(r, i) && heff_arr_mine(r, HEFF_ARR_V))) {
+    V x = r->a[INT_OF(i)];
+    r->a[INT_OF(i)] = MK_INT(0);
+    HEFF_GIVEN(give, 0, a);
+    return x;
+  }
+  return heff_arrayIndex_lent(a, i, give);
+}
+HEFF_FN V heff_arrayTake(V a, V i) { return heff_arrayTake_lent(a, i, 3); }
+
 // (... not counted, of an array of `V`s -- an `Int`'s never flat: the
 // element lent where the array is, which holds it)
 HEFF_FAST V heff_arrayPeek(V a, V i) {
