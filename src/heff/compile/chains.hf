@@ -1,0 +1,226 @@
+-- Chains of an `Int`'s operations: `let d = x - 503 * y + 37 in (if d < 0
+-- then 0 - d else d) % 1009` tests at each of six whether what it is given
+-- is a word, and whether what it gives is.  Bindings one after another,
+-- each computed only of such operations, the last alone wanted after them,
+-- are computed in one place, of a few variables: where those are small
+-- (`intsSmall`, tested once), each operation is one on words
+-- (heff.compile.ranges), and else each is as it was.
+--
+-- The test costs about what two operations' do, and what it chooses is
+-- there twice, so a chain is taken only where it is of one variable and at
+-- least three operations, or of two and at least five, those on words
+-- already not counted.
+
+module heff.compile.chains
+
+import heff.compile.ir as IR
+import heff.elab.primitive
+
+-- | bindings as one, of the name `result`: what it is, the variables an
+-- | operation is done on, and what follows
+type Chain =
+  { result : String
+  , value : IR.Expr
+  , operands : List String
+  , rest : IR.Expr
+  }
+
+isOperation : Prim -> Bool
+isOperation IntAdd = True
+isOperation IntSub = True
+isOperation IntMul = True
+isOperation IntDiv = True
+isOperation IntMod = True
+isOperation p = False
+
+isTest : Prim -> Bool
+isTest IntEq = True
+isTest IntLt = True
+isTest IntLe = True
+isTest p = False
+
+-- | what a chain does: how many operations, on which names
+type Work = { count : Int, names : List String }
+
+nothing : Work
+nothing = { count = 0, names = Nil }
+
+both : Maybe Work -> Maybe Work -> Maybe Work
+both (Just v) (Just w) = Just { count = v.count + w.count, names = v.names ++ w.names }
+both v w = Nothing
+
+counted : Maybe Work -> Maybe Work
+counted (Just w) = Just { w | count = w.count + 1 }
+counted Nothing = Nothing
+
+operand : (IR.Expr -> Maybe Work) -> IR.Expr -> Maybe Work
+operand work (EVar x) = Just { count = 0, names = [x] }
+operand work e = work e
+
+operation : (IR.Expr -> Maybe Work) -> Bool -> IR.Expr -> IR.Expr -> Maybe Work
+operation work True a b = counted (both (operand work a) (operand work b))
+operation work False a b = Nothing
+
+testWork : (IR.Expr -> Maybe Work) -> IR.Cond -> Maybe Work
+testWork work (CRel p a b) = operation work (isTest p) a b
+testWork work (CNot c) = testWork work c
+testWork work (CIf a b c) = both (testWork work a) (both (testWork work b) (testWork work c))
+testWork work CTrue = Just nothing
+testWork work CFalse = Just nothing
+testWork work c = Nothing
+
+without : String -> Maybe Work -> Maybe Work
+without x (Just w) = Just { w | names = List.keepIf (\y -> x /= y) w.names }
+without x Nothing = Nothing
+
+armsWork : (IR.Expr -> Maybe Work) -> Maybe (IR.Expr, IR.Expr) -> Maybe Work
+armsWork work (Just (t, f)) = both (work t) (work f)
+armsWork work Nothing = Nothing
+
+-- | what an expression does, if it is of an `Int`'s operations alone
+workOf : IR.Expr -> Maybe Work
+workOf (EVar _) = Just nothing
+workOf (EInt _) = Just nothing
+workOf (EGlobal _) = Just nothing
+workOf (EPrimCall p [a, b]) = operation workOf (isOperation p) a b
+workOf (EMatch s arms) =
+  both
+    (testWork workOf (IR.condOf s))
+    (armsWork workOf (IR.boolArms arms))
+workOf (ELet x a b) = both (workOf a) (without x (workOf b))
+workOf e = Nothing
+
+isWork : Maybe Work -> Bool
+isWork (Just _) = True
+isWork Nothing = False
+
+type Binding = { name : String, value : IR.Expr }
+
+-- | the bindings of a chain from here, `n` at most, the last first, and
+-- | what follows
+bindings : Int -> List Binding -> IR.Expr -> (List Binding, IR.Expr)
+bindings n acc (ELet x a b) =
+  if n > 0 && isWork (workOf a)
+  then bindings (n - 1) ({ name = x, value = a } :: acc) b
+  else (acc, ELet x a b)
+bindings n acc e = (acc, e)
+
+wanted : IR.Expr -> Binding -> Bool
+wanted rest b = (IR.occurrences b.name rest).count > 0
+
+-- | an operation on `x` and a literal among what is computed at once
+operationOn : String -> IR.Expr -> Maybe IR.Expr
+operationOn x (EPrimCall p [EVar y, EInt n]) =
+  if x == y && isOperation p && n > 0 then Just (EPrimCall p [EVar y, EInt n])
+  else Nothing
+operationOn x (EPrimCall _ es) = List.head (List.mapMaybe (operationOn x) es)
+operationOn x (ECall _ es) = List.head (List.mapMaybe (operationOn x) es)
+operationOn x (ETag _ es _) = List.head (List.mapMaybe (operationOn x) es)
+operationOn x (ELet _ a _) = operationOn x a
+operationOn x e = Nothing
+
+isOperationOn : String -> Prim -> Int -> IR.Expr -> Bool
+isOperationOn x p n (EPrimCall q [EVar y, EInt m]) = x == y && m == n && primName p == primName q
+isOperationOn x p n e = False
+
+-- | each of that operation on `x` as `by`
+replaced : String -> Prim -> Int -> IR.Expr -> IR.Expr -> IR.Expr
+replaced x p n by e =
+  if isOperationOn x p n e then by
+  else IR.mapParts (\_ part -> replaced x p n by part) e
+
+inOrder : List Binding -> IR.Expr -> IR.Expr
+inOrder bs e = List.foldl (\acc (b : Binding) -> ELet b.name b.value acc) e bs
+
+chainOf : String -> IR.Expr -> IR.Expr -> Chain
+chainOf x value rest = { result = x, value = value, operands = Nil, rest = rest }
+
+-- | a chain of the result `x`, the one operation done on it after it done
+-- | in it, where nothing else is
+withOperation : List Binding -> String -> IR.Expr -> Maybe IR.Expr -> Chain
+withOperation bs x rest (Just (EPrimCall p [EVar y, EInt n])) =
+  if (IR.occurrences x (replaced x p n (EInt 0) rest)).count == 0
+  then chainOf
+      x
+      (inOrder bs (EPrimCall p [EVar x, EInt n]))
+      (replaced x p n (EVar x) rest)
+  else chainOf x (inOrder bs (EVar x)) rest
+withOperation bs x rest e = chainOf x (inOrder bs (EVar x)) rest
+
+-- | the longest chain of those bindings, the last first
+longest : List Binding -> IR.Expr -> Maybe Chain
+longest [] rest = Nothing
+longest (b :: bs) rest =
+  if List.any (wanted rest) bs then longest bs (ELet b.name b.value rest)
+  else Just (withOperation (b :: bs) b.name rest (operationOn b.name rest))
+
+-- | whether a chain of so many operations is worth a test of so many
+-- | variables
+worthTest : Int -> Int -> Bool
+worthTest count 1 = count >= 3
+worthTest count 2 = count >= 5
+worthTest count n = False
+
+-- | the variables of a chain not words already
+operandsOf : (String -> Bool) -> Work -> List String
+operandsOf isWord w = List.keepIf (\x -> not (isWord x)) (List.unique w.names)
+
+worthIt : (String -> Bool) -> Chain -> Maybe Work -> Maybe Chain
+worthIt isWord ch (Just w) =
+  if worthTest w.count (List.length (operandsOf isWord w))
+  then Just { ch | operands = operandsOf isWord w }
+  else Nothing
+worthIt isWord ch Nothing = Nothing
+
+operationsIn : List Binding -> Int
+operationsIn bs =
+  List.foldl
+    (\n (b : Binding) -> n + maybe 0 (\(w : Work) -> w.count) (workOf b.value))
+    0
+    bs
+
+chainFrom : (String -> Bool) -> List Binding -> IR.Expr -> Maybe Chain
+chainFrom isWord bs rest =
+  if operationsIn bs < 2 then Nothing
+  else maybe
+      Nothing
+      (\(ch : Chain) -> worthIt isWord ch (workOf ch.value))
+      (longest bs rest)
+
+-- | the chain that starts where `x` is bound to `a`, if it is worth its
+-- | test: the variables `isWord` holds of are words already
+chainAt : (String -> Bool) -> String -> IR.Expr -> IR.Expr -> Maybe Chain
+chainAt isWord x a b =
+  if maybe False (\(w : Work) -> w.count > 0) (workOf a)
+  then case bindings 8 Nil (ELet x a b) of
+    (bs, rest) -> chainFrom isWord bs rest
+  else Nothing
+
+areSmall : List String -> IR.Cond
+areSmall [x, y] = CRel IntsSmall (EVar x) (EVar y)
+areSmall (x :: _) = CRel IntsSmall (EVar x) (EInt 0)
+areSmall [] = CTrue
+
+testsOf : IR.Expr -> Int
+testsOf (EBool c) = List.length (List.keepIf isTest (IR.condRels c))
+testsOf (EPrimCall p _) = if isOperation p || isTest p then 1 else 0
+testsOf e = 0
+
+-- | how many operations are not on words
+notOnWords : IR.Expr -> Int
+notOnWords e = IR.foldParts (\_ part n -> n + notOnWords part) e (testsOf e)
+
+-- | whether a chain is worth its test: of what it is where its operands
+-- | are small, and where they are not
+pays : Chain -> IR.Expr -> IR.Expr -> Bool
+pays ch small else_ =
+  notOnWords small == 0 && worthTest (notOnWords else_) (List.length ch.operands)
+
+-- | a chain's value where its operands are small, and where they are not
+choice : Chain -> IR.Expr -> IR.Expr -> IR.Expr
+choice ch small else_ = EMatch (EBool (areSmall ch.operands)) (IR.ifArms small else_)
+
+-- | whether a chain is chosen in it, so its names are there twice
+anyChosen : IR.Expr -> Bool
+anyChosen (EBool (CRel IntsSmall _ _)) = True
+anyChosen e = not (IR.allParts (\_ part -> not (anyChosen part)) e)

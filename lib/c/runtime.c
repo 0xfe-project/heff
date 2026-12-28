@@ -1857,6 +1857,25 @@ HEFF_FN __attribute__((noinline)) void heff_rec_unset(Rec *r, uint64_t keep) {
     if (!((keep >> i) & 1) && !heff_flat_kind(r->flat, i)) heff_drop(r->f[i]);
 }
 
+// (a record made held only here: copied whole where it is shared)
+HEFF_KNOWN V heff_rec_hold(V v) {
+  if (HEFF_LIKELY(heff_alone(OBJ(v)))) return v;
+  return heff_rec_copy(v, ~0ULL, ((Rec *)v)->lbl, ~0u, 0);
+}
+
+HEFF_FN __attribute__((noinline)) void heff_rec_lose_flat(Rec *r, int64_t i) {
+  if (heff_flat_kind(r->flat, i)) r->flat &= ~(3u << (2 * i));
+  else heff_drop(r->f[i]);
+}
+
+// (what field `i` of a record held only here held given up, another
+// value, not flat, stored there after)
+HEFF_KNOWN void heff_rec_lose(V v, int64_t i) {
+  Rec *r = (Rec *)v;
+  if (HEFF_LIKELY(!r->flat)) heff_drop(r->f[i]);
+  else heff_rec_lose_flat(r, i);
+}
+
 HEFF_KNOWN V heff_rec_reuse_nf(V v, uint64_t keep, int64_t n, uint32_t *lbl, uint32_t kept, uint32_t flat) {
   Rec *r = (Rec *)v;
   if (!heff_alone(&r->h)) {
@@ -3467,6 +3486,19 @@ HEFF_FAST V heff_strAppend(V a, V b) { return heff_buf_append_short(a, b, K_STR)
 // compared at each node of a map.  (`give` is a constant there: what is
 // not given is not looked at.)
 #define HEFF_GIVEN(give, k, v) do { if ((give) >> (k) & 1) heff_drop(v); } while (0)
+
+// (whether both are words below 2^31 either side of 0: a chain of
+// operations on them is then done on words, heff.compile.chains)
+HEFF_FAST int heff_int_small(V a) {
+  return (uint64_t)(INT_OF(a) + INT32_MAX) <= 2 * (uint64_t)INT32_MAX;
+}
+HEFF_FAST int heff_intsSmall_c_lent(V a, V b, int give) {
+  int small = BOTH_INT(a, b) && heff_int_small(a) && heff_int_small(b);
+  HEFF_GIVEN(give, 0, a);
+  HEFF_GIVEN(give, 1, b);
+  return small;
+}
+HEFF_FAST int heff_intsSmall_c(V a, V b) { return heff_intsSmall_c_lent(a, b, 3); }
 
 HEFF_FAST V heff_strLength_lent(V a, int give) {
   V n = MK_INT(((Str *)a)->len);

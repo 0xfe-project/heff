@@ -29,10 +29,12 @@
 -- of `isWordPrim`): heff.compile.repr keeps such a value as an `int64_t`
 -- (`RepInt`), and a parameter every call gives a word (`Ranged.words`)
 -- may be.  What is not known stays as it was: checked, a big one where it
--- grows past a word.
+-- grows past a word.  A chain of operations on one or two of any size is
+-- done on words where they are small (heff.compile.chains).
 
 module heff.compile.ranges
 
+import heff.compile.chains as Chains
 import heff.compile.ir as IR
 import std.ordmap as OrdMap
 import std.set as Set
@@ -320,6 +322,7 @@ isIntRel : Prim -> Bool
 isIntRel IntEq = True
 isIntRel IntLt = True
 isIntRel IntLe = True
+isIntRel IntsSmall = True
 isIntRel _ = False
 
 isComparison : Prim -> Bool
@@ -345,6 +348,11 @@ below hi = Within Nothing hi
 above : Maybe Int -> Range
 above lo = Within lo Nothing
 
+-- | what `intsSmall` holds of: a product of two, and what is added to it,
+-- | is a word
+small : Range
+small = Within (Just (0 - 2147483647)) (Just 2147483647)
+
 -- | the operands' ranges, `a p b` holding (`yes`) or not
 held : Prim -> Bool -> Range -> Range -> (Range, Range)
 held IntLt True ra rb =
@@ -359,6 +367,7 @@ held IntLe False ra rb =
   )
 held IntEq True ra rb = (meet ra rb, meet ra rb)
 held IntEq False ra rb = (apart ra rb, apart rb ra)
+held IntsSmall True ra rb = (meet ra small, meet rb small)
 held p yes ra rb = (ra, rb)
 
 -- (the greatest from `lo` up to `hi` whose square is not above `n`)
@@ -384,11 +393,13 @@ emptyEnv = { ranges = OrdMap.empty, tests = OrdMap.empty }
 
 -- | what a walk is told: each function's parameters' ranges (of one it
 -- | is not told of, any `Int`), the definitions that are a literal, and
--- | whether to mark the constants compared with
+-- | whether to mark the constants compared with; and whether a chain of
+-- | operations is to be done on words where its operands are small
 type Ctx =
   { params : OrdMap.OrdMap String (List Range)
   , consts : OrdMap.OrdMap String Int
   , marking : Bool
+  , chaining : Bool
   }
 
 -- | what a walk gathers: what each function is called with (each
@@ -805,6 +816,36 @@ walkCond c walk env (CIf a b k) =
     (walkCond c walk (condRefine c env a False) k)
 walkCond c walk env k = k
 
+walkLet : (Env -> IR.Expr -> Res) -> Env -> String -> Res -> IR.Expr -> IR.Expr -> Res
+walkLet walk env x given a b =
+  thenRes
+    given
+    (\ra a1 -> mapRes (\b1 -> ELet x a1 b1) (walk (bindVar env x ra a) b))
+
+-- (a chain's value, done on words where that is all of it done so, its
+-- operands small)
+chosen : Ctx -> (Env -> IR.Expr -> Res) -> Env -> Chains.Chain -> Maybe Res
+chosen c plain env ch =
+  let onWords = resExpr (plain (condRefine c env (Chains.areSmall ch.operands) True) ch.value) in
+  let asItWas = resExpr (plain env ch.value) in
+  if Chains.pays ch onWords asItWas
+  then Just (MkRes anyRange (Chains.choice ch onWords asItWas))
+  else Nothing
+
+walkChain : Ctx
+          -> (Env -> IR.Expr -> Res)
+          -> (Env -> IR.Expr -> Res)
+          -> Env
+          -> Maybe Chains.Chain
+          -> String
+          -> IR.Expr
+          -> IR.Expr
+          -> Res
+walkChain c walk plain env (Just ch) x a b = case chosen c plain env ch of
+  Just r -> walkLet walk env ch.result r ch.value ch.rest
+  Nothing -> walkLet walk env x (walk env a) a b
+walkChain c walk plain env Nothing x a b = walkLet walk env x (walk env a) a b
+
 -- | what an expression may be, where `env` is known, and the expression
 -- | with its operations on words (`gatherExpr`'s ranges)
 walkExpr : Ctx -> Env -> IR.Expr -> Res
@@ -812,9 +853,16 @@ walkExpr c env (EVar x) = MkRes (rangeOfVar env x) (EVar x)
 walkExpr c env (EInt n) = MkRes (point n) (EInt n)
 walkExpr c env (EGlobal g) = MkRes (constRange c g) (EGlobal g)
 walkExpr c env (ELet x a b) =
-  thenRes
-    (walkExpr c env a)
-    (\ra a1 -> mapRes (\b1 -> ELet x a1 b1) (walkExpr c (bindVar env x ra a) b))
+  walkChain
+    c
+    (walkExpr c)
+    (walkExpr { c | chaining = False })
+    env
+    (if c.chaining then Chains.chainAt (\y -> isWord (rangeOfVar env y)) x a b
+     else Nothing)
+    x
+    a
+    b
 walkExpr c env (EMatch s arms) =
   thenRes
     (walkExpr c env s)
@@ -1004,7 +1052,7 @@ ctxOf : OrdMap.OrdMap String Int
       -> OrdMap.OrdMap String (List Range)
       -> Bool
       -> Ctx
-ctxOf consts params mark = { params = params, consts = consts, marking = mark }
+ctxOf consts params mark = { params = params, consts = consts, marking = mark, chaining = False }
 
 -- Most of a program's parameters are no `Int`'s, or no operation is done
 -- on them: only a function's parameters that matter are worked out --
@@ -1453,10 +1501,13 @@ wordsOf params =
     OrdMap.empty
     (OrdMap.toList params)
 
+namedOnce : IR.Expr -> IR.Expr
+namedOnce e = if Chains.anyChosen e then fst (IR.freshen 0 e) else e
+
 rewritten : Ctx -> Scope -> IR.Def -> IR.Def
 rewritten c sc d =
   if OrdMap.member d.key sc.ints
-  then IR.mkDef d.key d.name (walkDef c d)
+  then IR.mkDef d.key d.name (namedOnce (walkDef { c | chaining = True } d))
   else d
 
 scansOf : OrdMap.OrdMap String Int -> List IR.Def -> OrdMap.OrdMap String Scan

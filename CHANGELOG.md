@@ -24,9 +24,13 @@
 - `Array.modify` and `Unsafe.modify` give `f` the element itself where nothing else holds the array: an array of records modified in a loop copies none, and takes 30% fewer cycles.
 - `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
 - Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
+- An index of a loop's counter and what is the same each round, `i * n + j`, is tested once where the loop is entered: a product of matrices takes a sixth of the cycles.
+- A chain of `Int` operations on one or two variables, `(x - 503 * y + 37) % 1009`, tests those once for being small, not each operation: a tree explored with one at each node takes a fifth fewer cycles.
 - A value given its type where it is projected from or applied compiles: `({ x = n, y = 2 } : R).x` passed `heff check` alone.
 - `heff: not compiled: ...` says the file and line of the definition.
 - A program made by `heff dump-c` says again why a top-level value abandoned when it is asked for again, once that it was defined by itself.
+- A record taken apart and built again, once or many times in a row, is asked once whether it is held elsewhere, and its fields stored once: a simulation of particles takes a third fewer cycles.
+- A match on a value wanted after it counts none of the fields it takes out: an LRU cache, its hash table looked up in a loop, takes a tenth fewer instructions.
 
 ## 0.8.4
 

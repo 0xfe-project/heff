@@ -19,6 +19,10 @@
 -- the check also has each array so read keep the number flat
 -- (`arrayKeeps`), and the copy's reads do not look.  An array held alone
 -- where the function is entered (`arrayOwn`) is flat there already.
+--
+-- An index computed of one that grows and what is the same each round
+-- (heff.compile.spans) is checked there too, as it is first and last: the
+-- copy neither tests it nor looks whether it is in range.
 
 module heff.compile.bounds
 
@@ -26,6 +30,7 @@ import heff.compile.owned as Owned
 import heff.elab.primitive
 import heff.compile.refcount as RefCount
 import heff.compile.repr as Repr
+import heff.compile.spans as Spans
 import heff.elab.fixed as Fixed
 
 type Again = List (String, RefCount.Value)
@@ -134,14 +139,22 @@ kept f ds ags =
          ags)
     (loopParams ags)
 
+-- | what a loop goes round with, and, checked where it is entered, the
+-- | indices computed (`spans`) and those in range of an array, by key
 type Info =
   { indices : List String
   , arrays : List String
   , defs : List (String, RefCount.Value)
+  , loop : Spans.Loop
+  , spans : List String
+  , inArrays : List String
   }
 
+baseIn : List String -> List (String, RefCount.Value) -> String -> Maybe String
+baseIn arrays ds y = List.find (\b -> sameAs ds Nil b (RLocal y)) arrays
+
 baseOf : Info -> String -> Maybe String
-baseOf info y = List.find (\b -> sameAs info.defs Nil b (RLocal y)) info.arrays
+baseOf info y = baseIn info.arrays info.defs y
 
 type Range = { index : String, array : String }
 
@@ -181,13 +194,29 @@ rangeTest info (CondRelU p es) = relTest info p es
 rangeTest info (CondNot c) = flipped (rangeTest info c)
 rangeTest info c = Nothing
 
-splitOn : List Range -> Maybe Found -> (List Range, List Range)
-splitOn env (Just (r, True)) = ((r :: env), env)
-splitOn env (Just (r, False)) = (env, (r :: env))
-splitOn env Nothing = (env, env)
+-- | what is known where: the indices tested, the cursors tested
+type Env = { ranges : List Range, guards : List Spans.Guard }
 
-split : Info -> List Range -> RefCount.Test -> (List Range, List Range)
-split info env c = splitOn env (rangeTest info c)
+nothingTested : Env
+nothingTested = { ranges = Nil, guards = Nil }
+
+tested : Maybe Found -> Bool -> List Range
+tested (Just (r, holds)) yes = if holds == yes then [r] else Nil
+tested Nothing yes = Nil
+
+guards : Info -> Bool -> RefCount.Test -> List Spans.Guard
+guards info yes (CondRelU p es) = Spans.guardsOf info.loop yes p es
+guards info yes c = Nil
+
+-- | what is known where a test holds (`yes`), or does not
+under : Info -> Bool -> Env -> RefCount.Test -> Env
+under info yes env (CondNot c) = under info (not yes) env c
+under info True env (CondIf a b CondFalse) = under info True (under info True env a) b
+under info False env (CondIf a CondTrue c) = under info False (under info False env a) c
+under info yes env c =
+  { ranges = tested (rangeTest info c) yes ++ env.ranges
+  , guards = guards info yes c ++ env.guards
+  }
 
 type Need = { index : String, tested : String, read : String, flat : Maybe Repr.Repr }
 
@@ -244,38 +273,77 @@ flatRead : Prim -> Repr.Repr -> Maybe Repr.Repr
 flatRead ArrayIndex (RepFix w) = Just (RepFix w)
 flatRead p r = Nothing
 
-ownNeed : Info -> List Range -> RefCount.Value -> Maybe Need
-ownNeed info env (RPrim p es) = needAt info env p Nothing es
-ownNeed info env (RPrimAt p r es) = needAt info env p (flatRead p r) es
+ownNeed : Info -> Env -> RefCount.Value -> Maybe Need
+ownNeed info env (RPrim p es) = needAt info env.ranges p Nothing es
+ownNeed info env (RPrimAt p r es) = needAt info env.ranges p (flatRead p r) es
 ownNeed info env e = Nothing
 
-needsIn : Info -> List Range -> RefCount.Value -> List Need
+needsIn : Info -> Env -> RefCount.Value -> List Need
 needsIn info env e =
   List.append
     (maybe Nil (\n -> [n]) (ownNeed info env e))
     (List.concatMap (needsIn info env) (Owned.kids e))
 
-type Scoped = (List Range, RefCount.Value)
+needed : Maybe Need -> Bool
+needed (Just _) = True
+needed Nothing = False
 
-scopedAll : List Range -> List RefCount.Value -> List Scoped
-scopedAll env es = List.map (\e -> (env, e)) es
+-- | an index computed, not tested where it is read, of an array read or
+-- | set there
+readSpan : Info -> Env -> Prim -> List RefCount.Value -> Maybe Spans.InArray
+readSpan info env p es =
+  if needed (needAt info env.ranges p Nothing es) then Nothing
+  else maybe
+      Nothing
+      (\_ -> Spans.readSpan info.loop env.guards es)
+      (uncheckedOf p)
 
-scopedSt : (List Range -> List RefCount.Statement -> List Scoped)
+ownSpan : Info -> Env -> RefCount.Value -> List Spans.InArray
+ownSpan info env (RPrim p es) = maybe Nil (\r -> [r]) (readSpan info env p es)
+ownSpan info env (RPrimAt p _ es) = maybe Nil (\r -> [r]) (readSpan info env p es)
+ownSpan info env e = Nil
+
+-- | the indices computed in range of an array, in a value
+spansIn : Info -> Env -> RefCount.Value -> List Spans.InArray
+spansIn info env e = ownSpan info env e ++ List.concatMap (spansIn info env) (Owned.kids e)
+
+-- | a value, or a comparison that says of an index computed that it is
+-- | in range, and what is known where it is
+data Scoped = ScopedValue Env RefCount.Value | ScopedSaid Spans.InArray
+
+scopedAll : Env -> List RefCount.Value -> List Scoped
+scopedAll env es = List.map (ScopedValue env) es
+
+scopedSaid : Maybe Spans.Said -> List Scoped
+scopedSaid (Just (SaidBelow _ r)) = [ScopedSaid r]
+scopedSaid s = Nil
+
+scopedTest : Info -> Env -> RefCount.Test -> List Scoped
+scopedTest info env (CondRelU p es) =
+  scopedSaid (Spans.saidOf info.loop env.guards p es)
+  ++ scopedAll env es
+scopedTest info env (CondNot c) = scopedTest info env c
+scopedTest info env (CondIf a b c) =
+  scopedTest info env a
+  ++ scopedTest info (under info True env a) b
+  ++ scopedTest info (under info False env a) c
+scopedTest info env (CondLet _ e c _) = ScopedValue env e :: scopedTest info env c
+scopedTest info env c = scopedAll env (Owned.condKids c)
+
+scopedSt : (Env -> List RefCount.Statement -> List Scoped)
          -> Info
-         -> List Range
+         -> Env
          -> RefCount.Statement
          -> List Scoped
 scopedSt scopedIn info env (CLet _ e) = scopedAll env [e]
 scopedSt scopedIn info env (CSet _ e) = scopedAll env [e]
 scopedSt scopedIn info env (CReturn e) = scopedAll env [e]
 scopedSt scopedIn info env (CIf c a b) =
-  List.append
-    (scopedAll env (Owned.condKids c))
-    (List.append
-       (scopedIn (fst (split info env c)) a)
-       (scopedIn (snd (split info env c)) b))
+  scopedTest info env c
+  ++ scopedIn (under info True env c) a
+  ++ scopedIn (under info False env c) b
 scopedSt scopedIn info env (CSwitch e arms _) =
-  (env, e)
+  ScopedValue env e
   :: List.concatMap (\arm -> scopedIn env (RefCount.caseArmBody arm)) arms
 scopedSt scopedIn info env (CInPlace f es) = scopedAll env (f :: es)
 scopedSt scopedIn info env (CRoomed f es) = scopedAll env (f :: es)
@@ -284,8 +352,16 @@ scopedSt scopedIn info env (CLoop _ es) = scopedAll env es
 scopedSt scopedIn info env (CJump _ _ es) = scopedAll env es
 scopedSt scopedIn info env s = Nil
 
-scoped : Info -> List Range -> List RefCount.Statement -> List Scoped
+scoped : Info -> Env -> List RefCount.Statement -> List Scoped
 scoped info env ss = List.concatMap (scopedSt (scoped info) info env) ss
+
+needsOf : Info -> Scoped -> List Need
+needsOf info (ScopedValue env e) = needsIn info env e
+needsOf info s = Nil
+
+spansOf : Info -> Scoped -> List Spans.InArray
+spansOf info (ScopedValue env e) = spansIn info env e
+spansOf info (ScopedSaid r) = [r]
 
 type Read = (String, Repr.Repr)
 
@@ -312,6 +388,20 @@ anyRead info e = Nil
 
 readsIn : Info -> RefCount.Value -> List Read
 readsIn info e = List.append (anyRead info e) (List.concatMap (readsIn info) (Owned.kids e))
+
+flatOf : Maybe Spans.InArray -> Maybe Repr.Repr -> List Read
+flatOf (Just s) (Just r) = [(s.array, r)]
+flatOf s r = Nil
+
+spanReads : Info -> Env -> RefCount.Value -> List Read
+spanReads info env (RPrimAt p r es) =
+  flatOf (readSpan info env p es) (flatRead p r)
+  ++ List.concatMap (spanReads info env) es
+spanReads info env e = List.concatMap (spanReads info env) (Owned.kids e)
+
+readsOf : Info -> Scoped -> List Read
+readsOf info (ScopedValue env e) = readsIn info e ++ spanReads info env e
+readsOf info s = Nil
 
 needRead : Need -> List Read
 needRead n = maybe Nil (\r -> [(n.read, r)]) n.flat
@@ -355,8 +445,15 @@ mapExp f (RPeek r e) = f (RPeek r (mapExp f e))
 mapExp f (RPrimU p es) = f (RPrimU p (List.map (mapExp f) es))
 mapExp f e = f e
 
-renamed : Info -> List Range -> Prim -> List RefCount.Value -> Prim
-renamed info env p es = maybe p (\_ -> fromMaybe p (uncheckedOf p)) (needAt info env p Nothing es)
+spanned : Info -> Maybe Spans.InArray -> Bool
+spanned info (Just r) = List.elem (Spans.inArrayKey r) info.inArrays
+spanned info Nothing = False
+
+renamed : Info -> Env -> Prim -> List RefCount.Value -> Prim
+renamed info env p es =
+  if needed (needAt info env.ranges p Nothing es) || spanned info (readSpan info env p es)
+  then fromMaybe p (uncheckedOf p)
+  else p
 
 flatName : Info -> List Read -> Repr.Repr -> List RefCount.Value -> Prim
 flatName info flat r (a :: _) =
@@ -365,17 +462,57 @@ flatName info flat r (a :: _) =
   else ArrayIndexInAny
 flatName info flat r es = ArrayIndexInAny
 
-unchecked : Info -> List Read -> List Range -> RefCount.Value -> RefCount.Value
+unchecked : Info -> List Read -> Env -> RefCount.Value -> RefCount.Value
 unchecked info flat env (RPrim p es) = RPrim (renamed info env p es) es
 unchecked info flat env (RPrimAt ArrayIndexInAny r es) = RPrimAt (flatName info flat r es) r es
 unchecked info flat env (RPrimAt p r es) = RPrimAt (renamed info env p es) r es
 unchecked info flat env e = e
 
-fixExp : Info -> List Read -> List Range -> RefCount.Value -> RefCount.Value
+fixExp : Info -> List Read -> Env -> RefCount.Value -> RefCount.Value
 fixExp info flat env e = mapExp (unchecked info flat env) e
 
+decided : Bool -> RefCount.Test
+decided True = CondTrue
+decided False = CondFalse
+
+-- | what a comparison is, if what it says of an index computed was
+-- | checked where the loop was entered
+saidTest : Info -> Maybe Spans.Said -> RefCount.Test -> RefCount.Test
+saidTest info (Just (SaidBelow yes r)) c =
+  if List.elem (Spans.inArrayKey r) info.inArrays then decided yes else c
+saidTest info (Just (SaidFrom0 yes s)) c =
+  if List.elem (Spans.spanKey s) info.spans then decided yes else c
+saidTest info Nothing c = c
+
+notOf : RefCount.Test -> RefCount.Test
+notOf CondTrue = CondFalse
+notOf CondFalse = CondTrue
+notOf c = CondNot c
+
+ifOf : RefCount.Test -> RefCount.Test -> RefCount.Test -> RefCount.Test
+ifOf CondTrue b c = b
+ifOf CondFalse b c = c
+ifOf a CondTrue CondFalse = a
+ifOf a b c = CondIf a b c
+
+fixTest : Info -> List Read -> Env -> RefCount.Test -> RefCount.Test
+fixTest info flat env (CondRelU p es) =
+  saidTest
+    info
+    (Spans.saidOf info.loop env.guards p es)
+    (CondRelU p (List.map (fixExp info flat env) es))
+fixTest info flat env (CondNot c) = notOf (fixTest info flat env c)
+fixTest info flat env (CondIf a b c) =
+  ifOf
+    (fixTest info flat env a)
+    (fixTest info flat (under info True env a) b)
+    (fixTest info flat (under info False env a) c)
+fixTest info flat env (CondLet x e c ds) =
+  CondLet x (fixExp info flat env e) (fixTest info flat env c) ds
+fixTest info flat env c = Owned.mapCond (fixExp info flat env) c
+
 noIndices : Info -> Info
-noIndices info = { info | indices = Nil }
+noIndices info = { info | indices = Nil, spans = Nil, inArrays = Nil }
 
 label : String
 label = "InRange"
@@ -389,11 +526,11 @@ again : Bool -> List String -> List RefCount.Value -> RefCount.Statement
 again True ps es = CLoopTo label ps es
 again False ps es = CLoop ps es
 
-fixSt : (List Range -> List RefCount.Statement -> List RefCount.Statement)
+fixSt : (Env -> List RefCount.Statement -> List RefCount.Statement)
       -> Info
       -> List Read
       -> Bool
-      -> List Range
+      -> Env
       -> RefCount.Statement
       -> RefCount.Statement
 fixSt fixIn info flat toCopy env (CLet x e) = CLet x (fixExp info flat env e)
@@ -401,9 +538,9 @@ fixSt fixIn info flat toCopy env (CSet x e) = CSet x (fixExp info flat env e)
 fixSt fixIn info flat toCopy env (CReturn e) = CReturn (fixExp info flat env e)
 fixSt fixIn info flat toCopy env (CIf c a b) =
   CIf
-    (Owned.mapCond (fixExp info flat env) c)
-    (fixIn (fst (split info env c)) a)
-    (fixIn (snd (split info env c)) b)
+    (fixTest info flat env c)
+    (fixIn (under info True env c) a)
+    (fixIn (under info False env c) b)
 fixSt fixIn info flat toCopy env (CSwitch e arms r) =
   CSwitch (fixExp info flat env e) (List.map (fixArm (fixIn env)) arms) r
 fixSt fixIn info flat toCopy env (CInPlace f es) =
@@ -417,17 +554,22 @@ fixSt fixIn info flat toCopy env (CLoop ps es) =
 fixSt fixIn info flat toCopy env (CJump g w es) = CJump g w (List.map (fixExp info flat env) es)
 fixSt fixIn info flat toCopy env s = s
 
+-- | the statements of the branch taken, where a test is decided
+chosen : RefCount.Statement -> List RefCount.Statement
+chosen (CIf CondTrue a b) = a
+chosen (CIf CondFalse a b) = b
+chosen s = [s]
+
 fixStmts : Info
          -> List Read
          -> Bool
-         -> List Range
+         -> Env
          -> List RefCount.Statement
          -> List RefCount.Statement
 fixStmts info flat toCopy env ss =
-  List.map (fixSt (fixStmts info flat toCopy) info flat toCopy env) ss
-
-lengthWord : String -> RefCount.Value
-lengthWord a = RUnbox RepInt (RPrim ArrayLength [RDup a])
+  List.concatMap
+    (\s -> chosen (fixSt (fixStmts info flat toCopy) info flat toCopy env s))
+    ss
 
 atLeast0 : String -> RefCount.Test
 atLeast0 i = CondRelU WordLe [RFixU I64 0, RLocal i]
@@ -435,7 +577,7 @@ atLeast0 i = CondRelU WordLe [RFixU I64 0, RLocal i]
 longEnough : Need -> List RefCount.Test
 longEnough n =
   if n.tested == n.read then Nil
-  else [CondRelU WordLe [lengthWord n.tested, lengthWord n.read]]
+  else [CondRelU WordLe [Spans.lengthWord n.tested, Spans.lengthWord n.read]]
 
 keepsFlat : Read -> RefCount.Test
 keepsFlat (b, r) = CondBool (RPrimAt ArrayKeeps r [RDup b])
@@ -457,29 +599,30 @@ allOf [] = CondTrue
 allOf [c] = c
 allOf (c :: cs) = CondIf c (allOf cs) CondFalse
 
-checkOf : List Need -> List Read -> RefCount.Test
-checkOf ns rs =
+checkOf : List Need -> List Spans.InArray -> List Read -> RefCount.Test
+checkOf ns ins rs =
   allOf
     (List.append
        (List.map atLeast0 (List.unique (List.map needIndex ns)))
        (List.append
           (List.concatMap longEnough (uniqueByArrays Nil ns))
-          (List.map keepsFlat rs)))
+          (List.append (Spans.testsOf ins) (List.map keepsFlat rs))))
 
 entryWith : RefCount.Fun
           -> Info
           -> List Read
           -> List Need
+          -> List Spans.InArray
           -> List Read
           -> List RefCount.Statement
-entryWith f info owned [] [] = f.entry
-entryWith f info owned ns checked =
+entryWith f info owned [] [] checked = f.entry
+entryWith f info owned ns ins checked =
   List.append
     f.entry
     [ CIf
-      (checkOf ns checked)
+      (checkOf ns ins checked)
       (CLabel label
-       :: fixStmts info (List.append owned checked) True Nil f.body)
+       :: fixStmts info (List.append owned checked) True nothingTested f.body)
       Nil
     ]
 
@@ -487,31 +630,87 @@ checkedWith : RefCount.Fun
             -> Info
             -> List Read
             -> List Need
+            -> List Spans.InArray
             -> List Read
             -> RefCount.Fun
-checkedWith f info owned ns checked =
+checkedWith f info owned ns ins checked =
   { f
-  | entry = entryWith f info owned ns checked
-  , body = fixStmts (noIndices info) owned False Nil f.body
+  | entry = entryWith f info owned ns ins checked
+  , body = fixStmts (noIndices info) owned False nothingTested f.body
   }
+
+boundsBy : RefCount.Fun -> Info -> List Scoped -> List Spans.InArray -> RefCount.Fun
+boundsBy f info sc ins =
+  let owned = List.concatMap ownedSt f.entry in
+  let ns = List.concatMap (needsOf info) sc in
+  let rs = List.concatMap needRead ns ++ List.concatMap (readsOf info) sc in
+  checkedWith
+    f
+    { info
+    | spans = List.map (\(r : Spans.InArray) -> Spans.spanKey r.span) ins
+    , inArrays = List.map Spans.inArrayKey ins
+    }
+    owned
+    ns
+    ins
+    (List.keepIf (\r -> not (isRead owned r)) (uniqueReads Nil rs))
+
+-- | the loop, its cursors none yet
+loopOf : RefCount.Fun
+       -> List (String, RefCount.Value)
+       -> List Again
+       -> List String
+       -> Spans.Loop
+loopOf f ds ags steady =
+  { params = loopParams ags
+  , steady = steady
+  , cursors = Nil
+  , defs = ds
+  , words =
+      List.keepIf
+        (\x -> Repr.reprEq RepInt (Repr.reprOf f.reprs x) && unset ds x)
+        (loopParams ags)
+  , arrayAs = baseIn steady ds
+  }
+
+cursors : Spans.Loop -> List Again -> List String
+cursors lp ags =
+  List.keepIf
+    (\x ->
+       not (List.elem x lp.steady)
+       && List.all
+         (\ag ->
+            maybe
+              False
+              (\e -> Spans.steps x (Spans.wordOf lp e))
+              (List.lookup x ag))
+         ags)
+    lp.words
+
+withCursors : Spans.Loop -> List Again -> Spans.Loop
+withCursors lp ags = { lp | cursors = cursors lp ags }
 
 boundsWith : RefCount.Fun
            -> List (String, RefCount.Value)
            -> List Again
            -> RefCount.Fun
 boundsWith f ds ags =
-  let info : Info = { indices = indices f ds ags, arrays = kept f ds ags, defs = ds } in
-  let sc = scoped info Nil f.body in
-  let ns = List.concatMap (\p -> needsIn info (fst p) (snd p)) sc in
-  let owned = List.concatMap ownedSt f.entry in
-  let rs =
-    uniqueReads
-      Nil
-      (List.append
-         (List.concatMap needRead ns)
-         (List.concatMap (\p -> readsIn info (snd p)) sc))
+  let steady = kept f ds ags in
+  let info : Info =
+    { indices = indices f ds ags
+    , arrays = steady
+    , defs = ds
+    , loop = withCursors (loopOf f ds ags steady) ags
+    , spans = Nil
+    , inArrays = Nil
+    }
   in
-  checkedWith f info owned ns (List.keepIf (\r -> not (isRead owned r)) rs)
+  let sc = scoped info nothingTested f.body in
+  boundsBy
+    f
+    info
+    sc
+    (Spans.uniqueInArrays Nil (List.concatMap (spansOf info) sc))
 
 boundsFun : RefCount.Fun -> RefCount.Fun
 boundsFun f =
