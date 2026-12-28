@@ -10,6 +10,10 @@
 -- still looked at).  What a test finds is of the index and the array as
 -- variables: it holds until either is bound or set again, and not where
 -- a loop goes back to.
+--
+-- An index kept as a `V`, an `Int` of any size, is tested so in one: at
+-- least 0 and below the length, `0 <= i && i < length a`, is a word below
+-- it (`arrayHas`), which C then knows it for in the branch where it holds.
 
 module heff.compile.tested
 
@@ -61,6 +65,7 @@ knowing fs k = { facts = fs ++ k.facts, lengths = k.lengths }
 
 literal : RefCount.Value -> Maybe Int
 literal (RFixU _ n) = Just n
+literal (RInt n) = Just n
 literal e = Nothing
 
 wordVar : RefCount.Value -> Maybe String
@@ -68,12 +73,17 @@ wordVar (RPeek RepInt e) = Bounds.varOf e
 wordVar e = Bounds.varOf e
 
 testIndex : RefCount.Value -> Maybe Index
-testIndex (RFixU _ n) = Just (AtWord n)
-testIndex e = maybe Nothing (\x -> Just (AtVar x)) (wordVar e)
+testIndex e =
+  maybe (maybe Nothing (\x -> Just (AtVar x)) (wordVar e)) (\n -> Just (AtWord n)) (literal e)
 
--- | the array a word is the length of: computed there, or bound to it
+-- | the array whose length is computed, a word or a `V`
+lengthFrom : RefCount.Value -> Maybe String
+lengthFrom (RPrim p es) = Bounds.lengthArray (RPrim p es)
+lengthFrom e = Bounds.lengthOf e
+
+-- | the array a number is the length of: computed there, or bound to it
 lengthArray : Known -> RefCount.Value -> Maybe String
-lengthArray k e = case Bounds.lengthOf e of
+lengthArray k e = case lengthFrom e of
   Just a -> Just a
   Nothing -> maybe Nothing (\n -> List.lookup n k.lengths) (wordVar e)
 
@@ -97,21 +107,32 @@ ltHolds k x y = atLeast 1 (literal x) (wordVar y) ++ below (testIndex x) (length
 relFacts : Known -> Bool -> Prim -> List RefCount.Value -> List Fact
 relFacts k yes WordLe [x, y] = if yes then leHolds k x y else ltHolds k y x
 relFacts k yes WordLt [x, y] = if yes then ltHolds k x y else leHolds k y x
+relFacts k yes IntLe es = relFacts k yes WordLe es
+relFacts k yes IntLt es = relFacts k yes WordLt es
 relFacts k yes p es = Nil
+
+hasFacts : List RefCount.Value -> List Fact
+hasFacts [a, i] =
+  below (testIndex i) (Bounds.arrayOf a)
+  ++ maybe Nil (\x -> [AtLeast0 (AtVar x)]) (wordVar i)
+hasFacts es = Nil
 
 -- | what a test finds where it holds (`yes`), or where it does not
 found : Known -> Bool -> RefCount.Test -> List Fact
 found k yes (CondRelU p es) = relFacts k yes p es
+found k True (CondRel ArrayHas es) = hasFacts es
+found k yes (CondRel p es) = relFacts k yes p es
 found k yes (CondNot c) = found k (not yes) c
 found k True (CondIf a b CondFalse) = found k True a ++ found k True b
 found k False (CondIf a CondTrue c) = found k False a ++ found k False c
+found k False (CondIf a b CondTrue) = found k True a ++ found k False b
 found k yes c = Nil
 
 readIndex : RefCount.Value -> Maybe Index
 readIndex (RBox RepInt (RFixU _ n)) = Just (AtWord n)
 readIndex (RBox RepInt e) = maybe Nothing (\x -> Just (AtVar x)) (Bounds.varOf e)
 readIndex (RInt n) = Just (AtWord n)
-readIndex e = Nothing
+readIndex e = maybe Nothing (\x -> Just (AtVar x)) (Bounds.varOf e)
 
 isAtLeast0 : Index -> Fact -> Bool
 isAtLeast0 i (AtLeast0 j) = sameIndex i j
@@ -130,7 +151,7 @@ knownIn k (Just a) (Just i) = atLeast0 k i && List.any (isBelow i a) k.facts
 knownIn k a i = False
 
 inRange : Known -> List RefCount.Value -> Bool
-inRange k (a :: i :: _) = knownIn k (Bounds.varOf a) (readIndex i)
+inRange k (a :: i :: _) = knownIn k (Bounds.arrayOf a) (readIndex i)
 inRange k es = False
 
 keptFlat : Repr.Repr -> Bool
@@ -169,6 +190,21 @@ fixExp : (Known -> List RefCount.Statement -> List RefCount.Statement)
        -> RefCount.Value
 fixExp fix k e = Bounds.mapExp (uncheckedHere fix k) e
 
+-- | the test of an index at least 0 and below an array's length, in one,
+-- | where both are lent and the length is computed there
+inOne : RefCount.Test -> RefCount.Test -> Maybe RefCount.Test
+inOne (CondRel IntLe [RInt 0, RDup i]) (CondRel IntLt [RDup j, RPrim ArrayLength [a]]) =
+  if i == j then maybe Nothing (\_ -> Just (CondRel ArrayHas [a, RDup i])) (Bounds.arrayOf a)
+  else Nothing
+inOne a b = Nothing
+
+-- | both tests, or either not holding, in one where they are an index's
+rangeTested : RefCount.Test -> RefCount.Test
+rangeTested (CondIf a b CondFalse) = fromMaybe (CondIf a b CondFalse) (inOne a b)
+rangeTested (CondIf a (CondNot b) CondTrue) =
+  maybe (CondIf a (CondNot b) CondTrue) CondNot (inOne a b)
+rangeTested c = c
+
 -- | a test, each part after another by what that one finds
 fixCond : (Known -> List RefCount.Statement -> List RefCount.Statement)
         -> Known
@@ -179,10 +215,11 @@ fixCond fix k (CondRelU p es) = CondRelU p (List.map (fixExp fix k) es)
 fixCond fix k (CondBool e) = CondBool (fixExp fix k e)
 fixCond fix k (CondNot c) = CondNot (fixCond fix k c)
 fixCond fix k (CondIf a b c) =
-  CondIf
-    (fixCond fix k a)
-    (fixCond fix (knowing (found k True a) k) b)
-    (fixCond fix (knowing (found k False a) k) c)
+  rangeTested
+    (CondIf
+       (fixCond fix k a)
+       (fixCond fix (knowing (found k True a) k) b)
+       (fixCond fix (knowing (found k False a) k) c))
 fixCond fix k (CondLet x e c ds) = CondLet x (fixExp fix k e) (fixCond fix (forget x k) c) ds
 fixCond fix k c = c
 
@@ -235,7 +272,7 @@ afterIf k c a b =
 
 -- | what is known after a statement: nothing where a loop goes back to
 knownAfter : Known -> RefCount.Statement -> Known
-knownAfter k (CLet x e) = lengthBound x (Bounds.lengthOf e) (forget x k)
+knownAfter k (CLet x e) = lengthBound x (lengthFrom e) (forget x k)
 knownAfter k (CSet x _) = forget x k
 knownAfter k (CDecl x) = forget x k
 knownAfter k (CIf c a b) = forgetAll (boundIn (boundIn Nil a) b) (afterIf k c a b)
