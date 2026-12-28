@@ -36,7 +36,7 @@
 //                                   20 ms apart; one sending it at once;
 //                                   then /stop; says what each came to
 //   node test/peers.mjs boc BIN IDLE N
-//                                   std.http.bocserver's server, BIN
+//                                   std.http.server's server, BIN
 //                                   PORT IDLE, started and driven: N
 //                                   clients holding their connections
 //                                   open, asked twice each; `/slow`; a
@@ -45,7 +45,7 @@
 //                                   request in flight; says what each
 //                                   came to, and what the server said
 //   node test/peers.mjs streams PORT
-//                                   std.http.bocserver's streams and
+//                                   std.http.server's streams and
 //                                   sockets (its heartbeat 200 ms, its
 //                                   ping 300 ms): streams finished and
 //                                   the connection read on; events
@@ -54,7 +54,7 @@
 //                                   socket echoing, pinged, closed; then
 //                                   /stop; says what each came to
 //   node test/peers.mjs hooks PORT
-//                                   std.http.bocserver's request hooks:
+//                                   std.http.server's request hooks:
 //                                   two requests on a connection, three
 //                                   refused, two clients gone mid-request,
 //                                   a stream; then the server's log of

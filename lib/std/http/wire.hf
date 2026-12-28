@@ -1,11 +1,11 @@
 -- HTTP/1.1 as RFC 9112 says it, a server's side, with no socket read or
 -- written: a request read from the bytes that have come of it so far,
--- and a response written as the bytes to send.  std.http.bocserver
+-- and a response written as the bytes to send.  std.http.server
 -- serves by it; a handler has no use for it.  Import it by a name,
 -- `import std.http.wire as Wire`.
 --
 -- `requestIn` says what the bytes read come to -- the request, a
--- std.http.server `Request`; the status it is refused with; or, not all
+-- std.http.handler `Request`; the status it is refused with; or, not all
 -- read yet, what it still wants -- and a body sent in chunks
 -- (`Transfer-Encoding: chunked`) is read a piece at a time by
 -- `feedChunks`.  `responseBytes` writes a response whole, with its
@@ -63,7 +63,7 @@ module std.http.wire
 
 import bytes as Bytes
 import std.http as HTTP
-import std.http.server as Server
+import std.http.handler as Handler
 import std.net as Net
 import string as String
 import uint8 as UInt8
@@ -167,7 +167,7 @@ headerLines (l :: rest) = consBoth (headerLine l) (headerLines rest)
 requestOf : Net.Address
           -> List String
           -> Maybe (List (String, String))
-          -> Maybe Server.Request
+          -> Maybe Handler.Request
 requestOf peer [m, t, v] (Just hs) =
   if String.length m == 0 || String.length t == 0 then Nothing
   else Just
@@ -183,7 +183,7 @@ requestOf peer _ _ = Nothing
 breaksLine : String -> Bool
 breaksLine l = String.contains "\n" l || String.contains "\r" l
 
-headOfLines : Net.Address -> List String -> Maybe Server.Request
+headOfLines : Net.Address -> List String -> Maybe Handler.Request
 headOfLines peer [] = Nothing
 headOfLines peer (l :: rest) =
   if List.any breaksLine (l :: rest) then Nothing
@@ -198,7 +198,7 @@ headOfLines peer (l :: rest) =
 -- | [MkPair "Host" "x", MkPair "X-Y" "z"]
 -- | >>> maybe "none" (\r -> r.method) (parseHead { host = "::1", port = 1 } "GET  HTTP/1.1")
 -- | "none"
-parseHead : Net.Address -> String -> Maybe Server.Request
+parseHead : Net.Address -> String -> Maybe Handler.Request
 parseHead peer text = headOfLines peer (String.split "\r\n" text)
 
 -- | What a request's head says of its body: its length, that it is sent
@@ -258,32 +258,32 @@ codingsOf ts = if List.all isChunked ts then Refuse 400 else Refuse 501
 -- (a body in chunks, where nothing else of the request says how long it
 -- is: a `Content-Length` beside the chunks, which another reader of the
 -- request may have gone by, or HTTP/1.0, which has no chunks, is `400`)
-chunkedOnly : Server.Request -> BodyIs -> BodyIs
+chunkedOnly : Handler.Request -> BodyIs -> BodyIs
 chunkedOnly r Chunked =
-  if r.version == "HTTP/1.0" || isSome (Server.header "content-length" r)
+  if r.version == "HTTP/1.0" || isSome (Handler.header "content-length" r)
   then Refuse 400
   else Chunked
 chunkedOnly r is = is
 
 -- | What `r`'s head says of its body, one longer than `most` bytes
 -- | refused `413`.
-bodyOf : Int -> Server.Request -> BodyIs
+bodyOf : Int -> Handler.Request -> BodyIs
 bodyOf most r =
   if not (r.version == "HTTP/1.1" || r.version == "HTTP/1.0")
   then Refuse (if String.startsWith "HTTP/" r.version then 505 else 400)
-  else if isSome (Server.header "transfer-encoding" r)
+  else if isSome (Handler.header "transfer-encoding" r)
   then chunkedOnly r (codingsOf (codings r.headers))
   else lengthOf most (lengthsIn r.headers)
 
 -- | Whether the client waits for `100 Continue` before it sends its
 -- | body: an HTTP/1.1 request that says `Expect: 100-continue`.
-expects : Server.Request -> Bool
+expects : Handler.Request -> Bool
 expects r =
   r.version == "HTTP/1.1"
   && maybe
     False
     (\v -> HTTP.sameName v "100-continue")
-    (Server.header "expect" r)
+    (Handler.header "expect" r)
 
 -- Reading a body sent in chunks
 --------------------------------------------------------------------------------
@@ -523,9 +523,9 @@ feedChunks st b = fedOn b (StepOn st 0)
 -- (what reading a request came to: the request, and what was read after
 -- it; a status it is answered with, the connection then closed; or the
 -- connection's end)
-data Got = Asked Server.Request Bytes | Refused Int | Ended
+data Got = Asked Handler.Request Bytes | Refused Int | Ended
 
-bodied : Server.Request -> Int -> Maybe Bytes -> Got
+bodied : Handler.Request -> Int -> Maybe Bytes -> Got
 bodied r n Nothing = Ended
 bodied r n (Just b) = Asked { r | body = Bytes.slice 0 n b } (Bytes.slice n (Bytes.length b) b)
 
@@ -536,12 +536,12 @@ bodied r n (Just b) = Asked { r | body = Bytes.slice 0 n b } (Bytes.slice n (Byt
 -- | piece read after given to `feedChunks`.
 data Wanted
   = MoreHead Int
-  | MoreBody Server.Request Int
-  | MoreChunks Server.Request Chunks
+  | MoreBody Handler.Request Int
+  | MoreChunks Handler.Request Chunks
 
 -- (what a request whose head is read comes to: `buf` read of it, its
 -- body from `at` on)
-bodyIn : Int -> Server.Request -> Bytes -> Int -> BodyIs -> Either Wanted Got
+bodyIn : Int -> Handler.Request -> Bytes -> Int -> BodyIs -> Either Wanted Got
 bodyIn most r buf at (Refuse status) = Right (Refused status)
 bodyIn most r buf at (Length n) =
   if Bytes.length buf < at + n then Left (MoreBody r (at + n))
@@ -553,7 +553,7 @@ bodyIn most r buf at Chunked =
        { chunks | most = most }
        (Bytes.slice at (Bytes.length buf) buf))
   where
-  dechunkedIn : Server.Request -> Dechunked -> Either Wanted Got
+  dechunkedIn : Handler.Request -> Dechunked -> Either Wanted Got
   dechunkedIn r (BodyRead body rest) = Right (Asked { r | body = body } rest)
   dechunkedIn r (ChunksToCome st) = Left (MoreChunks r st)
   dechunkedIn r (ChunksRefused status) = Right (Refused status)
@@ -662,23 +662,11 @@ ownHeader (n, v) =
   || HTTP.sameName n "Transfer-Encoding"
   || HTTP.sameName n "Connection"
 
-nameByte : Int -> Bool
-nameByte c =
-  (c >= 48 && c <= 57)
-  || (c >= 65 && c <= 90)
-  || (c >= 97 && c <= 122)
-  || List.any
-    (\p -> p == c)
-    [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
-
 valueByte : Int -> Bool
 valueByte c = not (c == 0 || c == 10 || c == 13)
 
-everyByte : (Int -> Bool) -> String -> Bool
-everyByte p s = Bytes.foldl (\ok c -> ok && p (UInt8.toInt c)) True (Bytes.fromString s)
-
 headerFits : (String, String) -> Bool
-headerFits (n, v) = String.length n > 0 && everyByte nameByte n && everyByte valueByte v
+headerFits (n, v) = HTTP.isToken n && String.foldBytes (\ok c -> ok && valueByte c) True v
 
 -- | Whether headers can be written as they are: each name a token, as
 -- | RFC 9110 says (letters, digits and ``!#$%&'*+-.^_`|~``), and each
@@ -692,8 +680,8 @@ headersFit hs = List.all headerFits hs
 
 -- | What a response is written as where a header of it cannot be
 -- | (`headersFit`): `500`, nothing of the response said.
-unwritable : Server.Response
-unwritable = Server.plain 500 "internal server error\n"
+unwritable : Handler.Response
+unwritable = Handler.plain 500 "internal server error\n"
 
 headerText : String -> (String, String) -> String
 headerText acc (n, v) = acc ^ n ^ ": " ^ v ^ "\r\n"
@@ -726,7 +714,7 @@ connectionLine connection = "Connection: " ^ connection ^ "\r\n"
 -- | status has a body), `Connection: connection` where that is not
 -- | empty, and its body where `withBody` (not for a `HEAD`); where a
 -- | header of it cannot be written (`headersFit`), `unwritable`.
--- | >>> debug (responseBytes "close" True (Server.plain 200 "hi"))
+-- | >>> debug (responseBytes "close" True (Handler.plain 200 "hi"))
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 2\", 13, 10, \"Connection: close\", 13, 10, 13, 10, \"hi\"]"
 -- | >>> debug (responseBytes "" False { status = 204, headers = [("Content-Length", "9")], body = b["x"] })
 -- | "b[\"HTTP/1.1 204 No Content\", 13, 10, 13, 10]"
@@ -734,14 +722,16 @@ connectionLine connection = "Connection: " ^ connection ^ "\r\n"
 -- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 22\", 13, 10, 13, 10, \"internal server error\", 10]"
 -- | >>> List.map (\h -> Bytes.asString (Bytes.slice 0 12 (responseBytes "" False { status = 200, headers = [h], body = Bytes.empty }))) [("X-B\n", "2"), ("X-C\r", "3"), ("X-D", "\x00"), ("X D", "4"), ("X-E", "5")]
 -- | ["HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 500", "HTTP/1.1 200"]
--- | >>> debug (responseBytes "" False (Server.setCookie (Server.cookieOf "sid" "a\r\nX: 1") (Server.redirect "/a\nX: 1")))
+-- | >>> debug (responseBytes "" False (Handler.redirect "/a\nX: 1"))
+-- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 22\", 13, 10, 13, 10]"
+-- | >>> debug (responseBytes "" False (Handler.setCookie { Handler.cookieOf "sid" "abc" | path = "/; Domain=x" } (Handler.plain 200 "ok")))
 -- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Type: text/plain; charset=utf-8\", 13, 10, \"Content-Length: 22\", 13, 10, 13, 10]"
 responseBytes : (connection : String)
               -> (withBody : Bool)
-              -> Server.Response
+              -> Handler.Response
               -> Bytes
 responseBytes connection withBody given =
-  let res : Server.Response = if headersFit given.headers then given else unwritable in
+  let res : Handler.Response = if headersFit given.headers then given else unwritable in
   let none = bodiless res.status in
   let head =
     headWith
@@ -784,7 +774,7 @@ chunk b =
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Type: text/event-stream\", 13, 10, \"Transfer-Encoding: chunked\", 13, 10, 13, 10]"
 -- | >>> debug (streamedHead "close" False { status = 200, headers = Nil })
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
-streamedHead : (connection : String) -> (chunked : Bool) -> Server.Head -> Bytes
+streamedHead : (connection : String) -> (chunked : Bool) -> Handler.Head -> Bytes
 streamedHead connection chunked head =
   if not (headersFit head.headers) then unwritableHead
   else Bytes.fromString
@@ -803,7 +793,7 @@ streamedHead connection chunked head =
 -- | "b[\"HTTP/1.1 200 OK\", 13, 10, \"Content-Length: 3\", 13, 10, 13, 10]"
 -- | >>> debug (sizedHead "" { status = 200, headers = [("Content-Length", "3\r\nX: 1")] })
 -- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Length: 0\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
-sizedHead : (connection : String) -> Server.Head -> Bytes
+sizedHead : (connection : String) -> Handler.Head -> Bytes
 sizedHead connection head =
   if not (headersFit head.headers) then unwritableHead
   else Bytes.fromString
@@ -825,7 +815,7 @@ sizedHead connection head =
 -- | "b[\"HTTP/1.1 101 Switching Protocols\", 13, 10, \"Connection: Upgrade\", 13, 10, \"Upgrade: websocket\", 13, 10, 13, 10]"
 -- | >>> debug (takeoverHead { status = 101, headers = [("Upgrade", "websocket\r\nX: 1")] })
 -- | "b[\"HTTP/1.1 500 Internal Server Error\", 13, 10, \"Content-Length: 0\", 13, 10, \"Connection: close\", 13, 10, 13, 10]"
-takeoverHead : Server.Head -> Bytes
+takeoverHead : Handler.Head -> Bytes
 takeoverHead head =
   if not (headersFit head.headers) then unwritableHead
   else Bytes.fromString
@@ -845,7 +835,7 @@ connectionSays token ((n, v) :: rest) =
 -- | Whether a request's connection is kept after its response, as the
 -- | request asks: HTTP/1.1's unless it says `Connection: close`,
 -- | HTTP/1.0's where it says `Connection: keep-alive`.
-keptAlive : Server.Request -> Bool
+keptAlive : Handler.Request -> Bool
 keptAlive r =
   if r.version == "HTTP/1.1" then not (connectionSays "close" r.headers)
   else connectionSays "keep-alive" r.headers
@@ -853,6 +843,6 @@ keptAlive r =
 -- | What a response to the request says of its connection, closed
 -- | where `close`: `close`; else kept, `keep-alive` where HTTP/1.0 has
 -- | to be told so, and nothing to HTTP/1.1.
-connectionWord : Server.Request -> Bool -> String
+connectionWord : Handler.Request -> Bool -> String
 connectionWord r True = "close"
 connectionWord r False = if r.version == "HTTP/1.0" then "keep-alive" else ""

@@ -1,0 +1,711 @@
+-- For a handler of HTTP requests: a request as a server is sent it,
+-- read, and its response made.  No socket is read or written here:
+-- std.http.server serves, and std.http.router routes.  Import it by
+-- a name, `import std.http.handler as Handler`.
+--
+-- A handler reads a request's path as its segments, a list to match
+-- on with the method, `case (r.method, Handler.segments r)` and a branch
+-- `("GET", ["rooms", name])`; its query by a key (`query`, `queryAll`),
+-- or whole (`queries`); a form posted by a field (`formValue`), or whole
+-- (`form`); a header by its name (`header`); a cookie by its name
+-- (`cookie`).  It answers with text (`plain`), with `json`, with `html`,
+-- by a `redirect`, and a method a path has not with `notAllowed`, its
+-- `Allow` the methods it has; `setCookie` adds a cookie to a response, and
+-- `clearCookie` lets one go;
+-- `compressed` answers in gzip a request that takes it.
+--
+-- ```haskell
+-- import json as JSON
+-- import std.http.handler as Handler
+--
+-- -- | a room, by its name: its name as JSON to a `GET`, 405 to another
+-- -- | method; any other path, 404
+-- room : Handler.Request -> Handler.Response
+-- room r = case (r.method, Handler.segments r) of
+--   ("GET", ["rooms", name]) ->
+--     Handler.json 200 (JSON.obj [JSON.kv "room" (JString name)])
+--   (_, ["rooms", name]) -> Handler.notAllowed ["GET"]
+--   _ -> Handler.plain 404 "no such room\n"
+-- ```
+
+module std.http.handler
+  ( Request
+  , Response
+  , Head
+  , header
+  , plain
+  , json
+  , notAllowed
+  , html
+  , redirect
+  , segments
+  , queries
+  , queryAll
+  , query
+  , form
+  , formValue
+  , cookies
+  , cookie
+  , Cookie
+  , SameSite(..)
+  , cookieOf
+  , setCookie
+  , clearCookie
+  , httpDate
+  , acceptsGzip
+  , compressible
+  , encodable
+  , varying
+  , gzipped
+  , compressed
+  )
+
+import bytes as Bytes
+import json as JSON
+import std.gzip as Gzip
+import std.http as HTTP
+import std.instant as Instant
+import std.localdate as LocalDate
+import std.net as Net
+import std.url as URL
+import string as String
+import uint8 as UInt8
+
+-- | A request, as a server is sent it: its method (`GET`), its target as
+-- | the request line says it (`/items?id=3`), its version (`HTTP/1.1`),
+-- | its headers (a name and a value each, in their order), its body,
+-- | and where it came from.  (std.http's `Request` is a client's: a URL, a
+-- | time to wait, redirects followed.)
+type Request =
+  { method : String
+  , target : String
+  , version : String
+  , headers : List (String, String)
+  , body : Bytes
+  , peer : Net.Address
+  }
+
+-- | A response: its status, its headers (a name and a value each, sent
+-- | in their order), and its body: std.http's, as a client is sent it.
+type Response = HTTP.Response
+
+-- | What a reply that is not whole begins with, before its body or the
+-- | connection taken over: its status, and its headers.
+type Head = { status : Int, headers : List (String, String) }
+
+-- (the first header named `name`'s value)
+headerIn : String -> List (String, String) -> Maybe String
+headerIn name [] = Nothing
+headerIn name ((n, v) :: rest) = if HTTP.sameName name n then Just v else headerIn name rest
+
+-- (a `GET` of the target, from nowhere: for the examples)
+asking : String -> Request
+asking target =
+  { method = "GET"
+  , target = target
+  , version = "HTTP/1.1"
+  , headers = [("Host", "x"), ("X-Y", "z")]
+  , body = Bytes.empty
+  , peer = { host = "::1", port = 1 }
+  }
+
+-- (a form posted, its body this text: for the examples)
+posting : String -> Request
+posting body = { asking "/" | method = "POST", body = Bytes.fromString body }
+
+-- | The first header of that name, its case not minded (an ASCII
+-- | name's), if there is one.
+header : String -> Request -> Maybe String
+header name r = headerIn name r.headers
+
+-- | A response of text, `text/plain`, UTF-8.
+-- | >>> (plain 404 "no such item").headers
+-- | [MkPair "Content-Type" "text/plain; charset=utf-8"]
+plain : Int -> String -> Response
+plain status t =
+  { status = status
+  , headers = [("Content-Type", "text/plain; charset=utf-8")]
+  , body = Bytes.fromString t
+  }
+
+-- | A response of JSON, `application/json`: the value as `JSON.stringify`
+-- | writes it, and a line's end.
+-- | >>> Bytes.asString (json 200 (JSON.obj [JSON.kv "ok" (JBool True)])).body
+-- | "{\"ok\":true}\n"
+-- | >>> (json 201 JNull).headers
+-- | [MkPair "Content-Type" "application/json"]
+json : Int -> JSON.Json -> Response
+json status j =
+  { status = status
+  , headers = [("Content-Type", "application/json")]
+  , body = Bytes.fromString (JSON.stringify j ^ "\n")
+  }
+
+-- | `405 Method Not Allowed`, its `Allow` the methods the path has, as
+-- | they are given.
+-- | >>> (notAllowed ["GET", "HEAD"]).headers
+-- | [MkPair "Content-Type" "text/plain; charset=utf-8", MkPair "Allow" "GET, HEAD"]
+-- | >>> (notAllowed ["POST"]).status
+-- | 405
+notAllowed : List String -> Response
+notAllowed methods =
+  { status = 405
+  , headers =
+      [ ("Content-Type", "text/plain; charset=utf-8")
+      , ("Allow", String.join ", " methods)
+      ]
+  , body = Bytes.fromString "method not allowed\n"
+  }
+
+-- | A response of HTML, `text/html`, UTF-8, the text as it is written:
+-- | what is not markup escaped first (std.html's `escape`).
+-- | >>> (html 200 "<p>hi</p>").headers
+-- | [MkPair "Content-Type" "text/html; charset=utf-8"]
+html : Int -> String -> Response
+html status t =
+  { status = status
+  , headers = [("Content-Type", "text/html; charset=utf-8")]
+  , body = Bytes.fromString t
+  }
+
+-- | A redirect to `location`, a path or a URL: `303 See Other` (the
+-- | client then asks for it by `GET`, as after a form posted), or
+-- | `status` (`301` moved for good, `307` asked again by the same method).
+-- | >>> (redirect "/todos").headers
+-- | [MkPair "Location" "/todos", MkPair "Content-Type" "text/plain; charset=utf-8"]
+-- | >>> (redirect (status := 301) "/new").status
+-- | 301
+redirect : {status : Int := 303} -> (location : String) -> Response
+redirect location =
+  { status = status
+  , headers =
+      [ ("Location", location)
+      , ("Content-Type", "text/plain; charset=utf-8")
+      ]
+  , body = Bytes.fromString ("see " ^ location ^ "\n")
+  }
+
+-- Paths and queries
+--------------------------------------------------------------------------------
+
+-- (where a string ends, at the first `stop` in it or else at its end)
+endAt : String -> String -> Int
+endAt stop s = fromMaybe (String.length s) (String.indexOf stop 0 s)
+
+-- (what is before the first `stop`; all, where there is none)
+beforeFirst : String -> String -> String
+beforeFirst stop s = String.slice 0 (endAt stop s) s
+
+-- (what is after the first `stop`; "", where there is none)
+afterFirst : String -> String -> String
+afterFirst stop s = String.slice (min (endAt stop s + 1) (String.length s)) (String.length s) s
+
+-- (a target's path: what is before its `?` and its `#`)
+pathOf : String -> String
+pathOf t = beforeFirst "?" (beforeFirst "#" t)
+
+-- (a target's query: what is after its `?`, before its `#`)
+queryOf : String -> String
+queryOf t = afterFirst "?" (beforeFirst "#" t)
+
+-- (the pieces without the first, where it is empty)
+emptyFirstDropped : List String -> List String
+emptyFirstDropped ("" :: rest) = rest
+emptyFirstDropped pieces = pieces
+
+-- (a segment unescaped; as it is written where an escape is broken)
+segmentRead : String -> String
+segmentRead s = fromMaybe s (URL.unescape s)
+
+-- | The segments of a request's path, to match on (`["rooms", name]`):
+-- | the target's path, before its `?` and its `#`, split at each `/`, each
+-- | piece unescaped after -- so `%2F` is a `/` in a segment, not between
+-- | two -- and a `+` kept.  The empty piece before the first `/` is not
+-- | a segment, nor one after a last `/`: `/rooms/` is `/rooms`'s, and `/`
+-- | has none.  An empty segment between two `/`s is kept (`""`).  A
+-- | piece whose `%` is not followed by two hex digits is as written.
+-- | >>> List.map (\t -> segments (asking t)) ["/rooms/lobby/events", "/rooms/", "/", "/files/a%2Fb+c%20d", "/a//b?x=1#top", "/a/%zz"]
+-- | [["rooms", "lobby", "events"], ["rooms"], [], ["files", "a/b+c d"], ["a", "", "b"], ["a", "%zz"]]
+segments : Request -> List String
+segments r =
+  pathOf r.target
+  |> String.split "/"
+  |> emptyFirstDropped
+  |> List.reverse
+  |> emptyFirstDropped
+  |> List.reverse
+  |> List.map segmentRead
+
+-- | A request's query, its keys and values in order, as `URL.parseQuery`
+-- | reads them: `+` a space, an escape its byte, a key without `=` a
+-- | value of `""`, a key given twice twice.  A query that does not read
+-- | (a `%` not followed by two hex digits) has none; no `?`, none.
+-- | >>> List.map (\t -> queries (asking t)) ["/a?x=1&y=a+b%26", "/a?", "/a", "/a?a&b=1", "/a?k=1&k=2#f", "/a?x=%zz&y=1"]
+-- | [[MkPair ("x") ("1"), MkPair ("y") ("a b&")], [], [], [MkPair ("a") (""), MkPair ("b") ("1")], [MkPair ("k") ("1"), MkPair ("k") ("2")], []]
+queries : Request -> List (String, String)
+queries r = fromMaybe Nil (URL.parseQuery (queryOf r.target))
+
+-- | The values a key of a request's query is given, in order.
+-- | >>> List.map (\k -> queryAll k (asking "/a?k=1&b&k=2")) ["k", "b", "z"]
+-- | [["1", "2"], [""], []]
+queryAll : String -> Request -> List String
+queryAll key r = queries r |> List.keepIf (\kv -> fst kv == key) |> List.map snd
+
+-- | The first value a key of a request's query is given, if it is given
+-- | one: a key without `=` is given `""`.
+-- | >>> List.map (\k -> query k (asking "/a?k=1&b&k=2")) ["k", "b", "z"]
+-- | [Just ("1"), Just (""), Nothing]
+query : String -> Request -> Maybe String
+query key r = queries r |> List.lookup key
+
+-- | A form's fields as a browser posts them, its body
+-- | `application/x-www-form-urlencoded`: the body read as a query is, by
+-- | `URL.parseQuery`, the keys and values in order.  A body that does
+-- | not read so has none.  (A form posted as `multipart/form-data`,
+-- | with files, is std.multipart's.)
+-- | >>> form (posting "title=milk+and+eggs&done=on")
+-- | [MkPair ("title") ("milk and eggs"), MkPair ("done") ("on")]
+form : Request -> List (String, String)
+form r = fromMaybe Nil (URL.parseQuery (Bytes.asString r.body))
+
+-- | The first value a field of a form posted is given, if it is given
+-- | one.
+-- | >>> formValue "done" (posting "title=milk&done=on")
+-- | Just ("on")
+formValue : String -> Request -> Maybe String
+formValue key r = form r |> List.lookup key
+
+-- Dates
+--------------------------------------------------------------------------------
+
+-- (a number below 100, two digits)
+twoDigits : Int -> String
+twoDigits n = if n < 10 then "0" ^ debug n else debug n
+
+-- (a year, four digits)
+fourDigits : Int -> String
+fourDigits y =
+  if y < 10 then "000" ^ debug y
+  else if y < 100 then "00" ^ debug y
+  else if y < 1000 then "0" ^ debug y
+  else debug y
+
+-- (the day of the week, so many days after 1 January 1970, a Thursday)
+weekday : Int -> String
+weekday days = case (days % 7 + 7) % 7 of
+  0 -> "Thu"
+  1 -> "Fri"
+  2 -> "Sat"
+  3 -> "Sun"
+  4 -> "Mon"
+  5 -> "Tue"
+  _ -> "Wed"
+
+monthName : Int -> String
+monthName m =
+  fromMaybe
+    "Jan"
+    (List.head
+       (List.drop
+          (m - 1)
+          [ "Jan"
+          , "Feb"
+          , "Mar"
+          , "Apr"
+          , "May"
+          , "Jun"
+          , "Jul"
+          , "Aug"
+          , "Sep"
+          , "Oct"
+          , "Nov"
+          , "Dec"
+          ]))
+
+-- | An instant as HTTP writes a date (RFC 9110's fixed form, in GMT): a
+-- | `Date`'s, a `Last-Modified`'s, a cookie's `Expires`.
+-- | >>> httpDate (Instant.fromUnixSeconds 784111777)
+-- | "Sun, 06 Nov 1994 08:49:37 GMT"
+-- | >>> httpDate Instant.epoch
+-- | "Thu, 01 Jan 1970 00:00:00 GMT"
+httpDate : Instant.Instant -> String
+httpDate t =
+  let seconds = Instant.unixSeconds t in
+  let days = (seconds - ((seconds % 86400 + 86400) % 86400)) / 86400 in
+  let inDay = seconds - days * 86400 in
+  let date = LocalDate.fromEpochDays days in
+  weekday days
+  ^ ", "
+  ^ twoDigits (LocalDate.day date)
+  ^ " "
+  ^ monthName (LocalDate.month date)
+  ^ " "
+  ^ fourDigits (LocalDate.year date)
+  ^ " "
+  ^ twoDigits (inDay / 3600)
+  ^ ":"
+  ^ twoDigits (inDay % 3600 / 60)
+  ^ ":"
+  ^ twoDigits (inDay % 60)
+  ^ " GMT"
+
+-- Cookies
+--------------------------------------------------------------------------------
+
+-- (each `%XX` of a cookie's value the byte it is, a `%` before anything
+-- else kept)
+decoded : String -> String
+decoded v = case String.split "%" v of
+  [] -> ""
+  before :: rest -> before ^ String.join "" (List.map afterPercent rest)
+  where
+  afterPercent : String -> String
+  afterPercent t = case URL.unescape ("%" ^ String.slice 0 2 t) of
+    Just byte -> byte ^ String.slice 2 (String.length t) t
+    Nothing -> "%" ^ t
+
+-- (a cookie pair of a `Cookie` header, `name=value`, a value's quotes
+-- taken off and its escapes read; none where there is no `=`)
+pairOf : String -> List (String, String)
+pairOf t = case String.indexOf "=" 0 t of
+  Just i ->
+    [ ( String.trim (String.slice 0 i t)
+      , decoded (unquoted (String.trim (String.slice (i + 1) (String.length t) t)))
+      )
+    ]
+  Nothing -> []
+  where
+  unquoted : String -> String
+  unquoted v =
+    if String.length v >= 2
+       && String.slice 0 1 v == "\""
+       && String.slice (String.length v - 1) (String.length v) v == "\""
+    then String.slice 1 (String.length v - 1) v
+    else v
+
+-- | The request's cookies, a name and a value each, in the order sent:
+-- | its `Cookie` headers', each `%XX` of a value read as the byte it is,
+-- | as `setCookie` writes it, and any other `%` kept.
+-- | >>> cookies { asking "/" | headers = [("Cookie", "sid=abc; theme=\"dark\""), ("cookie", "n=1")] }
+-- | [MkPair "sid" "abc", MkPair "theme" "dark", MkPair "n" "1"]
+-- | >>> cookies { asking "/" | headers = [("Cookie", "a=x%3B%20y%25; b=100%; c=%zz%4%41")] }
+-- | [MkPair "a" "x; y%", MkPair "b" "100%", MkPair "c" "%zz%4A"]
+-- | >>> cookies (asking "/")
+-- | []
+cookies : Request -> List (String, String)
+cookies r =
+  r.headers
+  |> List.keepIf (\h -> HTTP.sameName (fst h) "Cookie")
+  |> List.concatMap (\h -> String.split ";" (snd h))
+  |> List.concatMap pairOf
+
+-- | The first cookie of that name, if the request has one.
+-- | >>> cookie "sid" { asking "/" | headers = [("Cookie", "a=1; sid=abc")] }
+-- | Just "abc"
+cookie : String -> Request -> Maybe String
+cookie name r = cookies r |> List.lookup name
+
+-- | To which requests from other sites a cookie is sent: to none
+-- | (`Strict`); to a link followed and no other (`Lax`); to all (`None`);
+-- | or as the browser will, nothing said (`Unsaid`).
+data SameSite = Strict | Lax | None | Unsaid
+
+-- | A cookie to set: its name and value, the path and the domain it is
+-- | sent back to (`""`, not said), how many seconds it is kept
+-- | (`Nothing`, until the browser is closed; 0 or less, let go of at
+-- | once), whether it is sent over HTTPS alone (`secure`), kept from the
+-- | page's scripts (`httpOnly`), and to which requests from other sites
+-- | it is sent (`sameSite`).
+type Cookie =
+  { name : String
+  , value : String
+  , path : String
+  , domain : String
+  , maxAge : Maybe Int
+  , secure : Bool
+  , httpOnly : Bool
+  , sameSite : SameSite
+  }
+
+-- | A cookie of this name and value, for every path of the site, kept
+-- | from scripts, sent to requests from other sites as `Lax` says, until
+-- | the browser is closed: `{ Handler.cookieOf "sid" id | maxAge = Just
+-- | 3600, secure = True }` for another.
+cookieOf : String -> String -> Cookie
+cookieOf name value =
+  { name = name
+  , value = value
+  , path = "/"
+  , domain = ""
+  , maxAge = Nothing
+  , secure = False
+  , httpOnly = True
+  , sameSite = Lax
+  }
+
+-- (a cookie's value as it is written: each byte that is not RFC 6265's
+-- cookie-octet, and `%`, as `%XX`)
+encoded : String -> String
+encoded v = String.foldBytes (\acc c -> acc ^ octet c) "" v
+  where
+  octet : Int -> String
+  octet c =
+    let byte = String.fromByte (UInt8.fromInt c) in
+    if c <= 32 || c >= 127 || String.contains byte "\",;\\%"
+    then URL.escapePath byte
+    else byte
+
+-- (whether a path or a domain can be an attribute's value: ASCII, no
+-- control byte and no `;`)
+attributeFits : String -> Bool
+attributeFits s = String.foldBytes (\ok c -> ok && c >= 32 && c < 127 && c /= 59) True s
+
+-- (whether a cookie goes over HTTPS alone, as it says or as a browser
+-- asks of its `SameSite=None`)
+securely : SameSite -> Bool -> Bool
+securely None _ = True
+securely _ secure = secure
+
+-- (a cookie with what a browser asks of it, or drops it)
+asBrowsersAsk : Cookie -> Cookie
+asBrowsersAsk c =
+  let name = String.toLower c.name in
+  if String.startsWith "__host-" name
+  then { c | secure = True, path = "/", domain = "" }
+  else { c | secure = String.startsWith "__secure-" name || securely c.sameSite c.secure }
+
+sameSiteText : SameSite -> String
+sameSiteText Strict = "; SameSite=Strict"
+sameSiteText Lax = "; SameSite=Lax"
+sameSiteText None = "; SameSite=None"
+sameSiteText Unsaid = ""
+
+-- (a cookie as a `Set-Cookie` header's value)
+cookieText : Cookie -> String
+cookieText c =
+  c.name
+  ^ "="
+  ^ encoded c.value
+  ^ (if c.path == "" then "" else "; Path=" ^ c.path)
+  ^ (if c.domain == "" then "" else "; Domain=" ^ c.domain)
+  ^ maybe "" (\n -> "; Max-Age=" ^ debug n) c.maxAge
+  ^ (if c.secure then "; Secure" else "")
+  ^ (if c.httpOnly then "; HttpOnly" else "")
+  ^ sameSiteText c.sameSite
+
+-- (a cookie's header; one with no name, which no server writes, where
+-- the cookie's name, path or domain is not one)
+cookieHeader : Cookie -> (String, String)
+cookieHeader c =
+  if HTTP.isToken c.name && attributeFits c.path && attributeFits c.domain
+  then ("Set-Cookie", cookieText c)
+  else ("", "")
+
+-- | The response, and a cookie it sets: a `Set-Cookie` header after its
+-- | others.  Its value is any string, `cookie` reading it back: a byte a
+-- | cookie cannot have, and `%`, is written `%XX`.
+-- | >>> (plain 200 "ok" |> setCookie { cookieOf "sid" "abc" | maxAge = Just 60, secure = True }).headers
+-- | [MkPair "Content-Type" "text/plain; charset=utf-8", MkPair "Set-Cookie" "sid=abc; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=Lax"]
+-- | >>> List.map snd (setCookie (cookieOf "theme" "dark; Domain=é, 5%") { status = 200, headers = [], body = Bytes.empty }).headers
+-- | ["theme=dark%3B%20Domain=%C3%A9%2C%205%25; Path=/; HttpOnly; SameSite=Lax"]
+-- |
+-- | What a browser asks of a cookie, or drops it, is written whether it
+-- | is said or not: `Secure` where `sameSite` is `None` or the name
+-- | starts with `__Secure-` or `__Host-`, and for `__Host-` the path `/`
+-- | and no domain.
+-- | >>> List.map (\c -> cookieText (asBrowsersAsk c)) [{ cookieOf "a" "1" | sameSite = None }, { cookieOf "__Secure-a" "1" | sameSite = Unsaid }, { cookieOf "__Host-a" "1" | path = "/x", domain = "example.com" }]
+-- | ["a=1; Path=/; Secure; HttpOnly; SameSite=None", "__Secure-a=1; Path=/; Secure; HttpOnly", "__Host-a=1; Path=/; Secure; HttpOnly; SameSite=Lax"]
+-- |
+-- | A name that is not a token, or a path or a domain with a `;`, a
+-- | control byte or a byte not ASCII's, is a mistake of the program's:
+-- | the response is then one that cannot be written, and the server
+-- | answers `500`.
+-- | >>> List.map (\c -> fst (cookieHeader c)) [cookieOf "a b" "1", cookieOf "" "1", { cookieOf "a" "1" | path = "/; Secure" }, { cookieOf "a" "1" | domain = "x\n" }, cookieOf "a" "1"]
+-- | ["", "", "", "", "Set-Cookie"]
+setCookie : Cookie -> Response -> Response
+setCookie c res = { res | headers = res.headers ++ [cookieHeader (asBrowsersAsk c)] }
+
+-- | The response, and a cookie the browser is to let go of: given the
+-- | cookie as it was set, as a browser keeps apart those of one name and
+-- | another path or domain.  Its value is not sent.
+-- | >>> List.map snd (clearCookie { cookieOf "sid" "abc" | path = "/app", maxAge = Just 60 } { status = 200, headers = [], body = Bytes.empty }).headers
+-- | ["sid=; Path=/app; Max-Age=0; HttpOnly; SameSite=Lax"]
+clearCookie : Cookie -> Response -> Response
+clearCookie c res = setCookie { c | value = "", maxAge = Just 0 } res
+
+-- | Whether a request takes a body in gzip: its `Accept-Encoding` names
+-- | `gzip` (or `x-gzip`), or `*` where it does not, with a weight not 0.
+-- | >>> List.map (\(v : String) -> acceptsGzip { asking "/" | headers = [("Accept-Encoding", v)] }) ["gzip, deflate, br", "br;q=1.0, GZIP;q=0.5", "deflate, *;q=0.1", "gzip;q=0, *", "gzip; q=0.000", "identity", ""]
+-- | [True, True, True, False, False, False, False]
+-- | >>> acceptsGzip (asking "/")
+-- | False
+acceptsGzip : Request -> Bool
+acceptsGzip r =
+  let codings : List (String, Bool) =
+    List.map
+      weighed
+      (String.split
+         ","
+         (String.toLower (maybe "" id (header "accept-encoding" r))))
+  in
+  case List.find (\c -> fst c == "gzip" || fst c == "x-gzip") codings of
+  Just c -> snd c
+  Nothing -> List.any (\c -> fst c == "*" && snd c) codings
+  where
+  nothing : String -> Bool
+  nothing weight = String.replace "0" "" (String.replace "." "" weight) == ""
+  taken : List String -> Bool
+  taken [] = True
+  taken (p :: rest) =
+    let param = String.trim p in
+    if String.startsWith "q=" param
+    then not
+        (nothing (String.trim (String.slice 2 (String.length param) param)))
+    else taken rest
+  weighed : String -> (String, Bool)
+  weighed item = case String.split ";" item of
+    [] -> ("", False)
+    name :: params -> (String.trim name, taken params)
+
+-- | Whether a body of the type is worth compressing: text, JSON, XML,
+-- | JavaScript, WebAssembly and what is made of them (`+json`, `+xml`),
+-- | not what is compressed already -- images, video, archives.
+-- | >>> List.map compressible ["text/html; charset=utf-8", "Application/JSON", "image/svg+xml", "application/problem+json", "application/wasm", "image/png", "application/zip", "application/octet-stream", ""]
+-- | [True, True, True, True, True, False, False, False, False]
+compressible : (contentType : String) -> Bool
+compressible contentType =
+  let kind =
+    String.trim
+      (String.toLower (maybe "" id (List.head (String.split ";" contentType))))
+  in
+  String.startsWith "text/" kind
+  || String.endsWith "+json" kind
+  || String.endsWith "+xml" kind
+  || List.any
+    (\known -> known == kind)
+    [ "application/json"
+    , "application/javascript"
+    , "application/xml"
+    , "application/wasm"
+    , "application/x-ndjson"
+    , "application/x-www-form-urlencoded"
+    , "application/manifest+json"
+    , "image/bmp"
+    , "image/x-icon"
+    , "image/vnd.microsoft.icon"
+    ]
+
+-- | A body shorter than this, in bytes, is sent as it is: under about
+-- | a packet's worth gzip saves no packet and costs its 18 bytes.
+compressedFrom : Int
+compressedFrom = 1024
+
+-- | Whether a body under the head may be sent in gzip: of a type worth
+-- | it (`compressible`), and not one that has a `Content-Encoding` or a
+-- | `Content-Range` already, or `Cache-Control: no-transform`, or is of
+-- | a status that has no body or is a part's (`206`).
+-- | >>> List.map (\(headers : List (String, String)) -> encodable { status = 200, headers = headers }) [[("Content-Type", "text/html")], [("Content-Type", "image/png")], [("Content-Type", "text/html"), ("Content-Encoding", "br")], [("Content-Type", "text/html"), ("Cache-Control", "public, no-transform")], []]
+-- | [True, False, False, False, False]
+-- | >>> List.map (\(status : Int) -> encodable { status = status, headers = [("Content-Type", "text/html")] }) [200, 404, 206, 204, 304]
+-- | [True, True, False, False, False]
+encodable : Head -> Bool
+encodable h =
+  not
+    (h.status < 200
+     || h.status == 204
+     || h.status == 206
+     || h.status == 304
+     || has "content-encoding"
+     || has "content-range"
+     || String.contains
+       "no-transform"
+       (String.toLower (maybe "" id (headerIn "cache-control" h.headers)))
+     || not (compressible (maybe "" id (headerIn "content-type" h.headers))))
+  where
+  has : String -> Bool
+  has name = maybe False (\v -> True) (headerIn name h.headers)
+
+-- | The head, saying its body is as the request's `Accept-Encoding` has
+-- | it, for a cache between: `Vary: Accept-Encoding`, after what it
+-- | varies by already.
+-- | >>> List.map (\(headers : List (String, String)) -> (varying { status = 200, headers = headers }).headers) [[], [("Vary", "Origin")], [("vary", "accept-encoding")], [("Vary", "*")]]
+-- | [[MkPair "Vary" "Accept-Encoding"], [MkPair "Vary" "Origin, Accept-Encoding"], [MkPair "vary" "accept-encoding"], [MkPair "Vary" "*"]]
+varying : Head -> Head
+varying h = case headerIn "vary" h.headers of
+  Nothing -> { h | headers = h.headers ++ [("Vary", "Accept-Encoding")] }
+  Just vary ->
+    if named vary then h
+    else { h
+         | headers =
+             List.map
+               (\field ->
+                  if HTTP.sameName (fst field) "Vary"
+                  then (fst field, snd field ^ ", Accept-Encoding")
+                  else field)
+               h.headers
+         }
+  where
+  named : String -> Bool
+  named vary =
+    List.any
+      (\field ->
+         let name = String.toLower (String.trim field) in
+         name == "accept-encoding" || name == "*")
+      (String.split "," vary)
+
+-- | The head of a body sent in gzip: `Content-Encoding: gzip`, `varying`,
+-- | its `ETag` made weak -- the bytes no longer those it named -- and no
+-- | `Content-Length`, which was the body's before.
+-- | >>> (gzipped { status = 200, headers = [("Content-Type", "text/plain"), ("Content-Length", "2100"), ("ETag", "\"v1\"")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "ETag" "W/\"v1\"", MkPair "Vary" "Accept-Encoding", MkPair "Content-Encoding" "gzip"]
+gzipped : Head -> Head
+gzipped h =
+  let varied =
+    varying
+      { h
+      | headers =
+          List.map
+            weakened
+            (List.keepIf
+               (\field -> not (HTTP.sameName (fst field) "Content-Length"))
+               h.headers)
+      }
+  in
+  { varied | headers = varied.headers ++ [("Content-Encoding", "gzip")] }
+  where
+  weakened : (String, String) -> (String, String)
+  weakened field =
+    if HTTP.sameName (fst field) "ETag"
+       && not (String.startsWith "W/" (snd field))
+    then (fst field, "W/" ^ snd field)
+    else field
+
+-- | The response as the request takes it: its body in gzip
+-- | (`Content-Encoding: gzip`) where the request takes gzip
+-- | (`acceptsGzip`), the body is of a type worth it (`compressible`), a
+-- | kibibyte or more, and shorter in gzip; else as it is.  A response
+-- | whose head is `encodable` says it could go either way (`varying`);
+-- | a compressed one's head is `gzipped`.
+-- | >>> (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("ETag", "\"v1\"")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "ETag" "W/\"v1\"", MkPair "Vary" "Accept-Encoding", MkPair "Content-Encoding" "gzip"]
+-- | >>> Bytes.length (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } (plain 200 (String.repeat 300 "hello, "))).body
+-- | 43
+-- | >>> Either.fold (\e -> 0) Bytes.length (Gzip.decompress (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } (plain 200 (String.repeat 300 "hello, "))).body)
+-- | 2100
+-- |
+-- | (a request that does not take gzip; then what is left alone: a short
+-- | body, an image, a part, a body encoded already, one not to be
+-- | transformed)
+-- | >>> (compressed (asking "/") { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Vary", "Origin")] }).headers
+-- | [MkPair "Content-Type" "text/plain", MkPair "Vary" "Origin, Accept-Encoding"]
+-- | >>> List.map (\(res : Response) -> (compressed { asking "/" | headers = [("Accept-Encoding", "gzip")] } res).headers == res.headers) [plain 200 "short", { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "image/png")] }, { plain 206 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain")] }, { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Content-Encoding", "br")] }, { plain 200 (String.repeat 300 "hello, ") | headers = [("Content-Type", "text/plain"), ("Cache-Control", "public, no-transform")] }]
+-- | [True, True, True, True, True]
+compressed : Request -> Response -> Response
+compressed r res =
+  let head : Head = { status = res.status, headers = res.headers } in
+  if Bytes.length res.body < compressedFrom || not (encodable head) then res
+  else if not (acceptsGzip r) then { res | headers = (varying head).headers }
+  else let packed = Gzip.compress res.body in
+       if Bytes.length packed >= Bytes.length res.body
+       then { res | headers = (varying head).headers }
+       else { res | headers = (gzipped head).headers, body = packed }

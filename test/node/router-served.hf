@@ -1,11 +1,12 @@
--- std.http.bocserver's `served`, its requests routed by
+-- std.http.server's `served`, its requests routed by
 -- std.http.router, by C alone: served on the port the arguments say,
 -- the address it listens on said; the test asks it, then sends it
 -- SIGINT, and the program ends, its listener closed.  Two routes on one
 -- path, `conflicting`, are said and nothing is listened on.  A request
 -- its handler never answers, `/never`, is answered after 300 ms; or,
 -- `unanswered`, not at all, its connection closed 300 ms after the
--- program is asked to end.
+-- program is asked to end.  A cookie set, `/keep`, is read back, `/kept`;
+-- one misnamed is not written.
 
 module test.node.router-served
 
@@ -13,9 +14,9 @@ import boc as BOC
 import co
 import custodian as Custodian
 import exception
-import std.http.bocserver as BocServer
-import std.http.router as Router using ((//))
 import std.http.server as Server
+import std.http.router as Router using ((//))
+import std.http.handler as Handler
 import std.io
 import std.net as Net
 import std.process
@@ -28,6 +29,9 @@ data Page
   | Sum Int Int
   | Boom
   | Never
+  | Kept String
+  | Shown
+  | Misnamed
 
 -- | What a handler throws.
 data Oops = MkOops String
@@ -38,6 +42,9 @@ pages = do
   Router.get (Router.path "sum" // Router.int // Router.int) Sum
   Router.get (Router.path "boom") Boom
   Router.get (Router.path "never") Never
+  Router.get (Router.path "keep" // Router.string) Kept
+  Router.get (Router.path "kept") Shown
+  Router.get (Router.path "misnamed") Misnamed
 
 twice : Router.Table Page
 twice = do
@@ -46,29 +53,34 @@ twice = do
 
 answered : {e : HFunctor}
          -> {{fx : exception Oops <: e}}
+         -> Handler.Request
          -> Page
-         -> Co e Server.Response
-answered (Hello name) = pure (Server.plain 200 ("hello, " ^ name ^ "\n"))
-answered (Sum a b) = pure (Server.plain 200 (debug (a + b) ^ "\n"))
-answered Boom = throw (MkOops "boom")
-answered Never = throw (MkOops "never")
+         -> Co e Handler.Response
+answered _ (Hello name) = pure (Handler.plain 200 ("hello, " ^ name ^ "\n"))
+answered _ (Sum a b) = pure (Handler.plain 200 (debug (a + b) ^ "\n"))
+answered _ Boom = throw (MkOops "boom")
+answered _ Never = throw (MkOops "never")
+answered _ (Kept value) =
+  pure (Handler.plain 200 "set\n" |> Handler.setCookie (Handler.cookieOf "kept" value))
+answered r Shown = pure (Handler.plain 200 (fromMaybe "none" (Handler.cookie "kept" r) ^ "\n"))
+answered _ Misnamed =
+  pure (Handler.plain 200 "set\n" |> Handler.setCookie (Handler.cookieOf "a;b" "1"))
 
 -- (what a handler threw, said to its client)
-thrownSaid : {e : HFunctor} -> Server.Request -> Oops -> Co e Server.Response
-thrownSaid r (MkOops why) =
-  pure (Server.plain 503 ("thrown at " ^ r.target ^ ": " ^ why ^ "\n"))
+thrownSaid : {e : HFunctor} -> Handler.Request -> Oops -> Co e Handler.Response
+thrownSaid r (MkOops why) = pure (Handler.plain 503 ("thrown at " ^ r.target ^ ": " ^ why ^ "\n"))
 
 handled : {e : HFunctor}
         -> {{bc : BOC.boc <: e}}
         -> Router.Routes Page
-        -> Server.Request
-        -> BocServer.Responder e Oops
+        -> Handler.Request
+        -> Server.Responder e Oops
         -> Co (exception Oops <+> e) Unit
 handled routes r respond = case Router.found r routes of
   Left refusal -> respond (Whole refusal)
   Right Never -> pure ()
   Right page -> do
-    res <- answered page
+    res <- answered r page
     respond (Whole res)
 
 -- (what `served` came to, said)
@@ -93,11 +105,10 @@ program : {e : HFunctor}
         -> Router.Table Page
         -> Co e Unit
 program port answerWithin table = case Router.compiled table of
-  Left conflicts ->
-    print ("not routed: " ^ String.join "; " (List.map show conflicts))
+  Left conflicts -> print ("not routed: " ^ String.join "; " (List.map show conflicts))
   Right routes -> do
     r <-
-      BocServer.served
+      Server.served
         (idle := 5000)
         (body := 16)
         (answerWithin := answerWithin)

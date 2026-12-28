@@ -20,7 +20,7 @@ boc. Which to reach for:
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
 | a handler of its own for "these two in parallel"                    | parallel                                                                |
-| an HTTP server                                                      | std.http.bocserver's `served`, its requests routed by std.http.router   |
+| an HTTP server                                                      | std.http.server's `served`, its requests routed by std.http.router   |
 
 boc is the runtime's: the others are libraries, and a program picks what
 it needs.
