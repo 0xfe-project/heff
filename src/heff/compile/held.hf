@@ -1,0 +1,642 @@
+-- Records held once, for the C backend: where a record is taken apart
+-- and built again on every way from where it is first read, whether it is
+-- held only here is asked once, there -- copied, if it is not -- and not
+-- at each field taken nor where it is built.  The fields built are kept in
+-- variables, so that what is built from it in turn reads them there and
+-- is the same cell, and are stored where the record is given up:
+--
+--   p = move p     -- p.x taken, p.x stored       hold p
+--   p = bounce p   -- p.x taken, p.x stored  →    x = ..; x = ..
+--   give p                                        p.x = x; give p
+--
+-- A record built here is held once from there, unasked.  A record is
+-- stored in, and what was known of it forgotten, before anything but a
+-- read of its fields; one with flat fields built anew is built as it was.
+
+module heff.compile.held
+
+import heff.compile.bounds as Bounds
+import heff.compile.owned as Owned
+import heff.compile.refcount as RefCount
+import heff.compile.supply
+
+-- | where a field is, if not in its cell: in a variable, and whether it is
+-- | known never to be flat; or taken, its place holding nothing
+data Place = InVar String Bool | Gone
+
+type Held = { cell : String, places : List (Int, Place) }
+
+-- | the records held only here, and those not to be, where only read
+type Open = { held : List Held, shared : List String }
+
+type Walked = { out : List RefCount.Statement, end : Maybe Open }
+
+nothingOpen : Open
+nothingOpen = { held = Nil, shared = Nil }
+
+heldIn : Open -> String -> Maybe Held
+heldIn o x = List.find (\(h : Held) -> h.cell == x) o.held
+
+isOpen : Open -> String -> Bool
+isOpen o x = List.any (\(h : Held) -> h.cell == x) o.held
+
+without : String -> Open -> Open
+without x o = { o | held = List.keepIf (\(h : Held) -> not (h.cell == x)) o.held }
+
+opening : String -> List (Int, Place) -> Open -> Open
+opening x ps o =
+  let rest : Open = without x o in
+  { rest | held = { cell = x, places = ps } :: rest.held }
+
+placeAt : Open -> String -> Int -> Maybe Place
+placeAt o x i = maybe Nothing (\(h : Held) -> List.lookup i h.places) (heldIn o x)
+
+movedTo : Int -> Place -> List (Int, Place) -> List (Int, Place)
+movedTo i p ps = (i, p) :: List.keepIf (\q -> not (fst q == i)) ps
+
+-- | a field read or taken: its record, its place, and whether taken
+data Read = MkRead String Int Bool
+
+readHere : RefCount.Value -> Maybe Read
+readHere (RField (RLocal x) i) = Just (MkRead x i False)
+readHere (RFieldV (RLocal x) i) = Just (MkRead x i False)
+readHere (RFieldU _ _ (RLocal x) i) = Just (MkRead x i False)
+readHere (RTakeField x i) = Just (MkRead x i True)
+readHere e = Nothing
+
+readsOf : RefCount.Value -> List Read
+readsOf e = maybe (List.concatMap readsOf (Owned.kids e)) (\r -> [r]) (readHere e)
+
+takes : String -> Read -> Bool
+takes x (MkRead y _ taken) = taken && x == y
+
+recordOf : Read -> String
+recordOf (MkRead x _ _) = x
+
+dropsIt : String -> RefCount.Drop -> Bool
+dropsIt x (MkDrop y _) = x == y
+
+lentTo : String -> RefCount.Operand -> Bool
+lentTo x (LentVar y ds) = x == y || List.any (dropsIt x) ds
+lentTo x a = False
+
+dropsInTest : String -> RefCount.Test -> Bool
+dropsInTest x (CondLet _ _ c ds) = List.any (dropsIt x) ds || dropsInTest x c
+dropsInTest x (CondNot c) = dropsInTest x c
+dropsInTest x (CondIf a b c) = dropsInTest x a || dropsInTest x b || dropsInTest x c
+dropsInTest x c = False
+
+namedHere : String -> RefCount.Value -> Bool
+namedHere x (RLocal y) = x == y
+namedHere x (RDup y) = x == y
+namedHere x (RRecIn y _ _ _ _ _ _ _) = x == y
+namedHere x (RCall _ _ _ args) = List.any (lentTo x) args
+namedHere x e = False
+
+-- | whether a record is used but to read its fields -- or, in a test, that
+-- | may not come to it, one is taken
+mutual
+  usedWhole : String -> RefCount.Value -> Bool
+  usedWhole x (RBool c) = usedInTest x c
+  usedWhole x e = case readHere e of
+    Just _ -> False
+    Nothing -> namedHere x e || List.any (usedWhole x) (Owned.kids e)
+
+  usedInTest : String -> RefCount.Test -> Bool
+  usedInTest x c =
+    dropsInTest x c
+    || List.any
+      (\e -> usedWhole x e || List.any (takes x) (readsOf e))
+      (Owned.condKids c)
+
+-- | what becomes first of a record on every way: built in; used whole;
+-- | nothing, the way going on, or not; or it is another variable's
+data Fate = Rebuilt | Used | Unmet | Ended | Named String
+
+ifUsed : Bool -> Fate -> Fate
+ifUsed used f = if used then Used else f
+
+bindFate : String -> String -> RefCount.Value -> Fate
+bindFate x y (RLocal z) = if x == z then Named y else Unmet
+bindFate x y (RRecIn z _ _ flat _ _ changed _) =
+  if List.any (\f -> usedWhole x (snd f)) changed then Used
+  else if x == z then ifUsed (flat > 0) Rebuilt
+  else Unmet
+bindFate x y e = ifUsed (usedWhole x e) Unmet
+
+bothFates : Fate -> Fate -> Fate
+bothFates Ended g = g
+bothFates f Ended = f
+bothFates Rebuilt Rebuilt = Rebuilt
+bothFates Rebuilt (Named y) = Named y
+bothFates (Named y) Rebuilt = Named y
+bothFates (Named y) (Named z) = ifUsed (not (y == z)) (Named y)
+bothFates Unmet Unmet = Unmet
+bothFates f g = Used
+
+endFate : Fate -> Fate
+endFate Unmet = Ended
+endFate (Named _) = Used
+endFate f = f
+
+valuesFate : String -> List RefCount.Value -> Fate
+valuesFate x es = ifUsed (List.any (usedWhole x) es) Ended
+
+statementFate : (String -> List RefCount.Statement -> Fate)
+              -> String
+              -> RefCount.Statement
+              -> Fate
+statementFate fate x (CDrop d) = ifUsed (dropsIt x d) Unmet
+statementFate fate x (CLet y e) = bindFate x y e
+statementFate fate x (CSet y e) = bindFate x y e
+statementFate fate x (CDecl _) = Unmet
+statementFate fate x (CIf c a b) = if usedInTest x c then Used else bothFates (fate x a) (fate x b)
+statementFate fate x (CSwitch e arms _) =
+  if usedWhole x e then Used
+  else List.foldl
+      (\acc arm -> bothFates acc (fate x (RefCount.caseArmBody arm)))
+      Ended
+      arms
+statementFate fate x (CReturn e) = endFate (bindFate x "" e)
+statementFate fate x (CInPlace f es) = valuesFate x (f :: es)
+statementFate fate x (CRoomed f es) = valuesFate x (f :: es)
+statementFate fate x (CTail f es) = valuesFate x (f :: es)
+statementFate fate x (CLoop _ es) = valuesFate x es
+statementFate fate x (CLoopTo _ _ es) = valuesFate x es
+statementFate fate x (CJump _ _ es) = valuesFate x es
+statementFate fate x CAbandon = Ended
+statementFate fate x (CLabel _) = Used
+statementFate fate x s = Unmet
+
+namedSince : String -> Fate -> Fate
+namedSince y Unmet = Named y
+namedSince y f = f
+
+fateOf : String -> List RefCount.Statement -> Fate
+fateOf x [] = Unmet
+fateOf x (s :: rest) = case statementFate fateOf x s of
+  Unmet -> fateOf x rest
+  Named y -> namedSince y (fateOf y rest)
+  f -> f
+
+isRebuilt : Fate -> Bool
+isRebuilt Rebuilt = True
+isRebuilt f = False
+
+-- | the values a statement computes itself
+valuesIn : RefCount.Statement -> List RefCount.Value
+valuesIn (CLet _ e) = [e]
+valuesIn (CSet _ e) = [e]
+valuesIn (CIf c _ _) = Owned.condKids c
+valuesIn (CSwitch e _ _) = [e]
+valuesIn (CReturn e) = [e]
+valuesIn (CInPlace f es) = f :: es
+valuesIn (CRoomed f es) = f :: es
+valuesIn (CTail f es) = f :: es
+valuesIn (CLoop _ es) = es
+valuesIn (CLoopTo _ _ es) = es
+valuesIn (CJump _ _ es) = es
+valuesIn s = Nil
+
+usedBy : RefCount.Statement -> String -> Bool
+usedBy (CDrop d) x = dropsIt x d
+usedBy (CIf c _ _) x = usedInTest x c
+usedBy (CLabel _) x = True
+usedBy s x = List.any (usedWhole x) (valuesIn s)
+
+holding : List RefCount.Statement -> Walked -> Read -> Walked
+holding ss w r = case w.end of
+  Nothing -> w
+  Just o ->
+    let x = recordOf r in
+    if isOpen o x || (List.elem x o.shared && not (takes x r)) then w
+    else if isRebuilt (fateOf x ss)
+    then { out = CHold x :: w.out, end = Just (opening x Nil o) }
+    else { out = w.out, end = Just { o | shared = x :: o.shared } }
+
+-- | the records read first here held only here, where each is built in
+held : Open -> RefCount.Statement -> List RefCount.Statement -> Walked
+held o s rest =
+  List.foldl
+    (holding (s :: rest))
+    { out = Nil, end = Just o }
+    (List.concatMap readsOf (valuesIn s))
+
+storedAt : String -> (Int, Place) -> RefCount.Statement
+storedAt x (i, InVar v _) = CStore x i (RLocal v)
+storedAt x (i, Gone) = CStore x i (RInt 0)
+
+stored : Held -> List RefCount.Statement
+stored h = List.map (storedAt h.cell) h.places
+
+storedWhere : (String -> Bool) -> Open -> List RefCount.Statement
+storedWhere used o = List.concatMap stored (List.keepIf (\(h : Held) -> used h.cell) o.held)
+
+keptWhere : (String -> Bool) -> Open -> Open
+keptWhere used o = { o | held = List.keepIf (\(h : Held) -> not (used h.cell)) o.held }
+
+takenFrom : Open -> Read -> Open
+takenFrom o (MkRead x i False) = o
+takenFrom o (MkRead x i True) =
+  maybe
+    o
+    (\(h : Held) -> opening x (movedTo i Gone h.places) o)
+    (heldIn o x)
+
+afterReads : List RefCount.Value -> Open -> Open
+afterReads es o = List.foldl takenFrom o (List.concatMap readsOf es)
+
+readFrom : Open -> RefCount.Value -> RefCount.Value
+readFrom o (RField (RLocal x) i) = case placeAt o x i of
+  Just (InVar v _) -> RLocal v
+  p -> RField (RLocal x) i
+readFrom o (RDupE (RLocal v)) = RDup v
+readFrom o (RFieldV (RLocal x) i) = case placeAt o x i of
+  Just (InVar v _) -> RDup v
+  p -> RFieldV (RLocal x) i
+readFrom o (RFieldU r sure (RLocal x) i) = case placeAt o x i of
+  Just (InVar v _) -> RPeek r (RLocal v)
+  p -> RFieldU r sure (RLocal x) i
+readFrom o (RTakeField x i) = case placeAt o x i of
+  Just (InVar v _) -> RLocal v
+  p -> if isOpen o x then RField (RLocal x) i else RTakeField x i
+readFrom o e = e
+
+variablesOf : Open -> List String
+variablesOf o =
+  List.concatMap
+    (\(h : Held) ->
+       List.mapMaybe
+         (\p -> case snd p of
+          InVar v _ -> Just v
+          Gone -> Nothing)
+         h.places)
+    o.held
+
+-- | what a field is where ways meet: as it was on each; in a variable of
+-- | its own, set on each; or in its cell
+data Meeting = Same Int Place | Joined Int String Bool | InCell Int
+
+meetingField : Meeting -> List (Int, Place)
+meetingField (Same i p) = [(i, p)]
+meetingField (Joined i v plain) = [(i, InVar v plain)]
+meetingField (InCell _) = Nil
+
+declared : Meeting -> List RefCount.Statement
+declared (Joined _ v _) = [CDecl v]
+declared m = Nil
+
+isJust : Maybe String -> Bool
+isJust (Just _) = True
+isJust Nothing = False
+
+variableAt : Maybe Place -> Maybe String
+variableAt (Just (InVar v _)) = Just v
+variableAt p = Nothing
+
+isGone : Maybe Place -> Bool
+isGone (Just Gone) = True
+isGone p = False
+
+isPlain : Maybe Place -> Bool
+isPlain (Just (InVar _ plain)) = plain
+isPlain p = False
+
+sameEverywhere : List String -> List (Maybe Place) -> Maybe Place
+sameEverywhere outer [] = Nothing
+sameEverywhere outer (p :: ps) = case variableAt p of
+  Just v ->
+    if List.elem v outer && List.all (\q -> variableAt q == Just v) ps then p
+    else Nothing
+  Nothing -> if List.all isGone (p :: ps) then Just Gone else Nothing
+
+meeting : List String -> Int -> List (Maybe Place) -> S Meeting
+meeting outer i ps = case sameEverywhere outer ps of
+  Just p -> pure (Same i p)
+  Nothing ->
+    if List.any isGone ps then pure (InCell i)
+    else if List.any isPlain ps || List.all (\p -> isJust (variableAt p)) ps
+    then do
+      v <- freshS "held$"
+      pure (Joined i v (List.any isPlain ps))
+    else pure (InCell i)
+
+metAt : Held -> Meeting -> List RefCount.Statement
+metAt h (Same _ _) = Nil
+metAt h (Joined i v _) =
+  [ CSet v (case List.lookup i h.places of
+      Just (InVar w _) -> RLocal w
+      p -> RField (RLocal h.cell) i)
+  ]
+metAt h (InCell i) = maybe Nil (\p -> [storedAt h.cell (i, p)]) (List.lookup i h.places)
+
+type Met = { cell : String, fields : List Meeting }
+
+meetingOf : List String -> List Open -> String -> S Met
+meetingOf outer ends x = do
+  let hs = List.mapMaybe (\o -> heldIn o x) ends
+  let places =
+    List.unique
+      (List.concatMap (\(h : Held) -> List.map fst h.places) hs)
+  fields <-
+    traverseS
+      (\i ->
+         meeting
+           outer
+           i
+           (List.map (\(h : Held) -> List.lookup i h.places) hs))
+      places
+  pure { cell = x, fields = fields }
+
+metBy : List Met -> Held -> List RefCount.Statement
+metBy ms h = case List.find (\(m : Met) -> m.cell == h.cell) ms of
+  Just m -> List.concatMap (metAt h) m.fields
+  Nothing -> stored h
+
+endingAs : List Met -> Walked -> List RefCount.Statement
+endingAs ms w =
+  List.append
+    w.out
+    (maybe Nil (\(o : Open) -> List.concatMap (metBy ms) o.held) w.end)
+
+type Joining =
+  { decls : List RefCount.Statement
+  , ways : List (List RefCount.Statement)
+  , after : Maybe Open
+  }
+
+joined : Open -> List Walked -> S Joining
+joined o ws = case List.mapMaybe (\(w : Walked) -> w.end) ws of
+  [] ->
+    pure
+      { decls = Nil
+      , ways = List.map (\(w : Walked) -> w.out) ws
+      , after = Nothing
+      }
+  (e :: es) -> do
+    ms <-
+      traverseS
+        (meetingOf (variablesOf o) (e :: es))
+        (List.keepIf
+           (\x -> List.all (\p -> isOpen p x) es)
+           (List.map (\(h : Held) -> h.cell) e.held))
+    pure
+        { decls = List.concatMap (\(m : Met) -> List.concatMap declared m.fields) ms
+        , ways = List.map (endingAs ms) ws
+        , after =
+            Just
+              { o
+              | held =
+                  List.map
+                    (\(m : Met) ->
+                       { cell = m.cell
+                       , places = List.concatMap meetingField m.fields
+                       })
+                    ms
+              }
+        }
+
+givenUp : String -> List (Int, Place) -> Int -> List RefCount.Statement
+givenUp x ps i = case List.lookup i ps of
+  Just (InVar v _) -> [CDrop (MkDrop v Nothing)]
+  Just Gone -> Nil
+  Nothing -> [CLose x i]
+
+plainAt : List (Int, Place) -> Int -> Bool
+plainAt ps i = case List.lookup i ps of
+  Just (InVar _ plain) -> plain
+  Just Gone -> True
+  Nothing -> False
+
+builtField : List (Int, Place)
+           -> List (Int, Place)
+           -> (String, (Int, RefCount.Value))
+           -> List (Int, Place)
+builtField before ps (v, (i, _)) = movedTo i (InVar v (plainAt before i)) ps
+
+-- | `y`, built in the cell of `x`, held only here
+rebuiltAs : (RefCount.Value -> RefCount.Value)
+          -> Open
+          -> String
+          -> List (Int, RefCount.Value)
+          -> (RefCount.Value -> RefCount.Statement)
+          -> String
+          -> S Walked
+rebuiltAs read o x changed bound y = do
+  vs <- traverseS (\f -> freshS "held$") changed
+  let after : Open = afterReads (List.map snd changed) o
+  let ps = maybe Nil (\(h : Held) -> h.places) (heldIn after x)
+  pure
+      { out =
+          List.append
+            (List.zipWith (\v f -> CLet v (read (snd f))) vs changed)
+            (List.append
+               (List.concatMap (\f -> givenUp x ps (fst f)) changed)
+               [bound (RLocal x)])
+      , end =
+          Just
+            (opening
+               y
+               (List.foldl (builtField ps) ps (List.zip vs changed))
+               (without x after))
+      }
+
+isBuilt : RefCount.Value -> Bool
+isBuilt (RRec _ _ _) = True
+isBuilt (RRecIn _ _ _ _ _ _ _ _) = True
+isBuilt e = False
+
+boundAs : (Open -> RefCount.Value -> RefCount.Value)
+        -> Open
+        -> (RefCount.Value -> RefCount.Statement)
+        -> String
+        -> RefCount.Value
+        -> S Walked
+boundAs read o bound y e =
+  let used : String -> Bool = \x -> usedWhole x e in
+  let kept : Open = keptWhere used o in
+  let after : Open = without y (afterReads [e] kept) in
+  pure
+    { out = List.append (storedWhere used o) [bound (read kept e)]
+    , end = Just (if isBuilt e then opening y Nil after else after)
+    }
+
+bindOpen : (Open -> RefCount.Value -> RefCount.Value)
+         -> Open
+         -> (RefCount.Value -> RefCount.Statement)
+         -> String
+         -> RefCount.Value
+         -> S Walked
+bindOpen read o bound y (RLocal x) = case heldIn o x of
+  Just h ->
+    pure
+      { out = [bound (RLocal x)]
+      , end = Just (opening y h.places (without x o))
+      }
+  Nothing -> boundAs read o bound y (RLocal x)
+bindOpen read o bound y (RRecIn x keep kept flat n ls changed sure) =
+  let used : String -> Bool = \z -> List.any (\f -> usedWhole z (snd f)) changed in
+  if isOpen o x && flat == 0 && not (used x)
+  then do
+    let rest : Open = keptWhere used o
+    w <- rebuiltAs (read rest) rest x changed bound y
+    pure { w | out = List.append (storedWhere used o) w.out }
+  else boundAs read o bound y (RRecIn x keep kept flat n ls changed sure)
+bindOpen read o bound y e = boundAs read o bound y e
+
+mapStatement : (RefCount.Value -> RefCount.Value)
+             -> RefCount.Statement
+             -> RefCount.Statement
+mapStatement f (CInPlace g es) = CInPlace (f g) (List.map f es)
+mapStatement f (CRoomed g es) = CRoomed (f g) (List.map f es)
+mapStatement f (CTail g es) = CTail (f g) (List.map f es)
+mapStatement f (CLoop ps es) = CLoop ps (List.map f es)
+mapStatement f (CLoopTo l ps es) = CLoopTo l ps (List.map f es)
+mapStatement f (CJump g w es) = CJump g w (List.map f es)
+mapStatement f s = s
+
+leaves : RefCount.Statement -> Bool
+leaves (CInPlace _ _) = True
+leaves (CRoomed _ _) = True
+leaves (CTail _ _) = True
+leaves (CLoop _ _) = True
+leaves (CLoopTo _ _ _) = True
+leaves (CJump _ _ _) = True
+leaves CAbandon = True
+leaves s = False
+
+withBody : RefCount.CaseArm -> List RefCount.Statement -> RefCount.CaseArm
+withBody arm ss = Bounds.fixArm (\_ -> ss) arm
+
+plainly : (RefCount.Value -> RefCount.Value) -> Open -> RefCount.Statement -> Walked
+plainly read o s =
+  { out = [mapStatement read s]
+  , end = if leaves s then Nothing else Just o
+  }
+
+mutual
+  heldValue : Open -> RefCount.Value -> RefCount.Value
+  heldValue o e = Bounds.mapExp (heldHere o) e
+
+  heldHere : Open -> RefCount.Value -> RefCount.Value
+  heldHere o (RLam xs fv given (MkCode body)) = RLam xs fv given (MkCode (heldStmts body))
+  heldHere o e = readFrom o e
+
+  walked : Open -> List RefCount.Statement -> S Walked
+  walked o [] = pure { out = Nil, end = Just o }
+  walked o (s :: rest) = do
+    let before : Walked = held o s rest
+    w <- step (fromMaybe o before.end) s
+    case w.end of
+      Nothing -> pure { w | out = List.append before.out w.out }
+      Just after -> do
+        r <- walked after rest
+        pure { r | out = List.append before.out (List.append w.out r.out) }
+
+  step : Open -> RefCount.Statement -> S Walked
+  step o (CLet y e) = bindOpen heldValue o (\v -> CLet y v) y e
+  step o (CSet y e) = bindOpen heldValue o (\v -> CSet y v) y e
+  step o (CReturn e) = returned o e
+  step o s =
+    let rest : Open = keptWhere (usedBy s) o in
+    do
+    w <- within rest s
+    pure { w | out = List.append (storedWhere (usedBy s) o) w.out }
+
+  within : Open -> RefCount.Statement -> S Walked
+  within o (CIf c a b) = do
+    wa <- walked o a
+    wb <- walked o b
+    j <- joined o [wa, wb]
+    pure (ifJoined (Owned.mapCond (heldValue o) c) j)
+  within o (CSwitch e arms returns) = do
+    let after : Open = afterReads [e] o
+    ws <- traverseS (\arm -> walked after (RefCount.caseArmBody arm)) arms
+    j <- joined after ws
+    pure
+        { out =
+            List.append
+              j.decls
+              [CSwitch (heldValue o e) (List.zipWith withBody arms j.ways) returns]
+        , end = j.after
+        }
+  within o s = pure (plainly (heldValue o) o s)
+
+  returned : Open -> RefCount.Value -> S Walked
+  returned o (RRecIn x keep kept flat n ls changed sure) =
+    if isOpen o x && flat == 0
+    then do
+      y <- freshS "held$"
+      w <-
+        bindOpen
+          heldValue
+          o
+          (\v -> CLet y v)
+          y
+          (RRecIn x keep kept flat n ls changed sure)
+      pure
+          { out =
+              List.append
+                w.out
+                (List.append
+                   (maybe Nil (storedWhere (\z -> z == y)) w.end)
+                   [CReturn (RLocal y)])
+          , end = Nothing
+          }
+    else returnedAsIs o (RRecIn x keep kept flat n ls changed sure)
+  returned o e = returnedAsIs o e
+
+  returnedAsIs : Open -> RefCount.Value -> S Walked
+  returnedAsIs o e =
+    let used : String -> Bool = \x -> usedWhole x e in
+    pure
+      { out =
+          List.append
+            (storedWhere used o)
+            [CReturn (heldValue (keptWhere used o) e)]
+      , end = Nothing
+      }
+
+  ifJoined : RefCount.Test -> Joining -> Walked
+  ifJoined c j =
+    { out =
+        List.append
+          j.decls
+          [ CIf
+            c
+            (fromMaybe Nil (List.index 0 j.ways))
+            (fromMaybe Nil (List.index 1 j.ways))
+          ]
+    , end = j.after
+    }
+
+  heldStmts : List RefCount.Statement -> List RefCount.Statement
+  heldStmts ss = case walked nothingOpen ss 0 of
+    (w, _) -> w.out
+
+mutual
+  rebuilds : RefCount.Value -> Bool
+  rebuilds (RRecIn _ _ _ _ _ _ _ _) = True
+  rebuilds (RLam _ _ given (MkCode body)) = List.any rebuilds given || List.any rebuildsIn body
+  rebuilds (RLocal _) = False
+  rebuilds (RDup _) = False
+  rebuilds e = List.any rebuilds (Owned.kids e)
+
+  rebuildsIn : RefCount.Statement -> Bool
+  rebuildsIn (CIf c a b) =
+    List.any rebuildsIn a
+    || List.any rebuildsIn b
+    || List.any rebuilds (Owned.condKids c)
+  rebuildsIn (CSwitch e arms _) =
+    List.any (\arm -> List.any rebuildsIn (RefCount.caseArmBody arm)) arms
+    || rebuilds e
+  rebuildsIn s = List.any rebuilds (valuesIn s)
+
+heldWhereRebuilt : List RefCount.Statement -> List RefCount.Statement
+heldWhereRebuilt ss = if List.any rebuildsIn ss then heldStmts ss else ss
+
+-- | a definition of the C backend's, each record it takes apart and builds
+-- | again asked once whether it is held only there
+heldDef : RefCount.Def -> RefCount.Def
+heldDef (DFun f) = DFun { f | body = heldWhereRebuilt f.body }
+heldDef (DVal k ss rs) = DVal k (heldWhereRebuilt ss) rs

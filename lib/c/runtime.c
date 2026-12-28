@@ -1857,6 +1857,25 @@ HEFF_FN __attribute__((noinline)) void heff_rec_unset(Rec *r, uint64_t keep) {
     if (!((keep >> i) & 1) && !heff_flat_kind(r->flat, i)) heff_drop(r->f[i]);
 }
 
+// (a record made held only here: copied whole where it is shared)
+HEFF_KNOWN V heff_rec_hold(V v) {
+  if (HEFF_LIKELY(heff_alone(OBJ(v)))) return v;
+  return heff_rec_copy(v, ~0ULL, ((Rec *)v)->lbl, ~0u, 0);
+}
+
+HEFF_FN __attribute__((noinline)) void heff_rec_lose_flat(Rec *r, int64_t i) {
+  if (heff_flat_kind(r->flat, i)) r->flat &= ~(3u << (2 * i));
+  else heff_drop(r->f[i]);
+}
+
+// (what field `i` of a record held only here held given up, another
+// value, not flat, stored there after)
+HEFF_KNOWN void heff_rec_lose(V v, int64_t i) {
+  Rec *r = (Rec *)v;
+  if (HEFF_LIKELY(!r->flat)) heff_drop(r->f[i]);
+  else heff_rec_lose_flat(r, i);
+}
+
 HEFF_KNOWN V heff_rec_reuse_nf(V v, uint64_t keep, int64_t n, uint32_t *lbl, uint32_t kept, uint32_t flat) {
   Rec *r = (Rec *)v;
   if (!heff_alone(&r->h)) {
