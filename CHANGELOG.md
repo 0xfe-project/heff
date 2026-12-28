@@ -13,10 +13,17 @@
 
 ### Compiler and tools
 
+- A program with an `Int64` or a `Float64` in a list and a small `Int` matched out of another builds: its C called a function that was not there.
 - A heff installed by `heff install` keeps its cache: it checked and compiled the whole project again at every build. A 48-module project with nothing changed builds in 1.4 s, from 16 s.
+- An edit undone, or a branch changed back to, builds no C again: a part of a program is named by a hash of its text (`a-3105146890905414217.c`), and the parts before it are kept in `.heff/parts/`.
+- The functions of a `mutual` block call each other directly, not through a record of them: one added leaves the C of the others as it was, and `@inplace` may mark them.
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
 - E0310 says what was found where a type is wanted: `f : File -> Int`, with `import std.file as File` alone, is told that `File` is a module and that no type `File` is in scope.
 - A `let` that binds a pattern to an `if` or a `case` and gives its type compiles, as does a `case` on one: `let (x, y) : (Int, Int) = if b then (0, 1) else (1, 0)` passed `heff check` alone.
+- A top-level value read in a loop is not counted at each read, and an index into it tested in range not tested again: SHA-256 and base64, by their tables, take two thirds of the cycles.
+- `Array.modify` and `Unsafe.modify` give `f` the element itself where nothing else holds the array: an array of records modified in a loop copies none, and takes 30% fewer cycles.
+- `0 <= i && i < Array.length a` is one test for an `Int` of any size, and `a` read at `i` under it not tested again: `Array.index` in a loop takes about 10% fewer cycles.
+- Appending a string of one byte to one with room for it is done in place where it is written, not by a call: base64 and SHA-256 take a tenth fewer cycles.
 
 ## 0.8.4
 

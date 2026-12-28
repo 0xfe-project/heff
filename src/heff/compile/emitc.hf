@@ -56,6 +56,7 @@ import heff.compile.refcount as RefCount
 import heff.compile.repr as Repr
 import heff.compile.simplify as Simplify
 import heff.compile.worker as Worker
+import heff.util.hash
 import std.ordmap as OrdMap
 import string as String
 import uint8 as UInt8
@@ -827,6 +828,7 @@ givenMask es (e :: rest) bit =
 
 asLent : List RefCount.Value -> RefCount.Value -> RefCount.Value
 asLent es (RDup x) = if Owned.lentOperand es (RDup x) then RLocal x else RDup x
+asLent es (RGet g) = RGetRaw g
 asLent es e = e
 
 lentPrimC : Printer -> Prim -> String -> List RefCount.Value -> C String
@@ -974,8 +976,8 @@ expCode : Printer -> RefCount.Value -> C String
 expCode k (RLocal x) = pure (cLocal x)
 expCode k (RDup x) = pure ("heff_dup(" ^ cLocal x ^ ")")
 expCode k (RClo g) = pure ("((V)&" ^ cGlobal g ^ "_clo)")
-expCode k (RGet g) = pure ("heff_dup(" ^ cGlobal g ^ "_get())")
-expCode k (RGetRaw g) = pure (cGlobal g ^ "_get()")
+expCode k (RGet g) = pure ("heff_dup(HEFF_GLOBAL(" ^ cGlobal g ^ "))")
+expCode k (RGetRaw g) = pure ("HEFF_GLOBAL(" ^ cGlobal g ^ ")")
 expCode k (RInt n) = pure (intLit n)
 expCode k (RFloat x) = pure (floatLit x)
 expCode k (RStr s) = strLit "HEFF_LIT" s
@@ -1586,7 +1588,11 @@ valDef : OrdMap.OrdMap String Int
 valDef tu key body rs = do
   ls <- (printerOf rs tu 0).stmts body
   pure
-      { protos = ["static V " ^ cGlobal key ^ "_get(void);"]
+      { protos =
+          [ "static V " ^ cGlobal key ^ "_val;"
+          , "static HEFF_ONCE " ^ cGlobal key ^ "_st;"
+          , "static V " ^ cGlobal key ^ "_get(void);"
+          ]
       , code =
           List.append
             [ ""
@@ -2461,12 +2467,13 @@ isWorkerLine l =
 pubLine : String -> String
 pubLine l =
   if String.startsWith "static V g_" l
-     && not (String.endsWith "_val;" l)
      && not (String.contains "_init(void)" l)
   then String.slice 7 (String.length l) l
   else if String.startsWith "static V heff_perform(" l
   then String.slice 7 (String.length l) l
   else if String.startsWith "static V heff_performAt(" l
+  then String.slice 7 (String.length l) l
+  else if String.startsWith "static HEFF_ONCE g_" l
   then String.slice 7 (String.length l) l
   else if isWorkerLine l then String.slice 7 (String.length l) l
   else l
@@ -2573,7 +2580,11 @@ declOf ce k = case OrdMap.lookup k ce.facts.arity of
         (Repr.sigIn ce.facts.workers k)
         (tupleOfCall ce.facts.tuples k)
     else funDecl ce k n
-  Nothing -> ["V " ^ cGlobal k ^ "_get(void);"]
+  Nothing ->
+    [ "extern V " ^ cGlobal k ^ "_val;"
+    , "extern HEFF_ONCE " ^ cGlobal k ^ "_st;"
+    , "V " ^ cGlobal k ^ "_get(void);"
+    ]
 
 type EmitKept =
   { ver : String
@@ -2640,6 +2651,7 @@ usesOf ce (d, _) = d.key :: withCopies ce (IR.globalsIn d.body)
 
 type PartMemo =
   { name : String
+  , file : String
   , home : String
   , keys : List String
   , vers : List String
@@ -2654,9 +2666,25 @@ type PartMemo =
 
 type PartPlan = { name : String, memo : Maybe PartMemo, sure : Bool }
 
-writtenAs : Int -> Int -> PartMemo -> PartMemo
-writtenAs bytes modified m =
+-- | the file a part of this text is written to: a `.c` has a hash of the
+-- | text in its name, so that a text is at the same path each time
+-- | >>> partFile "heff.h" "x"
+-- | "heff.h"
+-- | >>> partFile "a.0.c" "x" == partFile "a.0.c" "y"
+-- | False
+partFile : String -> String -> String
+partFile name text =
+  if String.endsWith ".c" name
+  then String.slice 0 (String.length name - 2) name
+    ^ "-"
+    ^ strHash text
+    ^ ".c"
+  else name
+
+writtenAs : String -> Int -> Int -> PartMemo -> PartMemo
+writtenAs file bytes modified m =
   { name = m.name
+  , file = file
   , home = m.home
   , keys = m.keys
   , vers = m.vers
@@ -2700,6 +2728,7 @@ memoNamed : CE
           -> PartMemo
 memoNamed ce name home ps sizes tags lbls decls =
   { name = name
+  , file = ""
   , home = home
   , keys = List.map pairKey ps
   , vers = List.map (\(p : (IR.Def, EmitKept)) -> (snd p).ver) ps

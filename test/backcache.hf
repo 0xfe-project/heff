@@ -7,7 +7,8 @@
 -- be made again: the program runs as the edit says; and a global newly
 -- named as a definition's local is, not mentioned by it, leaves its
 -- JavaScript as a cold run makes it; a module's file of it gone, a
--- test's program still built.  Each test in a directory of its
+-- test's program still built; and a program edited again and again, a
+-- `mutual` block and what is below it, the program compiled without it.  Each test in a directory of its
 -- own, the project's library copied into its `lib/`, run by the heff
 -- that runs the tests (`HEFF`); the C built by zig (else `cc`), a page's
 -- script run by Node.js on a pretend page.  The programs of
@@ -130,6 +131,45 @@ counting withX =
     ((if withX then "\nx : Int\nx = 5\n" else "")
      ^ "\ncount : Int -> Int -> Int\ncount x acc = if x <= 0 then acc else count (x - 1) (acc + x * x)\n")
     (if withX then "count 3 x" else "count 3 0")
+
+-- | how the program of a `mutual` block is edited: a member added; a
+-- | member's body; `step`, small, inlined far above; a definition added,
+-- | used by a member; a member added that no one calls
+type Edits = { added : Bool, body : Int, step : Int, helped : Bool, unused : Bool }
+
+unedited : Edits
+unedited = { added = False, body = 1, step = 1, helped = False, unused = False }
+
+-- | `low`: `step`, and what is made of it, for `mid`; `mid`: a `mutual`
+-- | block over them, each member calling the others, last and not, given
+-- | as functions too, one of them given a function to copy it for
+knotted : Edits -> List (Pair String String)
+knotted e =
+  [ MkPair
+    "low.hf"
+    ("module low\n\nstep : Int -> Int\nstep x = x + "
+     ^ debug e.step
+     ^ "\n\ntwice : (Int -> Int) -> Int -> Int\ntwice f x = f (f x)\n\nup : Int -> Int\nup x = twice step x\n")
+  , MkPair
+    "mid.hf"
+    ("module mid\n\nimport low\n"
+     ^ (if e.helped then "\nhelp : Int -> Int\nhelp x = up x * 3\n" else "")
+     ^ "\nmutual\n"
+     ^ (if e.added
+        then "  extra : Int -> Int -> Int\n  extra n acc = evens (n - 1) (acc + 100)\n\n"
+        else "")
+     ^ (if e.unused then "  idle : Int -> Int\n  idle n = odds n n\n\n" else "")
+     ^ "  evens : Int -> Int -> Int\n  evens n acc = if n <= 0 then acc else odds (n - 1) (acc + up n)\n\n  odds : Int -> Int -> Int\n  odds n acc =\n    if n <= 0 then acc * "
+     ^ debug e.body
+     ^ " else "
+     ^ (if e.added then "extra n acc" else "evens (n - 1) (acc + 1)")
+     ^ "\n\n  sums : List Int -> Int\n  sums [] = 0\n  sums (x :: xs) = evens x 0 + sums (over (odds 2) xs)\n\n  over : (Int -> Int) -> List Int -> List Int\n  over f [] = []\n  over f (x :: xs) = "
+     ^ (if e.helped then "help (f x)" else "f x")
+     ^ " :: (if x > 90 then [sums xs] else over f xs)\n")
+  , MkPair
+    "main.hf"
+    "module main\n\nimport co\nimport mid\nimport std.io\n\nmain : Co stdio Unit\nmain = print (show (sums [3, 4, 5, 6]))\n"
+  ]
 
 -- | a script that runs a page's script on a pretend page, and says what
 -- | it wrote in `#out`
@@ -471,7 +511,7 @@ modulePart m =
     fst
     (List.find
        (\(p : Pair String String) ->
-          String.endsWith ".c" (fst p) && not (fst p == "run$main.c"))
+          String.endsWith ".c" (fst p) && not (String.startsWith "run$main-" (fst p)))
        m.files)
 
 -- The tests
@@ -717,6 +757,8 @@ standing = do
   gone <- remove ("s1/" ^ modulePart s1)
   s6 <- compiled "s1"
   assert "a part removed is made again" (same s1 s6)
+  let parts = List.map (\f -> "s1/" ^ fst f) s1.files
+  written <- modifiedAll parts
   writeAll [MkPair "a.hf" (stepping 2)]
   s7 <- compiled "s1"
   madeWell "an edit compiles" s7
@@ -726,8 +768,71 @@ standing = do
   writeAll [MkPair "a.hf" (stepping 1)]
   s8 <- compiled "s1"
   assert "an edit undone: the C as it was" (same s1 s8)
+  leftAlone "an edit undone: the parts as zig built them" parts written
   ran <- runs "s1"
   printed "the program runs" "14" ran
+
+-- (the same C as where nothing is kept, the cache left as it was)
+asCold : {e : HFunctor}
+       -> {{chk : check <: e}}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> {{fx : exception FileError <: e}}
+       -> String
+       -> String
+       -> Made
+       -> Co e Unit
+asCold what out made = do
+  move cacheDir "kept"
+  c <- compiled out
+  madeWell what c
+  remove cacheDir
+  move "kept" cacheDir
+  assert (what ^ ": the C is what a cold run makes") (same made c)
+
+editedOnce : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{fx : exception FileError <: e}}
+           -> List (Pair String Edits)
+           -> Co e Unit
+editedOnce [] = pure MkUnit
+editedOnce (MkPair what e :: rest) = do
+  writeAll (knotted e)
+  made <- compiled "s1"
+  madeWell what made
+  asCold what what made
+  editedOnce rest
+
+-- | a program edited again and again, each time the C a cold run makes:
+-- | in a `mutual` block, below it, definitions added and taken away, the
+-- | edits undone; and a member added to the block that no one calls,
+-- | the C as it was
+edits : {e : HFunctor}
+      -> {{chk : check <: e}}
+      -> {{sys : process <: e}}
+      -> {{disk : filesystem <: e}}
+      -> {{fx : exception FileError <: e}}
+      -> Co e Unit
+edits = do
+  project
+  editedOnce
+      [ MkPair "first" unedited
+      , MkPair "a-body" { unedited | body = 2 }
+      , MkPair "a-member-added" { unedited | body = 2, added = True }
+      , MkPair "an-edit-below" { unedited | body = 2, added = True, step = 5 }
+      , MkPair "a-definition-added" { unedited | step = 5, helped = True, added = True }
+      , MkPair "the-member-gone" { unedited | step = 5, helped = True }
+      , MkPair "the-definition-gone" { unedited | step = 5 }
+      , MkPair "undone" unedited
+      ]
+  was <- compiled "s1"
+  writeAll (knotted { unedited | unused = True })
+  more <- compiled "s1"
+  assert "a member of the block no one calls: the C as it was" (same was more)
+  ran <- runs "s1"
+  printed "the program edited and undone runs" "227" ran
 
 -- | the backend's cache: the same C and JavaScript through it, kept, and
 -- | made again where what it inlines changed
@@ -743,4 +848,5 @@ backcache =
     , integration "asked" asked
     , integration "behaving" behaving
     , integration "standing" standing
+    , integration "edits" edits
     ]

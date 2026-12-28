@@ -1,0 +1,177 @@
+-- The functions of a `mutual` block call each other through a record of
+-- them, the block's knot, which each is given (`f#mutual k x`, `k.g`).
+-- Once simplified, each is given that one record wherever it is called:
+-- so `k.g` is `g#mutual k`, and no function takes `k`.  A call is of the
+-- function itself, and says nothing of the others there are: a function
+-- added to the block leaves as it was what does not mention it.
+
+module heff.compile.knots
+
+import heff.compile.ir as IR
+import heff.compile.spec as Spec
+import heff.syntax.presyntax as Presyntax
+import std.ordmap as OrdMap
+import string as String
+
+-- | the parameter a function is given its knot by: which it is, its name,
+-- | and the knot's key
+type Taken = { at : Int, param : String, knot : String }
+
+moduleOf : String -> String
+moduleOf key = maybe "" (\i -> String.slice 0 i key) (String.lastIndexOf "." key)
+
+keyIn : String -> String -> String
+keyIn m x = m ^ "." ^ x
+
+-- | the parameter of a function (or a copy of one) that is its knot
+takenBy : OrdMap.OrdMap String Unit -> IR.Def -> Maybe Taken
+takenBy knots d = case d.body of
+  ELam xs _ ->
+    if not (Presyntax.isBodyName (Spec.rootOf d.key))
+       || List.length xs < 2
+    then Nothing
+    else maybe
+        Nothing
+        (\i ->
+           Just
+             { at = i
+             , param = fromMaybe "" (List.index i xs)
+             , knot =
+                 keyIn
+                   (moduleOf (Spec.rootOf d.key))
+                   (IR.baseOf (fromMaybe "" (List.index i xs)))
+             })
+        (List.indexWhere
+           (\x ->
+              OrdMap.member
+                (keyIn (moduleOf (Spec.rootOf d.key)) (IR.baseOf x))
+                knots)
+           xs)
+  _ -> Nothing
+
+isKnot : IR.Def -> Bool
+isKnot d = case d.body of
+  ERecord _ _ ->
+    String.startsWith
+      (Presyntax.knotName "")
+      (String.slice
+         (String.length (moduleOf d.key) + 1)
+         (String.length d.key)
+         d.key)
+  _ -> False
+
+type Takers = OrdMap.OrdMap String Taken
+
+isKnotOf : Maybe Taken -> String -> IR.Expr -> Bool
+isKnotOf own k (EGlobal g) = g == k
+isKnotOf (Just o) k (EVar x) = x == o.param && o.knot == k
+isKnotOf own k _ = False
+
+givenKnot : Maybe Taken -> Taken -> List IR.Expr -> Bool
+givenKnot own t args = maybe False (isKnotOf own t.knot) (List.index t.at args)
+
+-- | the functions some use of which, in the body of one taking its knot
+-- | as `own`, does not give them their knot
+strayIn : Takers -> Maybe Taken -> List String -> List IR.Expr -> List String
+strayIn ts own acc [] = acc
+strayIn ts own acc (EGlobal g :: rest) =
+  strayIn ts own (if OrdMap.member g ts then g :: acc else acc) rest
+strayIn ts own acc (EApp (EGlobal g) args :: rest) =
+  strayIn
+    ts
+    own
+    (if maybe True (\t -> givenKnot own t args) (OrdMap.lookup g ts)
+     then acc
+     else g :: acc)
+    (args ++ rest)
+strayIn ts own acc (ECall g args :: rest) =
+  strayIn
+    ts
+    own
+    (if OrdMap.member g ts then g :: acc else acc)
+    (args ++ rest)
+strayIn ts own acc (e :: rest) = strayIn ts own acc (IR.partsOnto e rest)
+
+-- | the functions given their knot wherever they are used
+settled : List IR.Def -> Takers -> Takers
+settled defs ts = case List.concatMap
+    (\(d : IR.Def) -> strayIn ts (OrdMap.lookup d.key ts) Nil [d.body])
+    defs of
+  [] -> ts
+  strays -> settled defs (List.foldl (\m k -> OrdMap.delete k m) ts strays)
+
+without : {a : Type} -> Int -> List a -> List a
+without i xs = List.take i xs ++ List.drop (i + 1) xs
+
+calling : IR.Expr -> List IR.Expr -> IR.Expr
+calling f [] = f
+calling f args = EApp f args
+
+projected : Takers -> Maybe Taken -> IR.Expr -> String -> Maybe IR.Expr
+projected ts own (EGlobal k) l =
+  maybe
+    Nothing
+    (\(t : Taken) ->
+       if t.knot == k
+       then Just (EGlobal (keyIn (moduleOf k) (Presyntax.bodyName l)))
+       else Nothing)
+    (OrdMap.lookup (keyIn (moduleOf k) (Presyntax.bodyName l)) ts)
+projected ts (Just o) (EVar x) l =
+  if x == o.param then projected ts Nothing (EGlobal o.knot) l else Nothing
+projected ts own _ l = Nothing
+
+direct : Takers -> Maybe Taken -> IR.Expr -> IR.Expr
+direct ts (Just o) (EVar x) = if x == o.param then EGlobal o.knot else EVar x
+direct ts own (EProj e l sh t) =
+  fromMaybe
+    (EProj (direct ts own e) l sh t)
+    (projected ts own e l)
+direct ts own (EApp (EGlobal g) args) =
+  calling
+    (EGlobal g)
+    (List.map
+       (direct ts own)
+       (maybe args (\(t : Taken) -> without t.at args) (OrdMap.lookup g ts)))
+direct ts own e = IR.mapParts (\_ p -> direct ts own p) e
+
+directBody : Takers -> Maybe Taken -> IR.Expr -> IR.Expr
+directBody ts (Just o) (ELam xs b) = ELam (without o.at xs) (direct ts (Just o) b)
+directBody ts own b = direct ts own b
+
+directDefs : List IR.Def -> Takers -> List IR.Def
+directDefs defs ts =
+  if OrdMap.null ts then defs
+  else List.map
+      (\(d : IR.Def) ->
+         IR.mkDef
+           d.key
+           d.name
+           (directBody ts (OrdMap.lookup d.key ts) d.body))
+      defs
+
+-- | the functions of each `mutual` block calling each other, no knot
+-- | between, but those among `roots`, which others may call
+-- | >>> List.map (\(d : IR.Def) -> d.body) (untied [] [IR.mkDef "m.f#mutual" "f#mutual" (ELam ["mutual#f$0", "x"] (EApp (EProj (EVar "mutual#f$0") "f" ["f"] FtOther) [EVar "x"])), IR.mkDef "m.mutual#f" "mutual#f" (ERecord [("f", ELam ["y"] (EApp (EGlobal "m.f#mutual") [EGlobal "m.mutual#f", EVar "y"]))] [FtOther])])
+-- | [ELam ["x"] (EApp (EGlobal "m.f#mutual") [EVar "x"]), ERecord [("f", ELam ["y"] (EApp (EGlobal "m.f#mutual") [EVar "y"]))] [FtOther]]
+untied : List String -> List IR.Def -> List IR.Def
+untied roots defs =
+  let knots =
+    OrdMap.fromList
+      (List.map
+         (\(d : IR.Def) -> (d.key, MkUnit))
+         (List.keepIf isKnot defs))
+  in
+  if OrdMap.null knots then defs
+  else directDefs
+      defs
+      (settled
+         defs
+         (OrdMap.fromList
+            (List.mapMaybe
+               (\(d : IR.Def) ->
+                  if List.elem d.key roots then Nothing
+                  else maybe
+                      Nothing
+                      (\t -> Just (d.key, t))
+                      (takenBy knots d))
+               defs)))
