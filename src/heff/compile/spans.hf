@@ -1,0 +1,264 @@
+-- Indices computed of a loop's cursor: `i * size + j` round a loop over
+-- `j`.  A cursor is a parameter that is a word and only grows (given
+-- itself, or itself and a step of at least 0, each round, set nowhere
+-- else); what is steady is a literal, a parameter given itself each
+-- round, the length of an array keeping its length, and a sum, a
+-- difference or a product of those.  An index that is the cursor and
+-- something steady, under a test of the cursor against something steady
+-- (`j <= last`), is from the index of the cursor as it is where the loop
+-- is entered up to that of `last`: tested there, those two are in range,
+-- and so is each between.
+--
+-- What is computed there may be computed on no path of the loop, so it
+-- may overflow: it wraps (`OfFixed I64`), and is then not looked at, as
+-- the index computed is a word wherever it is.  A last index past 2^63
+-- wraps below 0, so the first is tested at most the last.
+
+module heff.compile.spans
+
+import heff.compile.owned as Owned
+import heff.elab.primitive
+import heff.compile.refcount as RefCount
+import heff.compile.repr as Repr
+import heff.elab.fixed as Fixed
+
+-- | a word a loop computes, by the variables it is computed of: a
+-- | parameter kept as a word, one kept as a `V`, an array's length
+data Word
+  = Literal Int
+  | Param String
+  | Peeked String
+  | LengthIn String
+  | Computed Prim Word Word
+
+-- | a loop: its parameters, those steady, the cursors, those kept as
+-- | words, what its variables are bound to, and the array of its
+-- | parameters a variable is, its length kept
+type Loop =
+  { params : List String
+  , steady : List String
+  , cursors : List String
+  , defs : List (String, RefCount.Value)
+  , words : List String
+  , arrayAs : String -> Maybe String
+  }
+
+wordKey : Word -> String
+wordKey (Literal n) = debug n
+wordKey (Param x) = "p " ^ x
+wordKey (Peeked x) = "v " ^ x
+wordKey (LengthIn a) = "n " ^ a
+wordKey (Computed p a b) = "(" ^ wordKey a ^ " " ^ primName p ^ " " ^ wordKey b ^ ")"
+
+isLinear : Prim -> Bool
+isLinear WordAdd = True
+isLinear WordSub = True
+isLinear WordMul = True
+isLinear p = False
+
+computed : Prim -> Maybe Word -> Maybe Word -> Maybe Word
+computed p (Just a) (Just b) = if isLinear p then Just (Computed p a b) else Nothing
+computed p a b = Nothing
+
+lengthIn : Loop -> RefCount.Value -> Maybe Word
+lengthIn lp (RPrim ArrayLength [RDup a]) = maybe Nothing (\b -> Just (LengthIn b)) (lp.arrayAs a)
+lengthIn lp e = Nothing
+
+peeked : Loop -> RefCount.Value -> Maybe Word
+peeked lp (RLocal x) = if List.elem x lp.params then Just (Peeked x) else Nothing
+peeked lp (RDup x) = peeked lp (RLocal x)
+peeked lp e = lengthIn lp e
+
+onlyOne : List RefCount.Value -> Maybe RefCount.Value
+onlyOne [e] = Just e
+onlyOne es = Nothing
+
+-- | a value as a word computed of the parameters, each variable between
+-- | looked through, `depth` of them at most
+wordIn : Loop -> Int -> RefCount.Value -> Maybe Word
+wordIn lp depth (RFixU _ n) = Just (Literal n)
+wordIn lp depth (RPrimU p [a, b]) = computed p (wordIn lp depth a) (wordIn lp depth b)
+wordIn lp depth (RPeek RepInt e) = peeked lp e
+wordIn lp depth (RUnbox RepInt e) = lengthIn lp e
+wordIn lp depth (RLocal x) =
+  if List.elem x lp.words then Just (Param x)
+  else if List.elem x lp.params || depth <= 0 then Nothing
+  else maybe Nothing (wordIn lp (depth - 1)) (onlyOne (Owned.valuesOf x lp.defs))
+wordIn lp depth e = Nothing
+
+wordOf : Loop -> RefCount.Value -> Maybe Word
+wordOf lp e = wordIn lp 6 e
+
+isSteady : Loop -> Word -> Bool
+isSteady lp (Literal _) = True
+isSteady lp (Param x) = List.elem x lp.steady
+isSteady lp (Peeked x) = List.elem x lp.steady
+isSteady lp (LengthIn _) = True
+isSteady lp (Computed _ a b) = isSteady lp a && isSteady lp b
+
+steps : String -> Maybe Word -> Bool
+steps x (Just (Param y)) = x == y
+steps x (Just (Computed WordAdd (Param y) (Literal k))) = x == y && k >= 0
+steps x (Just (Computed WordAdd (Literal k) (Param y))) = x == y && k >= 0
+steps x w = False
+
+-- | the cursor an index is the sum of and something steady
+cursorOf : Loop -> Word -> Maybe String
+cursorOf lp (Param x) = if List.elem x lp.cursors then Just x else Nothing
+cursorOf lp (Computed WordAdd a b) =
+  if isSteady lp b then cursorOf lp a
+  else if isSteady lp a then cursorOf lp b
+  else Nothing
+cursorOf lp (Computed WordSub a b) = if isSteady lp b then cursorOf lp a else Nothing
+cursorOf lp w = Nothing
+
+-- | a cursor tested at most `last`, or (`before`) below it
+type Guard = { cursor : String, last : Word, before : Bool }
+
+guardWith : Loop -> Bool -> Maybe Word -> Maybe Word -> List Guard
+guardWith lp before (Just (Param x)) (Just w) =
+  if List.elem x lp.cursors && isSteady lp w
+  then [{ cursor = x, last = w, before = before }]
+  else Nil
+guardWith lp before a b = Nil
+
+-- | what a comparison says of a cursor where it holds (`yes`), or not
+guardsOf : Loop -> Bool -> Prim -> List RefCount.Value -> List Guard
+guardsOf lp True WordLe [a, b] = guardWith lp False (wordOf lp a) (wordOf lp b)
+guardsOf lp True WordLt [a, b] = guardWith lp True (wordOf lp a) (wordOf lp b)
+guardsOf lp False WordLe [a, b] = guardWith lp True (wordOf lp b) (wordOf lp a)
+guardsOf lp False WordLt [a, b] = guardWith lp False (wordOf lp b) (wordOf lp a)
+guardsOf lp yes p es = Nil
+
+-- | an index, all it is under its guard
+type Span = { index : Word, guard : Guard }
+
+-- | a span to be in range of an array
+type InArray = { span : Span, array : String }
+
+guardKey : Guard -> String
+guardKey g = g.cursor ^ (if g.before then " < " else " <= ") ^ wordKey g.last
+
+spanKey : Span -> String
+spanKey s = wordKey s.index ^ " under " ^ guardKey s.guard
+
+inArrayKey : InArray -> String
+inArrayKey r = spanKey r.span ^ " in " ^ r.array
+
+spanBy : List Guard -> Word -> Maybe String -> Maybe Span
+spanBy gs w (Just x) =
+  maybe
+    Nothing
+    (\g -> Just { index = w, guard = g })
+    (List.find (\(g : Guard) -> g.cursor == x) gs)
+spanBy gs w Nothing = Nothing
+
+spanOf : Loop -> List Guard -> Maybe Word -> Maybe Span
+spanOf lp gs (Just w) = spanBy gs w (cursorOf lp w)
+spanOf lp gs Nothing = Nothing
+
+inArray : Maybe Span -> Maybe String -> Maybe InArray
+inArray (Just s) (Just a) = Just { span = s, array = a }
+inArray s a = Nothing
+
+-- | what a comparison of an index says of it: that it is below an
+-- | array's length, or not; that it is at least 0, or not
+data Said = SaidBelow Bool InArray | SaidFrom0 Bool Span
+
+saidBelow : Loop -> List Guard -> Bool -> Maybe Word -> Maybe Word -> Maybe Said
+saidBelow lp gs yes i (Just (LengthIn a)) =
+  maybe Nothing (\r -> Just (SaidBelow yes r)) (inArray (spanOf lp gs i) (Just a))
+saidBelow lp gs yes i n = Nothing
+
+saidFrom0 : Loop -> List Guard -> Bool -> Maybe Word -> Maybe Word -> Maybe Said
+saidFrom0 lp gs yes (Just (Literal n)) i =
+  if n == 0 then maybe Nothing (\s -> Just (SaidFrom0 yes s)) (spanOf lp gs i)
+  else Nothing
+saidFrom0 lp gs yes n i = Nothing
+
+orSaid : Maybe Said -> Maybe Said -> Maybe Said
+orSaid (Just s) t = Just s
+orSaid Nothing t = t
+
+saidOf : Loop -> List Guard -> Prim -> List RefCount.Value -> Maybe Said
+saidOf lp gs WordLt [a, b] =
+  orSaid
+    (saidBelow lp gs True (wordOf lp a) (wordOf lp b))
+    (saidFrom0 lp gs False (wordOf lp b) (wordOf lp a))
+saidOf lp gs WordLe [a, b] =
+  orSaid
+    (saidFrom0 lp gs True (wordOf lp a) (wordOf lp b))
+    (saidBelow lp gs False (wordOf lp b) (wordOf lp a))
+saidOf lp gs p es = Nothing
+
+indexWord : Loop -> RefCount.Value -> Maybe Word
+indexWord lp (RBox RepInt e) = wordOf lp e
+indexWord lp e = Nothing
+
+-- | an array's read or set: its index in the array
+readSpan : Loop -> List Guard -> List RefCount.Value -> Maybe InArray
+readSpan lp gs (RLocal a :: i :: _) =
+  inArray
+    (spanOf lp gs (indexWord lp i))
+    (lp.arrayAs a)
+readSpan lp gs (RDup a :: rest) = readSpan lp gs (RLocal a :: rest)
+readSpan lp gs es = Nothing
+
+uniqueInArrays : List String -> List InArray -> List InArray
+uniqueInArrays seen [] = Nil
+uniqueInArrays seen (r :: rs) =
+  if List.elem (inArrayKey r) seen then uniqueInArrays seen rs
+  else r :: uniqueInArrays (inArrayKey r :: seen) rs
+
+uniqueSpans : List String -> List Span -> List Span
+uniqueSpans seen [] = Nil
+uniqueSpans seen (s :: ss) =
+  if List.elem (spanKey s) seen then uniqueSpans seen ss
+  else s :: uniqueSpans (spanKey s :: seen) ss
+
+wrapping : Prim -> Prim
+wrapping WordSub = OfFixed I64 OpSub
+wrapping WordMul = OfFixed I64 OpMul
+wrapping p = OfFixed I64 OpAdd
+
+lengthWord : String -> RefCount.Value
+lengthWord a = RUnbox RepInt (RPrim ArrayLength [RDup a])
+
+-- | a word as it is with the cursor `x` at `at`, wrapped
+valueAt : String -> RefCount.Value -> Word -> RefCount.Value
+valueAt x at (Literal n) = RFixU I64 n
+valueAt x at (Param y) = if x == y then at else RLocal y
+valueAt x at (Peeked y) = RPeek RepInt (RLocal y)
+valueAt x at (LengthIn a) = lengthWord a
+valueAt x at (Computed p a b) = RPrimU (wrapping p) [valueAt x at a, valueAt x at b]
+
+firstOf : Span -> RefCount.Value
+firstOf s = valueAt s.guard.cursor (RLocal s.guard.cursor) s.index
+
+lastOf : Span -> RefCount.Value
+lastOf s =
+  valueAt
+    s.guard.cursor
+    (valueAt s.guard.cursor (RLocal s.guard.cursor) s.guard.last)
+    s.index
+
+spanTests : Span -> List RefCount.Test
+spanTests s =
+  [ CondRelU WordLe [RFixU I64 0, firstOf s]
+  , CondRelU WordLe [firstOf s, lastOf s]
+  ]
+
+arrayTest : InArray -> RefCount.Test
+arrayTest r =
+  CondRelU
+    (if r.span.guard.before then WordLe else WordLt)
+    [lastOf r.span, lengthWord r.array]
+
+-- | what is tested where the loop is entered, for each index to be in
+-- | range of its array every round
+testsOf : List InArray -> List RefCount.Test
+testsOf rs =
+  List.concatMap
+    spanTests
+    (uniqueSpans Nil (List.map (\(r : InArray) -> r.span) rs))
+  ++ List.map arrayTest rs
