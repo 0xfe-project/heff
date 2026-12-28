@@ -12,6 +12,7 @@
 
 ### Compiler and tools
 
+- A heff installed by `heff install` keeps its cache: it checked and compiled the whole project again at every build. A 48-module project with nothing changed builds in 1.4 s, from 16 s.
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
 
 ## 0.8.4
