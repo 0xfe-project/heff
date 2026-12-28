@@ -12,6 +12,7 @@
 
 ### Compiler and tools
 
+- A program with an `Int64` or a `Float64` in a list and a small `Int` matched out of another builds: its C called a function that was not there.
 - A heff installed by `heff install` keeps its cache: it checked and compiled the whole project again at every build. A 48-module project with nothing changed builds in 1.4 s, from 16 s.
 - `heff test` builds the integration tests of all its files into one program, once a program for each file: heff's own tests build in 19 s, from 70 s.
 - E0310 says what was found where a type is wanted: `f : File -> Int`, with `import std.file as File` alone, is told that `File` is a module and that no type `File` is in scope.

@@ -5064,7 +5064,8 @@ HEFF_FAST double heff_tflat_f64(V v, int64_t i) { return heff_f64_of_word(((Tag 
 HEFF_FAST int64_t heff_tflat_i64(V v, int64_t i) { return (int64_t)((Tag *)v)->f[i]; }
 HEFF_FAST uint64_t heff_tflat_u64(V v, int64_t i) { return (uint64_t)((Tag *)v)->f[i]; }
 #define HEFF_TGET_PEEK(S, T)                                                \
-  HEFF_FAST T heff_tget_##S(V v, int64_t i) { return heff_peek_##S(((Tag *)v)->f[i]); }
+  HEFF_FAST T heff_tget_##S(V v, int64_t i) { return heff_peek_##S(((Tag *)v)->f[i]); } \
+  HEFF_FAST T heff_tflat_##S(V v, int64_t i) { return heff_tget_##S(v, i); }
 HEFF_TGET_PEEK(i8, int8_t)
 HEFF_TGET_PEEK(i16, int16_t)
 HEFF_TGET_PEEK(i32, int32_t)
@@ -5072,6 +5073,7 @@ HEFF_TGET_PEEK(u8, uint8_t)
 HEFF_TGET_PEEK(u16, uint16_t)
 HEFF_TGET_PEEK(u32, uint32_t)
 HEFF_TGET_PEEK(f32, float)
+HEFF_TGET_PEEK(word, int64_t)
 HEFF_FAST V heff_tget_v(V v, int64_t i) {
   Tag *t = (Tag *)v;
   unsigned k = heff_flat_kind(t->flat, i);
