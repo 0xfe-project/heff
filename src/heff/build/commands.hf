@@ -597,8 +597,6 @@ linkOf outPath =
         else outPath)
     ^ ".link"
 
--- a part is written only if it changed: zig goes by when a file
--- changed, and builds it again only if it did
 writeChanged : {e : HFunctor}
              -> {{disk : filesystem <: e}}
              -> String
@@ -614,11 +612,16 @@ asKept _ _ = False
 
 keptOnDisk : {e : HFunctor}
            -> {{disk : filesystem <: e}}
+           -> Path.Style
            -> String
            -> EmitC.PartPlan
            -> Co e Bool
-keptOnDisk path p =
-  if p.sure then bind (Files.pathStatus path) (\r -> pure (asKept p.memo r))
+keptOnDisk st dir p =
+  if p.sure
+  then bind
+      (Files.pathStatus
+         (HostPath.join st dir (maybe p.name (\(m : EmitC.PartMemo) -> m.file) p.memo)))
+      (\r -> pure (asKept p.memo r))
   else pure False
 
 type Written =
@@ -631,7 +634,7 @@ leftAs : Maybe EmitC.PartMemo -> Written -> Written
 leftAs (Just m) w =
   { changed = w.changed
   , memos = m :: w.memos
-  , files = { name = m.name, bytes = m.bytes, modified = m.modified } :: w.files
+  , files = { name = m.file, bytes = m.bytes, modified = m.modified } :: w.files
   }
 leftAs Nothing w = w
 
@@ -648,31 +651,59 @@ fileWritten name (Left _) w =
   | files = { name = name, bytes = neverOnDisk, modified = neverOnDisk } :: w.files
   }
 
-memoWritten : Maybe EmitC.PartMemo
+memoWritten : String
+            -> Maybe EmitC.PartMemo
             -> Either FileError Status
             -> Written
             -> Written
-memoWritten (Just m) (Right st) w =
+memoWritten file (Just m) (Right st) w =
   { w
   | changed = True
-  , memos = EmitC.writtenAs st.size st.modified m :: w.memos
+  , memos = EmitC.writtenAs file st.size st.modified m :: w.memos
   }
-memoWritten (Just m) (Left _) w = { w | changed = True }
-memoWritten Nothing st w = w
+memoWritten file (Just m) (Left _) w = { w | changed = True }
+memoWritten file Nothing st w = w
+
+-- zig finds what it built of a file by the file's path and when it was
+-- last written: so a part no longer the program's is moved to
+-- `.heff/parts/`, and moved back where it is the program's again
+asideIn : Load.Paths -> String
+asideIn paths = Load.under paths paths.root ".heff/parts"
+
+-- | the most parts kept aside, the last written
+asideMost : Int
+asideMost = 500
+
+broughtBack : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> String
+            -> String
+            -> Maybe String
+            -> Co e (Maybe String)
+broughtBack from path (Just was) = pure (Just was)
+broughtBack from path Nothing = do
+  moved <- Files.move from path
+  if moved then Files.readFile path else pure Nothing
 
 writePart : {e : HFunctor}
           -> {{disk : filesystem <: e}}
+          -> Path.Style
+          -> String
           -> String
           -> EmitC.PartPlan
           -> String
           -> Written
           -> Co e (Maybe Written)
-writePart path p text w = do
-  was <- Files.readFile path
+writePart st aside dir p text w = do
+  let file = EmitC.partFile p.name text
+  let path = HostPath.join st dir file
+  there <- Files.readFile path
+  was <- broughtBack (HostPath.join st aside file) path there
   ok <- writeChanged path text was
-  st <- Files.pathStatus path
+  status <- Files.pathStatus path
   pure
-      (if ok then Just (fileWritten p.name st (memoWritten p.memo st w))
+      (if ok
+       then Just (fileWritten file status (memoWritten file p.memo status w))
        else Nothing)
 
 writePartsFrom : {e : HFunctor}
@@ -680,61 +711,125 @@ writePartsFrom : {e : HFunctor}
                -> {{sys : process <: e}}
                -> {{disk : filesystem <: e}}
                -> String
+               -> String
                -> Written
                -> List (Pair EmitC.PartPlan (Unit -> String))
                -> Co e (Maybe Written)
-writePartsFrom dir w [] = pure (Just w)
-writePartsFrom dir w (MkPair p text :: rest) = do
+writePartsFrom aside dir w [] = pure (Just w)
+writePartsFrom aside dir w (MkPair p text :: rest) = do
   st <- styleNow
-  kept <- keptOnDisk (HostPath.join st dir p.name) p
-  if kept then writePartsFrom dir (leftAs p.memo w) rest
+  kept <- keptOnDisk st dir p
+  if kept then writePartsFrom aside dir (leftAs p.memo w) rest
   else do
-    done <- writePart (HostPath.join st dir p.name) p (text MkUnit) w
+    done <- writePart st aside dir p (text MkUnit) w
     case done of
-      Just more -> writePartsFrom dir more rest
+      Just more -> writePartsFrom aside dir more rest
       Nothing -> pure Nothing
 
+setAside : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> Path.Style
+         -> String
+         -> String
+         -> String
+         -> Co e Bool
+setAside st aside dir n =
+  if String.endsWith ".c" n
+  then do
+    moved <- Files.replace (HostPath.join st dir n) (HostPath.join st aside n)
+    if moved then pure True else Files.remove (HostPath.join st dir n)
+  else Files.remove (HostPath.join st dir n)
+
 removeStale : {e : HFunctor}
-            -> {{io : stdio <: e}}
-            -> {{sys : process <: e}}
             -> {{disk : filesystem <: e}}
+            -> Path.Style
+            -> String
             -> String
             -> List String
-            -> List String
             -> Co e Unit
-removeStale dir parts [] = pure MkUnit
-removeStale dir parts (n :: rest) = do
+removeStale st aside dir [] = pure MkUnit
+removeStale st aside dir (n :: rest) = do
+  gone <- setAside st aside dir n
+  removeStale st aside dir rest
+
+removeAll : {e : HFunctor} -> {{disk : filesystem <: e}} -> List String -> Co e Unit
+removeAll [] = pure MkUnit
+removeAll (path :: rest) = do
+  gone <- Files.remove path
+  removeAll rest
+
+modifiedAt : Either FileError Status -> Int
+modifiedAt (Right st) = st.modified
+modifiedAt (Left _) = 0
+
+datedAll : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> List String
+         -> Co e (List (Pair Int String))
+datedAll [] = pure Nil
+datedAll (path :: rest) = do
+  status <- Files.pathStatus path
+  others <- datedAll rest
+  pure (MkPair (modifiedAt status) path :: others)
+
+asideTrimmed : {e : HFunctor}
+             -> {{disk : filesystem <: e}}
+             -> Path.Style
+             -> String
+             -> List String
+             -> Co e Unit
+asideTrimmed st aside names =
+  if List.length names <= asideMost then pure MkUnit
+  else do
+    dated <- datedAll (List.map (\n -> HostPath.join st aside n) names)
+    removeAll
+        (List.map
+           snd
+           (List.drop asideMost (List.sortBy (\a b -> compare (fst b) (fst a)) dated)))
+
+-- | what is in the program's directory besides its parts, cleared
+cleared : {e : HFunctor}
+        -> {{io : stdio <: e}}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> String
+        -> String
+        -> List BackCache.PartFile
+        -> Co e Unit
+cleared aside dir files = do
   st <- styleNow
-  gone <-
-    if List.any (\p -> p == n) parts then pure True
-    else Files.remove (HostPath.join st dir n)
-  removeStale dir parts rest
+  names <- Files.readDirectory dir
+  let stale =
+    List.keepIf
+      (\n -> not (List.any (\(f : BackCache.PartFile) -> f.name == n) files))
+      (fromMaybe Nil names)
+  if List.null stale then pure MkUnit
+  else do
+    made <- Files.makeDirectory aside
+    removeStale st aside dir stale
+    kept <- Files.readDirectory aside
+    asideTrimmed st aside (fromMaybe Nil kept)
 
 writeParts : {e : HFunctor}
            -> {{io : stdio <: e}}
            -> {{sys : process <: e}}
            -> {{disk : filesystem <: e}}
            -> String
+           -> String
            -> (String -> Co e Unit)
            -> (Written -> Co e Unit)
            -> Pair (List (Pair EmitC.PartPlan (Unit -> String))) (List String)
            -> Co e Unit
-writeParts dir failed done (MkPair parts errors) = do
+writeParts aside dir failed done (MkPair parts errors) = do
   emitErrs errors
   if List.null errors
   then do
     made <- Files.makeDirectory dir
-    names <- Files.readDirectory dir
-    u <-
-      removeStale
-        dir
-        (List.map
-           (\(p : Pair EmitC.PartPlan (Unit -> String)) -> (fst p).name)
-           parts)
-        (fromMaybe Nil names)
-    written <- writePartsFrom dir { changed = False, memos = Nil, files = Nil } parts
+    written <- writePartsFrom aside dir { changed = False, memos = Nil, files = Nil } parts
     case written of
-      Just w -> done w
+      Just w -> do
+        cleared aside dir w.files
+        done w
       Nothing -> do
         printErr ("cannot write " ^ dir)
         failed ("cannot write " ^ dir)
@@ -934,6 +1029,7 @@ keptWritten : {e : HFunctor}
             -> Co e Unit
 keptWritten bi store dir id program texts backs failed done out =
   writeParts
+    (asideIn bi.paths)
     dir
     failed
     (\w ->
@@ -1072,12 +1168,7 @@ keptParts bi dir rt failed done c available r = do
     else filesStand dir stamp.files
   if standing
   then do
-    names <- Files.readDirectory dir
-    u <-
-      removeStale
-        dir
-        (List.map (\(f : BackCache.PartFile) -> f.name) stamp.files)
-        (fromMaybe Nil names)
+    cleared (asideIn bi.paths) dir stamp.files
     done
   else do
     texts <- if id == "" then pure Nil else readBacks store id ("_" :: bi.modules)
