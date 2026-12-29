@@ -252,6 +252,8 @@ What the fuel counts depends on the machine:
 | JavaScript                                                        | ticks                                                             |
 | C, with `HEFF_FUEL=ticks` in the environment                      | ticks                                                             |
 
+- Linux lets a program count its own where `kernel.perf_event_paranoid` is
+  2 or less, or the program is root's. Debian sets it to 3.
 - In instructions, a big product or a long copy is charged what it takes,
   and no two runs use quite the same, nor two machines, nor two versions
   of heff. Give a limit well above what `c` should take.
