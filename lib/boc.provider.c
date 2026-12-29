@@ -143,7 +143,9 @@ static char *bc_strdup(const char *s) {
 }
 
 static int64_t bc_cores(void) {
-#if defined(_WIN32)
+#if defined(BC_CORES)
+  return BC_CORES;
+#elif defined(_WIN32)
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   return si.dwNumberOfProcessors > 0 ? (int64_t)si.dwNumberOfProcessors : 1;
@@ -363,12 +365,13 @@ struct BcPool {
   pthread_cond_t work, idle;
   BcBehaviour *front, *back;
   atomic_llong live;
-  int sleeping, stopping, n;
-  // (the threads started, at most `n`, and those that look for a
+  int sleeping, stopping, n, room;
+  // (the threads started, at most `n`, or `room`, `BC_STAND_INS`
+  // more, where spawners are held back, and those that look for a
   // behaviour not sleeping -- spinning before they sleep, or just
   // started -- which take one put with those ready without a wake)
   int started, ready;  // `ready`: how many are put with those ready, under `mu`
-  atomic_int looking;
+  atomic_int looking, held;  // `held`: the spawners held back, asleep
   pthread_t *threads;
   BcWait *parked;  // those waiting, under `mu`
   // (the reactor groups of the workers waiting in their reactors, acts
@@ -1310,6 +1313,7 @@ static void bc_done(BcBehaviour *b) {
 #define BC_AHEAD_NAPS 200
 #endif
 #define BC_AHEAD_NAP_NS 50000
+#define BC_STAND_INS 16
 static void bc_held_back(BcPool *pl);
 
 static void bc_spawned(BcBehaviour *b, BcCtx *h, BcBehaviour *also) {
@@ -1470,8 +1474,9 @@ static BcBehaviour *bc_steal_from(BcOwn *v) {
 // (one taken from the first of the others' queues that holds one, from
 // the one after this worker's on)
 static BcBehaviour *bc_steal(BcPool *pl) {
-  for (int k = 1; k < pl->n; k++) {
-    BcOwn *v = &pl->own[(bc_me + k) % pl->n];
+  int threads = __atomic_load_n(&pl->started, __ATOMIC_RELAXED);
+  for (int k = 1; k < threads; k++) {
+    BcOwn *v = &pl->own[(bc_me + k) % threads];
     if (bc_own_empty(v)) continue;
     BcBehaviour *b = bc_steal_from(v);
     if (b) return b;
@@ -1482,7 +1487,7 @@ static BcBehaviour *bc_steal(BcPool *pl) {
 // (whether any is ready: with those ready, or in a worker's queue)
 static int bc_any_ready(BcPool *pl) {
   if (__atomic_load_n(&pl->front, __ATOMIC_RELAXED)) return 1;
-  for (int k = 0; k < pl->n; k++)
+  for (int k = 0; k < pl->room; k++)
     if (!bc_own_empty(&pl->own[k])) return 1;
   return 0;
 }
@@ -1537,22 +1542,44 @@ static void bc_wake_one(BcPool *pl) {
 // held back: a body that spawns a few while many are queued -- a node
 // of a tree of them -- is not the cause, and waiting would not help.  A
 // wait of time alone, on no condition, so nothing is held up for good.
+// Asleep, it runs nothing: where every thread is a spawner held back, or
+// a whole wait saw no fewer behaviours, the others busy, one more is
+// started, past the cores by `BC_STAND_INS` at most, to run what they
+// wait for -- else each of their spawns would wait its whole time.  It may come to run a spawner itself, held back in turn, so
+// one is not enough; and the last thread not held back never is.
+
+static void bc_stood_in_for(BcPool *pl, int stalled) {
+  pthread_mutex_lock(&pl->mu);
+  if (pl->ready > 0 && pl->sleeping == 0 && pl->npolling == 0 && pl->started < pl->room
+      && atomic_load_explicit(&pl->looking, memory_order_acquire) == 0
+      && (stalled || atomic_load_explicit(&pl->held, memory_order_acquire) >= pl->started))
+    bc_thread_more(pl);
+  pthread_mutex_unlock(&pl->mu);
+}
 
 static void bc_held_back(BcPool *pl) {
+  if (atomic_fetch_add_explicit(&pl->held, 1, memory_order_acq_rel) + 1 >= pl->room) {
+    atomic_fetch_sub_explicit(&pl->held, 1, memory_order_acq_rel);
+    return;
+  }
+  int64_t before = bc_piled(pl);
   for (int i = 0; i < BC_AHEAD_NAPS; i++) {
     // (what this body readied waits in this worker's queue, which the
     // body, asleep here, will not run: put with those ready, which
     // wakes a thread to take them)
     if (bc_own)
       for (BcBehaviour *x; (x = bc_own_take());) bc_queued(x);
+    if (i == 0) bc_stood_in_for(pl, 0);
     struct timespec nap = { 0, BC_AHEAD_NAP_NS };
     nanosleep(&nap, NULL);
     // (held until a quarter have run, not until one has: a spawner let
     // go at the line would be held again at its next spawn, and the
     // runners, which have just emptied their queues, would wait for it
     // each time)
-    if (bc_piled(pl) <= BC_AHEAD - BC_AHEAD / 4) return;
+    if (bc_piled(pl) <= BC_AHEAD - BC_AHEAD / 4) break;
+    if (i == BC_AHEAD_NAPS - 1 && bc_piled(pl) >= before) bc_stood_in_for(pl, 1);
   }
+  atomic_fetch_sub_explicit(&pl->held, 1, memory_order_acq_rel);
 }
 
 // (this worker's queue's front waited `BC_AGE`: one more woken to take
@@ -1702,7 +1729,7 @@ static void bc_runs_back(BcPool *pl) {
   bc_block_back(&bc_strays, NULL);
   BcOwn *me = bc_own;
   if (!me || me->pool != pl || !bc_blocks) return;
-  for (int k = 0; k < pl->n; k++) bc_block_back(&bc_blocks[k], &pl->own[k].back);
+  for (int k = 0; k < pl->room; k++) bc_block_back(&bc_blocks[k], &pl->own[k].back);
 }
 
 // (the rooms of a list of blocks taken into this thread's kept, the
@@ -1755,7 +1782,7 @@ static void bc_room_back(BcBehaviour *b, BcOwn *home) {
     BcPool *pl = home->pool;
     if (me && me->pool == pl) {
       if (!bc_blocks) {
-        bc_blocks = calloc((size_t)pl->n, sizeof *bc_blocks);
+        bc_blocks = calloc((size_t)pl->room, sizeof *bc_blocks);
         if (!bc_blocks) heff_fail("out of memory");
       }
       bc_block_put(&bc_blocks[home - pl->own], &home->back, b);
@@ -3167,7 +3194,8 @@ static void *bc_worker(void *u) {
 // (one more thread of the pool's started, looking until it runs: `mu`
 // held, so that the end, under it, joins every one started.  Threads
 // are started as behaviours are put with those ready and none is free
-// to take them, up to as many as the machine has cores; a thread
+// to take them, up to as many as the machine has cores, and some more
+// where spawners are held back (`bc_stood_in_for`); a thread
 // started waits, once it has nothing to run, as long as the pool is)
 static void bc_thread_more(BcPool *pl) {
   BcWorkerStart *s = heff_alloc(sizeof(BcWorkerStart));
@@ -3176,7 +3204,7 @@ static void bc_thread_more(BcPool *pl) {
   s->me = pl->started;
   atomic_fetch_add_explicit(&pl->looking, 1, memory_order_acq_rel);
   if (heff_thread_start(&pl->threads[pl->started], bc_worker, s) != 0) heff_fail("boc: cannot start a thread");
-  pl->started++;
+  __atomic_store_n(&pl->started, pl->started + 1, __ATOMIC_RELAXED);
 }
 
 // (a pool of up to as many threads as the machine has cores, one
@@ -3192,15 +3220,17 @@ static BcPool *bc_pool(void) {
   pl->sleeping = 0;
   pl->stopping = 0;
   pl->n = (int)n;
+  pl->room = (int)n + BC_STAND_INS;
+  atomic_init(&pl->held, 0);
   pl->parked = NULL;
   pl->npolling = 0;
-  pl->threads = heff_alloc((size_t)n * sizeof(pthread_t));
+  pl->threads = heff_alloc((size_t)pl->room * sizeof(pthread_t));
   pl->started = 0;
   pl->ready = 0;
   atomic_init(&pl->looking, 0);
-  pl->own = aligned_alloc(BC_LINE, (size_t)n * sizeof(BcOwn));
+  pl->own = aligned_alloc(BC_LINE, (size_t)pl->room * sizeof(BcOwn));
   if (!pl->own) heff_fail("out of memory");
-  memset(pl->own, 0, (size_t)n * sizeof(BcOwn));
+  memset(pl->own, 0, (size_t)pl->room * sizeof(BcOwn));
   pl->wanted = 0;
   atomic_init(&pl->waking, 0);
 #ifdef HEFF_CUSTODY_LOCK
@@ -3273,7 +3303,7 @@ static void bc_drain(BcPool *pl) {
   // (the behaviours given back to workers ended since, those the
   // threads handed over as they ended, and this thread's own: every
   // thread is done, so none looks at them any more)
-  for (int k = 0; k < pl->n; k++)
+  for (int k = 0; k < pl->room; k++)
     for (BcBlock *blk = pl->own[k].back, *next; blk; blk = next) {
       next = blk->next;
       for (int i = 0; i < blk->n; i++) {
