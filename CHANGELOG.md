@@ -10,6 +10,7 @@
 - std.path: `withExtension ".c" p`, `withBasename`, `ancestors`, and paths are ordered (`List.sort`). `extension ".."` is `""`, once `"."`.
 - std.http.router: a path's type says what it captures, so `get`, `post` and the others take any number of captures, and `get1`, `get2`, `routeWith` and the rest are gone. `Router.get2 ("sum" / Router.int / Router.int) Sum` is `Router.get (Router.path "sum" // Router.int // Router.int) Sum`, with `import std.http.router as Router using ((//))`; a value that does not take the captures is a type error, once a `Conflict`.
 - On Linux with glibc too, boc's pool has as many threads as the cores the program may run on, and `Process.processors` says so: pinned to one core of 20 (`taskset`), a server ran 20 threads that spun on it. With musl it was so already.
+- boc: a program of few threads, as many of its behaviours spawning many each, does not stop nearly dead: on four cores or fewer `bench/boc_producer_consumer.hf` takes 1 s; it was not done in 12.
 - std.fuel: `limited n` counts instructions retired by the thread where the machine lets a program read them (macOS, and Linux where `perf_event_open` is allowed), so `n` is to be some ten times what it was or more, and two runs do not stop at the same place. Elsewhere, in JavaScript, and with `HEFF_FUEL=ticks` in the environment, it counts ticks as before.
 
 ### Compiler and tools
