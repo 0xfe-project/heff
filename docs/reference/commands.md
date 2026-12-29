@@ -215,8 +215,8 @@ watchdog, not a time slice: a computation that runs out is stopped,
 never resumed (in C jumped out of, as a failure is; in JavaScript,
 thrown out of).
 
-What the fuel counts depends on how the program is built, and this is an
-abstraction leak there is no way around:
+Where a computation can be stopped depends on how the program is built,
+and this is an abstraction leak there is no way around:
 
 - **Built with fuel** -- `fuel = True` in its build.hf, `--fuel` to
   `heff compile`, `heff run`, `heff test` (its integration tests) or
@@ -224,7 +224,7 @@ abstraction leak there is no way around:
   branch at the entry of every function that may be entered again before
   it ends (one calling a function of its own recursive group, or a
   closure), so every loop ticks, even one with no operation in it, and
-  `limited` stops it near its limit.
+  `limited` stops it at a tick near its limit.
 - **Built without** -- the default -- nothing is ticked but the world's
   operations: `limited` stops `c` only at one, and a pure loop with none
   runs past its limit, to its end or for ever. heff warns (W0390) at
@@ -239,8 +239,32 @@ spin : Int -> Int
 spin n = spin (n + 1)
 
 stopped : {e : HFunctor} -> {{fl : Fuel.fuel <: e}} -> Co e (Maybe Int)
-stopped = Fuel.limited 100000 (later (\u -> spin 0))  -- Nothing, with fuel
+stopped = Fuel.limited 100000000 (later (\u -> spin 0))  -- Nothing, with fuel
 ```
+
+What the fuel counts depends on the machine:
+
+| where                                                             | the unit                                                          |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------- |
+| macOS                                                             | instructions retired by the thread, the kernel's for it included  |
+| Linux, where `perf_event_open` lets a program count its own       | instructions retired by the thread, in the program alone          |
+| Linux in a container or a virtual machine without it, and Windows | ticks                                                             |
+| JavaScript                                                        | ticks                                                             |
+| C, with `HEFF_FUEL=ticks` in the environment                      | ticks                                                             |
+
+- Linux lets a program count its own where `kernel.perf_event_paranoid` is
+  2 or less, or the program is root's. Debian sets it to 3.
+- In instructions, a big product or a long copy is charged what it takes,
+  and no two runs use quite the same, nor two machines, nor two versions
+  of heff. Give a limit well above what `c` should take.
+- The count is read once in about 130,000 instructions, sooner as the
+  fuel ends, not at each tick. `c` goes past its limit by some hundred
+  instructions, or by one long operation. Where its ticks come to cost
+  far more all at once, additions and then products of big numbers, it
+  goes past by up to 16,384 of those. A `c` that ends before it is found
+  out is `Just` its answer.
+- In ticks, every run stops at the same one, and a product is charged as
+  an addition is.
 
 It cannot be avoided because pure code carries no effect: the compiler
 cannot tell which code runs under a limit, so a program built with fuel
@@ -249,9 +273,9 @@ it is a branch to a call, which keeps the C compiler from unrolling or
 vectorising a loop round it. So a tight loop -- one calling itself last
 and nothing in its rounds -- is ticked once a batch of its rounds, its
 body copied as many times as make about sixty-four of the compiler's
-steps (at most `Fuel.batchMost`, 64), and charged the batch: `limited`
-stops such a loop up to a batch before its limit, and charges it up to a
-batch more each time it is entered. A loop calling anything, and a
+steps (at most `Fuel.batchMost`, 64), and in ticks charged the batch:
+`limited` stops such a loop up to a batch before its limit, and charges
+it up to a batch more each time it is entered. A loop calling anything, and a
 recursion not last or round other functions, ticks once a round. A
 counted loop -- one testing an index against a bound it keeps, the index
 stepped by a constant, as an array's walk does -- is tested once a batch
