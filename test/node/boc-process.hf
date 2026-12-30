@@ -15,6 +15,7 @@
 module test.node.boc-process
 
 import boc as BOC
+import bytes as Bytes
 import co
 import custodian as Custodian
 import std.io
@@ -79,8 +80,7 @@ crowd done n =
   if n <= 0 then pure ()
   else do
     with d := done
-         late :=
-             BOC.await (bind (run (crowded n)) (\r -> pure (lateOf r.ended))) do
+         late := BOC.await (bind (run (crowded n)) (\r -> pure (lateOf r.ended))) do
       d := (fst d + 1, snd d + late)
     crowd done (n - 1)
 
@@ -90,3 +90,53 @@ crowds = do
   crowd done 200
   with d := done once fst d >= 200 do
     print ("200 commands run at once, timed out: " ^ debug (snd d))
+
+type Child =
+  { next : Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Received
+  , write : Bytes -> Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Bool
+  , close : Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Unit
+  }
+
+echoing : Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) (Either ProcessError Child)
+echoing = Either.run ProcessError do
+  withProcess
+      { command = "cat", input = Piped, output = Piped, group = True }
+      (\p ->
+         pure
+           { next = readOutput p (Through "\n") 0
+           , write = writeInput p
+           , close = closeInput p
+           })
+
+writing : Child
+        -> Int
+        -> Int
+        -> Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Unit
+writing child total n =
+  if n == total then child.close
+  else do
+    with written := BOC.await (child.write (Bytes.fromString (debug n ^ "\n"))) do
+      if written then writing child total (n + 1)
+      else print "line \(n) not written"
+
+reading : Child
+        -> Int
+        -> Int
+        -> Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Unit
+reading child total n = do
+  with received := BOC.await child.next do
+    case received of
+      Got line ->
+        if Bytes.asString line == debug n ^ "\n"
+        then reading child total (n + 1)
+        else print "line \(n): got \(debug (Bytes.asString line))"
+      _ -> print "\(n) lines written and read at once"
+
+talk : Co (BOC.boc <+> Custodian.custodian <+> stdio <+> process) Unit
+talk = do
+  with begun := BOC.await echoing do
+    case begun of
+      Left err -> print (show err)
+      Right child -> do
+        reading child 20000 0
+        writing child 20000 0
