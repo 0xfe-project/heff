@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- A guard of a `case` may end in an `if`, a `let`, a `case` or a lambda without brackets: `m | b && if m == 0 then True else False -> 1`.
+
 ## 0.9.0
 
 Released 2026-12-29.

@@ -555,7 +555,9 @@ mkDAlts eq (MkSep items seps) = MkDAlts eq items seps
 
 type Gram =
   { expr : P Expr
+  , tail : P Expr
   , opExpr : Int -> P Expr
+  , guard : P Expr
   , userOps : P Expr
   , app : P Expr
   , atom : P Expr
@@ -606,7 +608,7 @@ exprF g = do
   if isAnnText t'.text && isKind t' "sym" && not b
   then do
     cc <- next
-    ty <- g.expr
+    ty <- g.tail
     pure (Ann e cc ty)
   else pure e
 
@@ -614,7 +616,7 @@ exprF g = do
 arrowRhsF : Gram -> P Expr
 arrowRhsF g = do
   t <- peek
-  if startsClosed t then g.expr else g.opExpr 1
+  if startsClosed t then g.tail else g.opExpr 1
 
 opLoopF : Gram -> Int -> Expr -> P Expr
 opLoopF g minPrec lhs = do
@@ -645,7 +647,7 @@ operandsF g acc = do
     u <- peek
     if startsClosed u
     then do
-      e <- g.expr
+      e <- g.tail
       pure (List.reverse (OpRhs op e :: acc))
     else do
       e <- g.app
@@ -998,14 +1000,14 @@ lambdaF g = do
   b0 <- lamBinderF g
   more <- lamBinders g Nil
   arrow <- expectSym "->"
-  body <- g.expr
+  body <- g.tail
   pure (Lam bs (b0 :: more) arrow body)
 
 -- | `| c -> e` (`sep` the `->`; `=` in an equation)
 guardF : Gram -> String -> P Expr -> P Expr
 guardF g sep body = do
   bar <- next
-  c <- g.opExpr 2
+  c <- if sep == "->" then g.guard else g.opExpr 2
   arrow <- expectSym sep
   e <- body
   pure (EGuard bar c arrow e)
@@ -1034,7 +1036,7 @@ alternativeWith g body = do
     pure (EAlt p arrow e)
 
 alternativeF : Gram -> P Expr
-alternativeF g = alternativeWith g g.expr
+alternativeF g = alternativeWith g g.tail
 
 -- | `case e of` and its alternatives, `C x y -> e`
 -- | what `if` tests or `case` matches: an expression, or `<- c`, the
@@ -1082,7 +1084,7 @@ letOf kw (MkLetHead p ann eq e) body = ELet kw p ann eq e body
 letBodyF : Gram -> Token -> LetHead -> P Expr
 letBodyF g kw h = do
   i <- expectKw "in"
-  body <- g.expr
+  body <- g.tail
   pure (letOf kw h (Just (i, body)))
 
 -- | what `if` tests: `let p = e`, whether `e` matches `p` (followed by
@@ -1105,7 +1107,7 @@ ifExprF g = do
   th <- expectKw "then"
   a <- g.expr
   el <- expectKw "else"
-  b <- g.expr
+  b <- g.tail
   pure (If kw c th a el b)
 
 -- | `let p = e in e'`
@@ -1697,11 +1699,25 @@ patAtomF g = do
       (diag (spanOf t) "a string pattern has no interpolation `\\(...)`")
   else throwP (diag (spanOf t) ("expected a pattern, not " ^ shown t))
 
+beforeArrow : Gram -> Gram
+beforeArrow g =
+  { g
+  | tail = \st -> exprF (beforeArrow g) st
+  , opExpr = \minPrec st -> opExprF (beforeArrow g) (max 2 minPrec) st
+  , userOps = \st -> userOpsF (beforeArrow g) st
+  , lambda = \st -> lambdaF (beforeArrow g) st
+  , caseE = \st -> caseExprF (beforeArrow g) st
+  , ifE = \st -> ifExprF (beforeArrow g) st
+  , letE = \st -> letExprF (beforeArrow g) st
+  }
+
 -- (a loop's head: no `do` block an argument in it)
 headGram : Gram
 headGram =
   { expr = \st -> exprF headGram st
+  , tail = \st -> exprF headGram st
   , opExpr = \minPrec st -> opExprF headGram minPrec st
+  , guard = \st -> opExprF (beforeArrow headGram) 2 st
   , userOps = \st -> userOpsF headGram st
   , app = \st -> appF headGram st
   , atom = \st -> atomF headGram st
@@ -1722,7 +1738,9 @@ headGram =
 gram : Gram
 gram =
   { expr = \st -> exprF gram st
+  , tail = \st -> exprF gram st
   , opExpr = \minPrec st -> opExprF gram minPrec st
+  , guard = \st -> opExprF (beforeArrow gram) 2 st
   , userOps = \st -> userOpsF gram st
   , app = \st -> appF gram st
   , atom = \st -> atomF gram st
