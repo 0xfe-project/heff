@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Library
+
+- std.process: `writeInput` while another thread waits in `readOutput`, `readErrors` or `wait` on the same command gives it each byte once, and what comes of it wakes the thread that waits.
+
 ## 0.9.0
 
 Released 2026-12-29.

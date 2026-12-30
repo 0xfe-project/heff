@@ -1,15 +1,3 @@
-// The process's side of std.process, for the C backend: an effect
-// provider.
-// `Exit` ends the program there; `Exec` runs the command in its place.
-// A command `Start`ed runs beside it, the host's own thing -- a foreign
-// value, a `Started`, held by a `with` -- until it is waited for or
-// its `with` ends (`Release`: ended, if it has not, and waited for);
-// those not ended at the program's end are terminated then (`atexit`,
-// `at_quick_exit` at a failure),
-// and asked to end where a signal ends it.  A wait on one started in a
-// group of std.reactor's is pending while the other threads go on: this
-// provider is a source of the reactor's.
-
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -29,7 +17,6 @@
 #include <sys/syscall.h>
 #endif
 
-// (where the program is: its executable, as the system says)
 static V heff_program_path(void) {
   char buf[4096];
 #if defined(_WIN32)
@@ -50,8 +37,6 @@ static V heff_program_path(void) {
 #endif
 }
 
-// (a list of strings as a NULL-ended array of C strings, `first` first:
-// NULL if one of them cannot be a C string)
 static char **heff_argv_of(const char *first, V l) {
   int64_t n = 0;
   for (V c = l; heff_tag_of(c) == TAG_Cons; c = heff_field(c, 1)) n++;
@@ -71,48 +56,30 @@ static char **heff_argv_of(const char *first, V l) {
   return as;
 }
 
-
-// (the lines std.progress draws on the terminal, once there are any,
-// cleared for good where a command runs in the program's place: an
-// `Exit` clears them as the program ends)
 static void (*heff_lines)(int);
 
 #ifndef _WIN32
 extern char **environ;
 #endif
 
-// A command run to its end (`Run`, an `Invocation`): its standard input
-// the input given, written through a pipe and then closed, or none, the
-// null device (not this program's, nor a closed descriptor, which the
-// command's next open would take); its output and error stream read
-// together, each kept up to `keep` bytes; killed (SIGKILL) at its time
-// limit.  How it ended is an `Ended`.
-
-// (what a command's input is: none, the null device; a string given,
-// written to it; a pipe the program writes to; the program's)
 enum { HEFF_IN_NONE, HEFF_IN_GIVEN, HEFF_IN_PIPED, HEFF_IN_INHERITED };
 
-// (what its output or its error stream is: collected, read and kept; a
-// pipe the program reads; the program's)
 enum { HEFF_OUT_COLLECTED, HEFF_OUT_PIPED, HEFF_OUT_INHERITED };
 
-// (an invocation, as the system is to be given it)
 typedef struct {
-  char **as;     // its name, then its arguments: NULL if one has a NUL
-  char *dir;     // where it runs: the thread's, unless it says
-  char **env;    // its environment: NULL, the program's
-  int in_mode;   // HEFF_IN_*: its input
-  char *in;      // the input `Given`: NULL, none
+  char **as;
+  char *dir;
+  char **env;
+  int in_mode;
+  char *in;
   size_t nin;
-  int out_mode, err_mode;  // HEFF_OUT_*: its output, its error stream
-  int64_t timeout, keep;  // milliseconds, bytes: 0, no limit
-  int group;     // started in a process group of its own, ended with it
-  V command;     // its name, and its directory, as the program gave them
-  V given_dir;   //  (a failure's: 0, none)
+  int out_mode, err_mode;
+  int64_t timeout, keep;
+  int group;
+  V command;
+  V given_dir;
 } HeffInvocation;
 
-// (the environment, `NAME=VALUE`s: the program's but those `sets` names,
-// then those; malloc'd, NULL-ended -- NULL where one has a NUL)
 static char **heff_env_with(char **sets, int64_t n) {
 #ifdef _WIN32
   char *block = GetEnvironmentStringsA();
@@ -153,7 +120,6 @@ static char **heff_env_with(char **sets, int64_t n) {
   return env;
 }
 
-// (an `Output` as a mode)
 static int heff_output_mode(V o) {
   switch (heff_tag_of(o)) {
   case TAG_Piped: return HEFF_OUT_PIPED;
@@ -162,9 +128,6 @@ static int heff_output_mode(V o) {
   }
 }
 
-// (the invocation `v`, an `Invocation` (its fields in its type's order:
-// command, args, dir, env, input, output, errors, timeout, keep, group), as the
-// system is to be given it: 0 where a string of it has a NUL in it)
 static int heff_invocation(V v, HeffInvocation *r) {
   memset(r, 0, sizeof *r);
   V cmd = heff_rget_v(v, 0), args = heff_rget_v(v, 1), dir = heff_rget_v(v, 2);
@@ -176,7 +139,6 @@ static int heff_invocation(V v, HeffInvocation *r) {
   char *c = heff_cstr_text(cmd);
   r->as = c ? heff_argv_of(c, args) : NULL;
   if (!r->as) { free(c); ok = 0; }
-  // (where it runs: from this thread's directory, or that itself)
   if (((Str *)dir)->len > 0) {
     r->dir = heff_path_in_dir(heff_cstr(dir));
     if (!r->dir) ok = 0;
@@ -246,7 +208,6 @@ static void heff_invocation_free(HeffInvocation *r) {
   if (r->given_dir) heff_drop(r->given_dir);
 }
 
-// (`n` bytes of what a command wrote, kept while fewer than `keep` are)
 static void heff_keep_put(Buf *b, const char *c, size_t n, int64_t keep) {
   if (keep > 0) {
     if (b->n >= (size_t)keep) return;
@@ -257,8 +218,6 @@ static void heff_keep_put(Buf *b, const char *c, size_t n, int64_t keep) {
 
 static uint32_t heff_error_shape[4] = { LBL_code, LBL_name, LBL_message, LBL_path };
 
-// (a `ProcessError` of errno `err`, of the program or the directory
-// `path`, taken)
 static V heff_process_error(int err, V path) {
   const char *name = heff_errno_name(err);
   char number[24];
@@ -270,8 +229,6 @@ static V heff_process_error(int err, V path) {
   return heff_rec(4, heff_error_shape, f);
 }
 
-// (why the invocation `v` could not be run: errno `err`, of its
-// directory, `at_dir`, or its command -- as the program gave them)
 static V heff_why_not(HeffInvocation *v, int err, int at_dir) {
   V path;
   if (at_dir && v->given_dir && ((Str *)v->given_dir)->len > 0) path = heff_dup(v->given_dir);
@@ -280,9 +237,6 @@ static V heff_why_not(HeffInvocation *v, int err, int at_dir) {
   return heff_process_error(err, path);
 }
 
-// (how a command ended, as an `Ended`: `how` 0 by itself, its status
-// `code`; 1 by the signal `code`; 2 at its time limit; 3 started, its
-// end lost -- the command named `name`'s, ECHILD)
 static V heff_ended(int how, int64_t code, const char *name) {
   V x = MK_INT(code);
   switch (how) {
@@ -295,70 +249,56 @@ static V heff_ended(int how, int64_t code, const char *name) {
   }
 }
 
-// Commands started (`Start`; `Run` is one started and waited for at
-// once): each a `HeffSub`, the pointer of a foreign value (a `Started`)
-// until the program lets go of it.  What it writes to a pipe is read
-// into its buffers, what it is given written to its input, and its time
-// limit kept, whenever the program waits on it -- `heff_round`, over
-// those waited on.  (On Windows, a thread reads each of its pipes, and
-// one writes its input.)  It has ended once it has exited and its pipes
-// are closed, read to their end -- or once its time limit has passed:
-// then killed, and its pipes closed, not even what its own children
-// still write waited for.
-
-// (a `HeffSub`'s mark: what a foreign value given an operation must be)
 #define HEFF_SUB_MAGIC 0x53554250u
 
 typedef struct HeffSub HeffSub;
 
-// (an output stream of a command's: what it is, its pipe while open,
-// what has come of it)
 typedef struct {
-  int mode;  // HEFF_OUT_*
+  int mode;
 #ifdef _WIN32
-  HANDLE h, thread;  // its pipe, and the thread reading it: 0, none
+  HANDLE h, thread;
   volatile LONG closed;
   HeffSub *owner;
 #else
-  int fd;  // -1: closed, or none
+  int fd;
 #endif
   Buf b;
-  size_t at;  // what is read of `b` (a `Piped` stream's): taken before it
+  size_t at;
 } HeffStream;
 
 struct HeffSub {
-  uint32_t magic;  // HEFF_SUB_MAGIC
+  uint32_t magic;
 #ifdef _WIN32
-  HANDLE h;        // the process
-  HANDLE feedh;    // the pipe its `Given` input is written to, by `feeder`
+  HANDLE h;
+  HANDLE feedh;
   HANDLE feeder;
-  HANDLE fin;      // its input's pipe, `Piped`, while open: 0, none
-  HANDLE came;     // set as something comes on a stream, or it ends
-  CRITICAL_SECTION lock;  // its streams' buffers, the threads writing them
+  HANDLE fin;
+  HANDLE came;
+  CRITICAL_SECTION lock;
   int exited;
   DWORD code;
 #else
   pid_t pid;
-  int group;       // the leader of a process group of its own, `pid`
-  int reaped;      // 0: not yet; 1: reaped, `st` its status; 2: lost
+  int group;
+  int reaped;
   int st;
-  int fin;         // its input's pipe, while open: -1, none
-  size_t at;       // how much of `given` is written
-  int exitfd;      // what says it exited, readable then: -1, nothing does
-  int exit_tried;  // (whether `exitfd` was asked for)
+  int fin;
+  size_t at;
+  int exitfd;
+  int exit_tried;
+  pthread_mutex_t lock;
+  struct ProcWait *waits;
 #endif
-  int in_mode;     // HEFF_IN_*
-  char *given;     // its input, `Given`: NULL, none
+  int in_mode;
+  char *given;
   size_t ngiven;
   HeffStream out, err;
-  int64_t keep, deadline;  // bytes, the time it is killed at: 0, none
+  int64_t keep, deadline;
   int timed;
-  char *name;      // its command's name, as it was given
-  HeffSub *next;   // among those started, to be ended at the program's end
+  char *name;
+  HeffSub *next;
 };
 
-// (`n` bytes come on the stream: kept, as its mode says -- those
-// `Collected` up to `keep`, those `Piped` until they are read)
 static void heff_stream_put(HeffStream *st, const char *c, size_t n, int64_t keep) {
   if (st->mode == HEFF_OUT_PIPED) buf_put(&st->b, c, n);
   else heff_keep_put(&st->b, c, n, keep);
@@ -368,8 +308,9 @@ static void heff_stream_put(HeffStream *st, const char *c, size_t n, int64_t kee
 static SRWLOCK heff_subs_lock = SRWLOCK_INIT;
 #define HEFF_SUBS_LOCK() AcquireSRWLockExclusive(&heff_subs_lock)
 #define HEFF_SUBS_UNLOCK() ReleaseSRWLockExclusive(&heff_subs_lock)
+#define HEFF_SUB_LOCK(s) EnterCriticalSection(&(s)->lock)
+#define HEFF_SUB_UNLOCK(s) LeaveCriticalSection(&(s)->lock)
 
-// (all a pipe gives, until it is closed, or the read cancelled)
 static DWORD WINAPI heff_stream_drain(LPVOID u) {
   HeffStream *st = u;
   HeffSub *s = st->owner;
@@ -386,7 +327,6 @@ static DWORD WINAPI heff_stream_drain(LPVOID u) {
   return 0;
 }
 
-// (its input written to the pipe, then the pipe closed)
 static DWORD WINAPI heff_sub_feeder(LPVOID u) {
   HeffSub *s = u;
   size_t at = 0;
@@ -400,15 +340,12 @@ static DWORD WINAPI heff_sub_feeder(LPVOID u) {
   return 0;
 }
 
-// (a thread running `fn`, or, where none can be made, `fn` run here)
 static HANDLE heff_thread_or_here(LPTHREAD_START_ROUTINE fn, void *u) {
   HANDLE t = CreateThread(NULL, 0, fn, u, 0, NULL);
   if (!t) fn(u);
   return t;
 }
 
-// (the thread ended: waited for, its read or write cancelled first
-// where `cancel` says, again until it has ended)
 static void heff_thread_join(HANDLE *t, int cancel) {
   if (!*t) return;
   if (cancel)
@@ -423,7 +360,6 @@ static int heff_stream_closed(HeffStream *st) {
   return !st->thread || st->closed;
 }
 
-// (whether it has ended: exited, its pipes read to their end)
 static int heff_sub_done(HeffSub *s) {
   if (!s->exited) {
     if (WaitForSingleObject(s->h, 0) != WAIT_OBJECT_0) return 0;
@@ -433,7 +369,6 @@ static int heff_sub_done(HeffSub *s) {
   return heff_stream_closed(&s->out) && heff_stream_closed(&s->err);
 }
 
-// (ended now: killed, if it has not exited, and its pipes no more read)
 static void heff_sub_cut(HeffSub *s) {
   if (!s->exited) {
     TerminateProcess(s->h, 1);
@@ -446,15 +381,12 @@ static void heff_sub_cut(HeffSub *s) {
   heff_thread_join(&s->feeder, 1);
 }
 
-// (past its time limit, and not ended: cut short)
 static void heff_sub_expire(HeffSub *s, int64_t now) {
   if (!s->deadline || now < s->deadline || heff_sub_done(s)) return;
   heff_sub_cut(s);
   s->timed = 1;
 }
 
-// (one round over the commands `ss`: waited for up to `ms` (-1: as long
-// as it takes) for one to exit, those past their time limit cut short)
 static void heff_round(HeffSub **ss, int n, int64_t ms) {
   HANDLE hs[MAXIMUM_WAIT_OBJECTS];
   DWORD k = 0;
@@ -475,8 +407,6 @@ static void heff_round(HeffSub **ss, int n, int64_t ms) {
   for (int i = 0; i < n; i++) heff_sub_expire(ss[i], now);
 }
 
-// (the environment as CreateProcess takes it: each `NAME=VALUE` ended by
-// a NUL, and a NUL after them; malloc'd)
 static char *heff_env_block(char **env) {
   Buf b = {0};
   for (char **e = env; *e; e++) buf_put(&b, *e, strlen(*e) + 1);
@@ -484,8 +414,6 @@ static char *heff_env_block(char **env) {
   return b.s;
 }
 
-// (an output stream's pipe made, where it has one: its read end the
-// stream's, its write end the command's; else the program's own `std`)
 static int heff_stream_pipe(HeffStream *st, SECURITY_ATTRIBUTES *sa, HANDLE *w, DWORD std) {
   if (st->mode == HEFF_OUT_INHERITED) {
     *w = GetStdHandle(std);
@@ -513,8 +441,6 @@ static void heff_sub_free(HeffSub *s) {
   free(s);
 }
 
-// (the command started, as `v` says: NULL where it could not be, why in
-// `*err` -- its directory's, `*at_dir`)
 static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
   HeffSub *s = heff_alloc(sizeof *s);
@@ -555,7 +481,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
     free(line);
     free(block);
   }
-  // (the command's ends of its pipes, its now)
   if (s->out.h && ow) CloseHandle(ow);
   if (s->err.h && ew) CloseHandle(ew);
   if (ir) CloseHandle(ir);
@@ -584,7 +509,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   return s;
 }
 
-// (how it ended: `how` as heff_ended takes it, its status `code`)
 static int heff_sub_how(HeffSub *s, int64_t *code) {
   *code = (int64_t)s->code;
   return s->timed ? 2 : 0;
@@ -594,7 +518,6 @@ static void heff_sub_kill(HeffSub *s) {
   if (!heff_sub_done(s) && !s->exited) TerminateProcess(s->h, 1);
 }
 
-// (it ended, if it has not: made to at once, as Windows has no asking)
 static void heff_sub_end(HeffSub *s) {
   if (!heff_sub_done(s)) heff_sub_cut(s);
 }
@@ -602,6 +525,18 @@ static void heff_sub_end(HeffSub *s) {
 static pthread_mutex_t heff_subs_mu = PTHREAD_MUTEX_INITIALIZER;
 #define HEFF_SUBS_LOCK() pthread_mutex_lock(&heff_subs_mu)
 #define HEFF_SUBS_UNLOCK() pthread_mutex_unlock(&heff_subs_mu)
+#define HEFF_SUB_LOCK(s) pthread_mutex_lock(&(s)->lock)
+#define HEFF_SUB_UNLOCK(s) pthread_mutex_unlock(&(s)->lock)
+
+static void heff_sub_lock_init(HeffSub *s) {
+  pthread_mutexattr_t again;
+  pthread_mutexattr_init(&again);
+  pthread_mutexattr_settype(&again, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&s->lock, &again);
+  pthread_mutexattr_destroy(&again);
+}
+
+static void heff_sub_wake_waits(HeffSub *s);
 
 static int heff_pipe(int p[2]) { return heff_pipe_cloexec(p) == 0; }
 
@@ -615,15 +550,12 @@ static int heff_nonblock(int fd) {
   return fd;
 }
 
-// (how a command ended, by waitpid's status)
 static int heff_ended_how(int st, int64_t *code) {
   if (WIFEXITED(st)) { *code = WEXITSTATUS(st); return 0; }
   if (WIFSIGNALED(st)) { *code = WTERMSIG(st); return 1; }
   return 3;
 }
 
-// (a write to an input not read fails, not the program by SIGPIPE: held
-// off in this thread while it is written to, and taken back if it came)
 static void heff_nopipe(sigset_t *before) {
   sigset_t sp;
   sigemptyset(&sp);
@@ -643,9 +575,6 @@ static void heff_nopipe_end(const sigset_t *before) {
   pthread_sigmask(SIG_SETMASK, before, NULL);
 }
 
-// (as much of what is to be written to its input as its pipe takes now,
-// written: the pipe closed where it is read no more, or, `Given`, once
-// all of it is)
 static void heff_sub_feed(HeffSub *s) {
   while (s->fin >= 0 && s->at < s->ngiven) {
     ssize_t put = write(s->fin, s->given + s->at, s->ngiven - s->at);
@@ -660,7 +589,6 @@ static void heff_sub_feed(HeffSub *s) {
   if (s->in_mode == HEFF_IN_GIVEN) heff_close(&s->fin);
 }
 
-// (what has come on the stream, read: closed at its end)
 static void heff_stream_read(HeffSub *s, HeffStream *st) {
   char chunk[65536];
   ssize_t got = read(st->fd, chunk, sizeof chunk);
@@ -669,7 +597,6 @@ static void heff_stream_read(HeffSub *s, HeffStream *st) {
   else heff_stream_put(st, chunk, (size_t)got, s->keep);
 }
 
-// (whether it has exited, reaped where it has: waiting, where `block`)
 static void heff_sub_reap(HeffSub *s, int block) {
   if (s->reaped) return;
   int st;
@@ -681,20 +608,19 @@ static void heff_sub_reap(HeffSub *s, int block) {
   } else if (w < 0) s->reaped = 2;
 }
 
-// (whether it has ended: exited, its pipes read to their end)
 static int heff_sub_done(HeffSub *s) {
-  return s->reaped && s->out.fd < 0 && s->err.fd < 0;
+  HEFF_SUB_LOCK(s);
+  int done = s->reaped && s->out.fd < 0 && s->err.fd < 0;
+  HEFF_SUB_UNLOCK(s);
+  return done;
 }
 
-// (the signal sent to it -- to its process group, the group's own --
-// if it has not been reaped)
 static void heff_sub_signal(HeffSub *s, int sig) {
   if (!s->reaped) kill(s->group ? -s->pid : s->pid, sig);
 }
 
-// (ended now: killed, if it has not exited, and its pipes closed; of a
-// group's own, what is left of the group killed too)
 static void heff_sub_cut(HeffSub *s) {
+  HEFF_SUB_LOCK(s);
   if (s->group) kill(-s->pid, SIGKILL);
   if (!s->reaped) {
     kill(s->pid, SIGKILL);
@@ -703,19 +629,15 @@ static void heff_sub_cut(HeffSub *s) {
   heff_close(&s->out.fd);
   heff_close(&s->err.fd);
   heff_close(&s->fin);
+  HEFF_SUB_UNLOCK(s);
 }
 
-// (past its time limit, and not ended: cut short)
 static void heff_sub_expire(HeffSub *s, int64_t now) {
   if (!s->deadline || now < s->deadline || heff_sub_done(s)) return;
   heff_sub_cut(s);
   s->timed = 1;
 }
 
-// (a descriptor that says when the command exits, readable then: a
-// kqueue's, its NOTE_EXIT (macOS, the BSDs), or a pidfd (Linux); -1
-// where the system has neither, or it has exited already -- then it is
-// looked at every 5 ms until it is reaped.  Asked for once.)
 static int heff_sub_exit_fd(HeffSub *s) {
   if (s->exit_tried) return s->exitfd;
   s->exit_tried = 1;
@@ -734,19 +656,12 @@ static int heff_sub_exit_fd(HeffSub *s) {
   return s->exitfd;
 }
 
-// (a descriptor to poll, put at `fds[*k]` where there is room, counted
-// either way)
 static void heff_polled_put(struct pollfd *fds, int room, int *k, int fd, short events) {
   if (fd < 0) return;
   if (*k < room) fds[*k] = (struct pollfd){ fd, events, 0 };
   (*k)++;
 }
 
-// (what is to be polled for the command -- its pipes, to read or to
-// write; what says it exited -- put at `fds`, `*k` on, where there is
-// room; and how long at most to wait for them, `*ms` (-1: as long as it
-// takes): its time limit, 5 ms where nothing says when it exits, none
-// where it has ended)
 static void heff_sub_polled(HeffSub *s, struct pollfd *fds, int room, int *k, int64_t now, int64_t *ms) {
   if (heff_sub_done(s)) { *ms = 0; return; }
   heff_polled_put(fds, room, k, s->out.fd, POLLIN);
@@ -763,9 +678,6 @@ static void heff_sub_polled(HeffSub *s, struct pollfd *fds, int room, int *k, in
   }
 }
 
-// (what has come for the command, taken, nothing waited for: what it
-// wrote read, what it is given written, reaped where it has exited, cut
-// short where it is past its time limit)
 static void heff_sub_came(HeffSub *s) {
   sigset_t before;
   heff_nopipe(&before);
@@ -786,18 +698,25 @@ static void heff_sub_came(HeffSub *s) {
   heff_sub_expire(s, heff_now_ms());
 }
 
-// (one round over the commands `ss`: waited up to `ms` (-1: as long as
-// it takes) for anything to come for any of them, then what came taken)
 static void heff_round(HeffSub **ss, int n, int64_t ms) {
   int room = 4 * n + 1;
   struct pollfd *fds = heff_alloc((size_t)room * sizeof *fds);
   int k = 0;
   int64_t now = heff_now_ms();
-  for (int i = 0; i < n; i++) heff_sub_polled(ss[i], fds, room, &k, now, &ms);
+  for (int i = 0; i < n; i++) {
+    HEFF_SUB_LOCK(ss[i]);
+    heff_sub_polled(ss[i], fds, room, &k, now, &ms);
+    HEFF_SUB_UNLOCK(ss[i]);
+  }
   if (ms > 1000000) ms = 1000000;
   poll(fds, (nfds_t)k, (int)ms);
   free(fds);
-  for (int i = 0; i < n; i++) heff_sub_came(ss[i]);
+  for (int i = 0; i < n; i++) {
+    HEFF_SUB_LOCK(ss[i]);
+    heff_sub_came(ss[i]);
+    heff_sub_wake_waits(ss[i]);
+    HEFF_SUB_UNLOCK(ss[i]);
+  }
 }
 
 static void heff_sub_free(HeffSub *s) {
@@ -805,6 +724,7 @@ static void heff_sub_free(HeffSub *s) {
   heff_close(&s->err.fd);
   heff_close(&s->fin);
   heff_close(&s->exitfd);
+  pthread_mutex_destroy(&s->lock);
   free(s->out.b.s);
   free(s->err.b.s);
   free(s->given);
@@ -812,22 +732,14 @@ static void heff_sub_free(HeffSub *s) {
   free(s);
 }
 
-// (the signals that end a program, held back by `heff_start` from
-// before a command is started until it is among those ended with the
-// program -- else one coming between would leave it running -- and the
-// signals as they were held before)
 static const int heff_ending[3] = { SIGINT, SIGTERM, SIGHUP };
 static HEFF_TLS int heff_spawn_held = 0;
 static HEFF_TLS sigset_t heff_spawn_mask;
 
-// (the command started, forked and exec'd as `v` says -- in its
-// directory, with its environment, its input -- or NULL where it could
-// not be: not found, not a program, its directory not there, as the
-// child says through a pipe of its own; why in `*err`, its directory's
-// where `*at_dir`)
 static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   HeffSub *s = heff_alloc(sizeof *s);
   memset(s, 0, sizeof *s);
+  heff_sub_lock_init(s);
   s->magic = HEFF_SUB_MAGIC;
   s->name = heff_strdup(v->as[0]);
   s->out.fd = s->err.fd = s->fin = s->exitfd = -1;
@@ -850,8 +762,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
       // said, its errno and whether its directory's)
       int e[2] = { 0, 0 };
       if (heff_spawn_held) {
-        // (the program's handlers of the ending signals not the
-        // command's, and the signals held as the program held them)
         for (int i = 0; i < 3; i++) {
           struct sigaction was;
           if (sigaction(heff_ending[i], NULL, &was) == 0 && was.sa_handler != SIG_IGN)
@@ -882,7 +792,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   heff_close(&pe[1]);
   heff_close(&px[1]);
   if (pid > 0) {
-    // (the command's name found and run, or why not, said by the child)
     int e[2];
     ssize_t said;
     do said = read(px[0], e, sizeof e); while (said < 0 && errno == EINTR);
@@ -905,8 +814,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   }
   s->pid = pid;
   s->group = v->group;
-  // (its pipes read as what has come, never waiting on one: a read of
-  // nothing is nothing)
   s->out.fd = heff_nonblock(po[0]);
   s->err.fd = heff_nonblock(pe[0]);
   s->fin = pi[1];
@@ -923,8 +830,6 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
       s->given = v->in;
       s->ngiven = v->nin;
       v->in = NULL;
-      // (what its pipe takes now, written at once: a short input is all
-      // given before it is waited on)
       sigset_t before;
       heff_nopipe(&before);
       heff_sub_feed(s);
@@ -934,21 +839,18 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   return s;
 }
 
-// (how it ended: `how` as heff_ended takes it, its status or signal
-// `code`)
 static int heff_sub_how(HeffSub *s, int64_t *code) {
   if (s->timed) return 2;
   return s->reaped == 1 ? heff_ended_how(s->st, code) : 3;
 }
 
 static void heff_sub_kill(HeffSub *s) {
+  HEFF_SUB_LOCK(s);
   heff_sub_signal(s, SIGKILL);
+  HEFF_SUB_UNLOCK(s);
 }
 #endif
 
-// (the first of the commands `ss` to end, waited for up to `ms`
-// milliseconds (-1: as long as it takes; 0: not at all): its index, or
-// -1 where none has ended)
 static int heff_await(HeffSub **ss, int n, int64_t ms) {
   int64_t until = ms > 0 ? heff_now_ms() + ms : 0;
   for (int first = 1;; first = 0) {
@@ -965,38 +867,46 @@ static int heff_await(HeffSub **ss, int n, int64_t ms) {
 }
 
 #ifndef _WIN32
-// (it ended, if it has not: its input closed, asked to end (SIGTERM),
-// then made to, two seconds after)
-static void heff_sub_end(HeffSub *s) {
-  if (heff_sub_done(s)) return;
+static void heff_sub_ask_end(HeffSub *s) {
+  HEFF_SUB_LOCK(s);
   heff_close(&s->fin);
   heff_sub_signal(s, SIGTERM);
-  if (heff_await(&s, 1, 2000) < 0) heff_sub_cut(s);
+  heff_sub_wake_waits(s);
+  HEFF_SUB_UNLOCK(s);
+}
+
+static void heff_sub_end(HeffSub *s) {
+  if (heff_sub_done(s)) return;
+  heff_sub_ask_end(s);
+  if (heff_await(&s, 1, 2000) < 0) {
+    HEFF_SUB_LOCK(s);
+    heff_sub_cut(s);
+    heff_sub_wake_waits(s);
+    HEFF_SUB_UNLOCK(s);
+  }
 }
 #endif
 
 static uint32_t heff_run_shape[3] = { LBL_ended, LBL_out, LBL_err };
 
-// (an ended command's `Ran`: how it ended, what it wrote)
 static V heff_sub_ran(HeffSub *s) {
   int64_t code = 0;
+  HEFF_SUB_LOCK(s);
   int how = heff_sub_how(s, &code);
   V f[3] = {
     heff_ended(how, code, s->name),
     heff_str_bytes(s->out.b.s ? s->out.b.s + s->out.at : "", (int64_t)(s->out.b.n - s->out.at)),
     heff_str_bytes(s->err.b.s ? s->err.b.s + s->err.at : "", (int64_t)(s->err.b.n - s->err.at)),
   };
+  HEFF_SUB_UNLOCK(s);
   return heff_rec(3, heff_run_shape, f);
 }
 
-// (a command not run, as `why`, a `ProcessError`, says: its `Ran`)
 static V heff_not_ran(V why) {
   V f[3] = { heff_tag_n(TAG_NotRun, 1, &why), heff_str_bytes("", 0), heff_str_bytes("", 0) };
   return heff_rec(3, heff_run_shape, f);
 }
 
-// (the command of the invocation `inv` started, as `v`; NULL where it
-// could not be, why at `*why`)
 static HeffSub *heff_launched(V inv, HeffInvocation *v, V *why) {
   int err = EINVAL, at_dir = 0;
   HeffSub *s = heff_invocation(inv, v) ? heff_sub_spawn(v, &err, &at_dir) : NULL;
@@ -1005,7 +915,6 @@ static HeffSub *heff_launched(V inv, HeffInvocation *v, V *why) {
   return s;
 }
 
-// (a command run, as an `Invocation` says, to its end: a `Ran`)
 static V heff_run(V inv) {
   HeffInvocation v;
   V why;
@@ -1017,9 +926,6 @@ static V heff_run(V inv) {
   return r;
 }
 
-// Those started and not yet waited for: ended at the program's end, and
-// asked to end where a signal ends it.
-
 static HeffSub *heff_subs = NULL;
 
 static void heff_subs_atexit(void) {
@@ -1027,18 +933,9 @@ static void heff_subs_atexit(void) {
 }
 
 #ifndef _WIN32
-// (commands being started now, by any thread, and whether a signal is
-// ending the program: it waits for those being started to be among
-// those it ends -- two seconds at most, should a thread starting one
-// wait on the one it came to -- and none is started after it)
 static int heff_spawning = 0;
 static int heff_ending_now = 0;
 
-// (the program ended by a signal -- SIGINT, SIGTERM, SIGHUP, where
-// nothing else was to be done at it: one std.signal's provider catches,
-// waited for, is not -- what it started and has not
-// ended asked to end too, then the signal as it was: ended as it would
-// have been)
 static void heff_subs_signal(int sig) {
   __atomic_store_n(&heff_ending_now, 1, __ATOMIC_SEQ_CST);
   for (int i = 0; i < 2000 && __atomic_load_n(&heff_spawning, __ATOMIC_SEQ_CST) > 0; i++) {
@@ -1064,10 +961,6 @@ static void heff_subs_watch(void) {
   }
 }
 
-// (a command about to be started: the ending signals held back from
-// this thread -- heard by another, the handler waits for it -- until
-// it is among those started; where the program is being ended,
-// nothing more is started: this thread waits for its end)
 static void heff_spawn_hold(void) {
   sigset_t ending;
   sigemptyset(&ending);
@@ -1081,8 +974,6 @@ static void heff_spawn_hold(void) {
   }
 }
 
-// (it is among those started, or was not started: the signals heard
-// again, one that came meanwhile now)
 static void heff_spawn_release(void) {
   __atomic_fetch_sub(&heff_spawning, 1, __ATOMIC_SEQ_CST);
   heff_spawn_held = 0;
@@ -1090,22 +981,19 @@ static void heff_spawn_release(void) {
 }
 #endif
 
-// (ended by its custodian, while a thread may hold it still: killed,
-// with its group, unless it has exited -- the thread that waits for it
-// reaps it, and the program's letting go of it frees it)
 static const char *heff_sub_ended(void *x) {
   HeffSub *s = x;
 #ifdef _WIN32
   heff_sub_end(s);
 #else
+  HEFF_SUB_LOCK(s);
   if (s->group) kill(-s->pid, SIGKILL);
   heff_sub_signal(s, SIGKILL);
+  HEFF_SUB_UNLOCK(s);
 #endif
   return NULL;
 }
 
-// (let go of -- the program dropped its last reference to its value:
-// ended first, taken out of those started)
 static void heff_sub_let_go(void *x) {
   HeffSub *s = x;
   heff_sub_end(s);
@@ -1116,14 +1004,9 @@ static void heff_sub_let_go(void *x) {
   heff_sub_free(s);
 }
 
-// (the command started, as an `Invocation` says: `Right` it, the host's
-// own -- a foreign value, ended and let go of where the program drops
-// its last reference to it -- or `Left` why it was not)
 static V heff_start(V inv) {
   HeffInvocation v;
   V why = 0;
-  // (those not ended at the end ended then, from before the first is
-  // started)
   HEFF_SUBS_LOCK();
   static int registered = 0;
   if (!registered) {
@@ -1153,21 +1036,12 @@ static V heff_start(V inv) {
   return heff_tag_n(TAG_Right, 1, &x);
 }
 
-// (the command a `Started` is, or the program failed: it is none)
 static HeffSub *heff_sub_of(V v) {
   HeffSub *s = heff_foreign_ptr(v);
   if (s->magic != HEFF_SUB_MAGIC) heff_fail("std.process: no command started");
   return s;
 }
 
-// A command spoken to: its input `Piped`, written to and closed; its
-// output or its error stream `Piped`, read as it goes.  What it writes
-// is read into the stream's buffer whenever the program waits on it --
-// a write as much as a read, so that it never waits on a program that
-// waits on it -- and a read takes from there.
-
-// (what a read asks for, a `Portion`: `kind` 0, whatever there is; 1,
-// `n` bytes; 2, up to and with the `nd` bytes `d`)
 typedef struct {
   int kind;
   int64_t n;
@@ -1191,33 +1065,33 @@ static void heff_portion(V v, HeffPortion *w) {
   }
 }
 
-// (what is taken of what has come on the stream and is not yet read, as
-// `w` asks -- all that is left, at its end (`closed`): 1, the bytes in
-// `*got`; 0, not yet; -1, none, at its end)
-static int heff_stream_take(HeffStream *st, HeffPortion *w, int closed, V *got) {
-  size_t avail = st->b.n - st->at, k = 0;
-  const char *base = st->b.s ? st->b.s + st->at : "";
-  int ok = 0;
+static int heff_stream_find(HeffStream *st, HeffPortion *w, int closed, size_t *take) {
+  size_t avail = st->b.n - st->at;
   if (w->kind == 0) {
-    ok = avail > 0;
-    k = avail;
+    *take = avail;
+    if (avail > 0) return 1;
   } else if (w->kind == 1) {
-    ok = avail >= (size_t)w->n;
-    k = (size_t)w->n;
+    *take = (size_t)w->n;
+    if (avail >= (size_t)w->n) return 1;
   } else {
+    const char *base = st->b.s ? st->b.s + st->at : "";
     size_t nd = (size_t)w->nd;
-    for (size_t i = 0; !ok && i + nd <= avail; i++)
+    for (size_t i = 0; i + nd <= avail; i++)
       if (memcmp(base + i, w->d, nd) == 0) {
-        ok = 1;
-        k = i + nd;
+        *take = i + nd;
+        return 1;
       }
   }
-  if (!ok && closed) {
-    if (!avail) return -1;
-    ok = 1;
-    k = avail;
-  }
-  if (!ok) return 0;
+  if (!closed) return 0;
+  *take = avail;
+  return avail ? 1 : -1;
+}
+
+static int heff_stream_take(HeffStream *st, HeffPortion *w, int closed, V *got) {
+  size_t k;
+  int found = heff_stream_find(st, w, closed, &k);
+  if (found <= 0) return found;
+  const char *base = st->b.s ? st->b.s + st->at : "";
   *got = heff_bytes_in(base, (int64_t)k);
   st->at += k;
   if (st->at == st->b.n) st->at = st->b.n = 0;
@@ -1232,8 +1106,6 @@ static int heff_stream_take(HeffStream *st, HeffPortion *w, int closed, V *got) 
 static V heff_got(V b) { return heff_tag_n(TAG_Got, 1, &b); }
 
 #ifdef _WIN32
-// (of what has come on the stream, what `w` asks, waited for up to `ms`
-// (0: as long as it takes): a `Received`)
 static V heff_sub_read(HeffSub *s, HeffStream *st, HeffPortion *w, int64_t ms) {
   if (st->mode != HEFF_OUT_PIPED) return NTAG(TAG_Closed);
   int64_t until = ms > 0 ? heff_now_ms() + ms : 0;
@@ -1256,7 +1128,6 @@ static V heff_sub_read(HeffSub *s, HeffStream *st, HeffPortion *w, int64_t ms) {
   }
 }
 
-// (the bytes written to its input, all of them: whether they were)
 static int heff_sub_write(HeffSub *s, const uint8_t *d, size_t n) {
   if (s->in_mode != HEFF_IN_PIPED || !s->fin) return 0;
   size_t at = 0;
@@ -1280,14 +1151,14 @@ static void heff_sub_close_input(HeffSub *s) {
   }
 }
 #else
-// (of what has come on the stream, what `w` asks, waited for up to `ms`
-// (0: as long as it takes): a `Received`)
 static V heff_sub_read(HeffSub *s, HeffStream *st, HeffPortion *w, int64_t ms) {
   if (st->mode != HEFF_OUT_PIPED) return NTAG(TAG_Closed);
   int64_t until = ms > 0 ? heff_now_ms() + ms : 0;
   for (;;) {
     V got;
+    HEFF_SUB_LOCK(s);
     int r = heff_stream_take(st, w, st->fd < 0, &got);
+    HEFF_SUB_UNLOCK(s);
     if (r > 0) return heff_got(got);
     if (r < 0) return NTAG(TAG_Closed);
     int64_t wait = -1;
@@ -1299,60 +1170,81 @@ static V heff_sub_read(HeffSub *s, HeffStream *st, HeffPortion *w, int64_t ms) {
   }
 }
 
-// (the bytes written to its input, all of them, what it writes read
-// meanwhile: whether they were)
-static int heff_sub_write(HeffSub *s, const uint8_t *d, size_t n) {
-  if (s->in_mode != HEFF_IN_PIPED || s->fin < 0) return 0;
+static int heff_sub_fed(HeffSub *s) {
+  HEFF_SUB_LOCK(s);
+  if (heff_sub_done(s)) heff_close(&s->fin);
+  int fed = s->fin < 0 || s->at >= s->ngiven;
+  HEFF_SUB_UNLOCK(s);
+  return fed;
+}
+
+static int heff_sub_give(HeffSub *s, const uint8_t *d, size_t n) {
+  sigset_t before;
+  HEFF_SUB_LOCK(s);
   s->given = (char *)d;
   s->ngiven = n;
   s->at = 0;
-  sigset_t before;
   heff_nopipe(&before);
   heff_sub_feed(s);
   heff_nopipe_end(&before);
-  while (s->fin >= 0 && s->at < s->ngiven) {
-    if (heff_sub_done(s)) heff_close(&s->fin);
-    else heff_round(&s, 1, -1);
-  }
+  int fed = heff_sub_fed(s);
+  HEFF_SUB_UNLOCK(s);
+  return fed;
+}
+
+static int heff_sub_give_end(HeffSub *s, const uint8_t *d) {
+  HEFF_SUB_LOCK(s);
   int ok = s->fin >= 0;
-  s->given = NULL;
-  s->ngiven = s->at = 0;
+  if (s->given == (const char *)d) {
+    s->given = NULL;
+    s->ngiven = s->at = 0;
+  }
+  HEFF_SUB_UNLOCK(s);
   return ok;
 }
 
+static int heff_sub_takes_input(HeffSub *s) {
+  HEFF_SUB_LOCK(s);
+  int takes = s->in_mode == HEFF_IN_PIPED && s->fin >= 0;
+  HEFF_SUB_UNLOCK(s);
+  return takes;
+}
+
+static int heff_sub_write(HeffSub *s, const uint8_t *d, size_t n) {
+  if (!heff_sub_takes_input(s)) return 0;
+  if (!heff_sub_give(s, d, n))
+    do heff_round(&s, 1, -1); while (!heff_sub_fed(s));
+  return heff_sub_give_end(s, d);
+}
+
 static void heff_sub_close_input(HeffSub *s) {
-  if (s->in_mode == HEFF_IN_PIPED) heff_close(&s->fin);
+  if (s->in_mode != HEFF_IN_PIPED) return;
+  HEFF_SUB_LOCK(s);
+  heff_close(&s->fin);
+  heff_sub_wake_waits(s);
+  HEFF_SUB_UNLOCK(s);
 }
 #endif
 
 #ifndef _WIN32
-// Waits on a started command, pending in a group of std.reactor's: a
-// thread's, which goes on once it is done while the other threads go
-// on meanwhile -- for its end (`Wait`, `Terminate`), for a portion of
-// what it writes (`ReadOutput`, `ReadErrors`), for its input to take
-// what is written (`WriteInput`).  Each is a wait of the reactor's with
-// no descriptor of its own: this provider is a source of theirs --
-// polled with the rest, the commands' pipes and what says each exited,
-// for as long at most as a time limit or a read's leaves -- and says
-// which are done.  Outside a group of the reactor's a wait is as it was,
-// the program waiting with it.
 
 enum { PW_WAIT, PW_READ, PW_WRITE };
 
 typedef struct ProcWait ProcWait;
 struct ProcWait {
-  HeffWait w;        // (first: a wait is its `HeffWait`, its `fd` -1)
+  HeffWait w;
   HeffSub *s;
-  V held, held2;     // (the command's value, and a read's portion or a
-                     //  write's bytes: kept while the wait is pending)
-  int what;          // PW_*
-  HeffStream *st;    // (a read's stream)
+  V held, held2;
+  int what;
+  HeffStream *st;
   HeffPortion portion;
-  int64_t until;     // (a read's time limit, or when a terminate makes
-                     //  the command end: 0, none)
-  int cut;           // (a terminate: cut short at `until`)
-  V result;          // (a read's answer, once there is one)
+  int64_t until;
+  V result;
+  int written;
+  int64_t group;
+  int among;
   ProcWait *prev, *next;
+  ProcWait *sprev, *snext;
 };
 
 static HEFF_TLS ProcWait *pw_first;
@@ -1363,72 +1255,92 @@ static int pw_step(HeffWait *w) {
   return HEFF_STEP_WAIT;
 }
 
-// (whether the wait is done now; a read's answer made where it is)
-static int pw_ready(ProcWait *p, int64_t now) {
+static int pw_due(ProcWait *p) {
   HeffSub *s = p->s;
+  size_t take;
   switch (p->what) {
-  case PW_WAIT:
-    if (heff_sub_done(s)) return 1;
-    if (p->cut && now >= p->until) {
-      heff_sub_cut(s);
-      return 1;
-    }
-    return 0;
-  case PW_READ: {
-    V got;
-    int r = heff_stream_take(p->st, &p->portion, p->st->fd < 0, &got);
-    if (r > 0) p->result = heff_got(got);
-    else if (r < 0) p->result = NTAG(TAG_Closed);
-    else if (p->until && now >= p->until) p->result = NTAG(TAG_Timeout);
-    else return 0;
-    return 1;
-  }
-  default:
-    if (heff_sub_done(s)) heff_close(&s->fin);
-    return s->fin < 0 || s->at >= s->ngiven;
+  case PW_WAIT: return heff_sub_done(s);
+  case PW_READ: return heff_stream_find(p->st, &p->portion, p->st->fd < 0, &take) != 0;
+  default: return heff_sub_fed(s);
   }
 }
 
-// (the source's descriptors: those of every pending wait's command, and
-// how long at most to wait for them)
+static void heff_sub_wake_waits(HeffSub *s) {
+  for (ProcWait *p = s->waits; p; p = p->snext)
+    if (pw_due(p)) heff_reactor_wake_group(p->group);
+}
+
+static void pw_leave(ProcWait *p) {
+  HeffSub *s = p->s;
+  if (!p->among) return;
+  p->among = 0;
+  if (p->sprev) p->sprev->snext = p->snext;
+  else s->waits = p->snext;
+  if (p->snext) p->snext->sprev = p->sprev;
+  if (p->what == PW_WRITE) {
+    int64_t n;
+    p->written = heff_sub_give_end(s, heff_bytes_data(p->held2, &n));
+  }
+}
+
+static int pw_ready(ProcWait *p, int64_t now) {
+  HeffSub *s = p->s;
+  int late = p->until && now >= p->until;
+  if (!pw_due(p)) {
+    if (!late) return 0;
+    if (p->what == PW_WAIT) heff_sub_cut(s);
+    else p->result = NTAG(TAG_Timeout);
+  } else if (p->what == PW_READ) {
+    V got;
+    int r = heff_stream_take(p->st, &p->portion, p->st->fd < 0, &got);
+    p->result = r > 0 ? heff_got(got) : NTAG(TAG_Closed);
+  }
+  pw_leave(p);
+  return 1;
+}
+
 static int pw_fds(struct pollfd *fds, int room, int *ms) {
   int k = 0;
   int64_t now = heff_now_ms(), m = -1;
   for (ProcWait *p = pw_first; p; p = p->next) {
     if (p->w.done) continue;
+    HEFF_SUB_LOCK(p->s);
     heff_sub_polled(p->s, fds, room, &k, now, &m);
+    HEFF_SUB_UNLOCK(p->s);
     if (p->until) {
       int64_t left = p->until > now ? p->until - now : 0;
       if (m < 0 || left < m) m = left;
     }
   }
+  for (int i = k; i < room; i++) fds[i] = (struct pollfd){ -1, 0, 0 };
+  if (fds && k > room) m = 0;
   if (m > INT_MAX) m = INT_MAX;
   *ms = (int)m;
   return k;
 }
 
-// (after the poll: what came for each pending wait's command taken, and
-// those done said so)
 static void pw_came(struct pollfd *fds, int n) {
   (void)fds;
   (void)n;
   int64_t now = heff_now_ms();
   for (ProcWait *p = pw_first; p; p = p->next) {
     if (p->w.done) continue;
+    HEFF_SUB_LOCK(p->s);
     heff_sub_came(p->s);
-    if (pw_ready(p, now)) heff_wait_done(&p->w);
+    int ready = pw_ready(p, now);
+    heff_sub_wake_waits(p->s);
+    HEFF_SUB_UNLOCK(p->s);
+    if (ready) heff_wait_done(&p->w);
   }
 }
 
-// (the wait let go of: out of the pending, what it held dropped)
 static void pw_free(ProcWait *p) {
   if (p->prev) p->prev->next = p->next;
   else pw_first = p->next;
   if (p->next) p->next->prev = p->prev;
-  if (p->what == PW_WRITE) {
-    p->s->given = NULL;
-    p->s->ngiven = p->s->at = 0;
-  }
+  HEFF_SUB_LOCK(p->s);
+  pw_leave(p);
+  HEFF_SUB_UNLOCK(p->s);
   heff_drop(p->held);
   if (p->held2) heff_drop(p->held2);
   free(p);
@@ -1439,14 +1351,17 @@ static V pw_answer(HeffWait *w) {
   V r;
   switch (p->what) {
   case PW_WAIT:
+    HEFF_SUB_LOCK(p->s);
     if (w->err && !heff_sub_done(p->s)) {
       heff_sub_cut(p->s);
       p->s->timed = 1;
+      heff_sub_wake_waits(p->s);
     }
+    HEFF_SUB_UNLOCK(p->s);
     r = heff_sub_ran(p->s);
     break;
   case PW_READ: r = p->result ? p->result : NTAG(TAG_Timeout); break;
-  default: r = heff_bool(!w->err && p->s->fin >= 0); break;
+  default: r = heff_bool(!w->err && p->written); break;
   }
   pw_free(p);
   return r;
@@ -1458,18 +1373,20 @@ static void pw_cancel(HeffWait *w) {
   pw_free(p);
 }
 
-// (a wait on the command `s`, whose value `held` it keeps)
 static ProcWait *pw_new(int what, HeffSub *s, V held) {
   ProcWait *p = heff_alloc(sizeof *p);
   memset(p, 0, sizeof *p);
   p->what = what;
   p->s = s;
   p->held = held;
+  p->group = heff_group;
+  p->among = 1;
+  p->snext = s->waits;
+  if (s->waits) s->waits->sprev = p;
+  s->waits = p;
   return p;
 }
 
-// (the wait begun, pending: `f` of its answer given to `k` once it is
-// done)
 static V pw_begin(ProcWait *p, V f, V k) {
   p->w.fd = -1;
   p->w.step = pw_step;
@@ -1511,7 +1428,6 @@ static V heff_provider_process(V p, V k) {
     V x = heff_answer(f, heff_program_path());
     return heff_tail(k, 1, &x);
   }
-  // (the working directory is this thread's own, never the process's)
   case TAG_WorkingDir: {
     V f = heff_dup(heff_field(p, 0));
     heff_drop(p);
@@ -1584,11 +1500,6 @@ static V heff_provider_process(V p, V k) {
     V x = heff_answer(f, r);
     return heff_tail(k, 1, &x);
   }
-  // (a command's value is kept through its operation: the operation may
-  // hold the last reference, and dropping it lets the command go)
-  // (a `with` letting go of its command: ended here where the `with`
-  // held it alone, else left to whoever holds it still, ended as the
-  // last of them lets go of it)
   case TAG_Release: {
     V v = heff_dup(heff_field(p, 0));
     V f = heff_dup(heff_field(p, 1));
@@ -1606,7 +1517,12 @@ static V heff_provider_process(V p, V k) {
     HeffSub *s = heff_sub_of(v);
     heff_sub_close_input(s);
 #ifndef _WIN32
-    if (heff_group && heff_await(&s, 1, 0) < 0) return pw_begin(pw_new(PW_WAIT, s, v), f, k);
+    if (heff_group) {
+      HEFF_SUB_LOCK(s);
+      ProcWait *w = heff_await(&s, 1, 0) < 0 ? pw_new(PW_WAIT, s, v) : NULL;
+      HEFF_SUB_UNLOCK(s);
+      if (w) return pw_begin(w, f, k);
+    }
 #endif
     heff_await(&s, 1, -1);
     V x = heff_answer(f, heff_sub_ran(s));
@@ -1636,15 +1552,12 @@ static V heff_provider_process(V p, V k) {
     HeffSub *s = heff_sub_of(v);
 #ifndef _WIN32
     if (heff_group && !heff_sub_done(s)) {
-      // (asked to end; pending until it has, made to two seconds after)
-      heff_close(&s->fin);
-      heff_sub_signal(s, SIGTERM);
-      if (heff_await(&s, 1, 0) < 0) {
-        ProcWait *w = pw_new(PW_WAIT, s, v);
-        w->cut = 1;
-        w->until = heff_now_ms() + 2000;
-        return pw_begin(w, f, k);
-      }
+      heff_sub_ask_end(s);
+      HEFF_SUB_LOCK(s);
+      ProcWait *w = heff_await(&s, 1, 0) < 0 ? pw_new(PW_WAIT, s, v) : NULL;
+      if (w) w->until = heff_now_ms() + 2000;
+      HEFF_SUB_UNLOCK(s);
+      if (w) return pw_begin(w, f, k);
     }
 #endif
     heff_sub_end(s);
@@ -1661,23 +1574,17 @@ static V heff_provider_process(V p, V k) {
     int64_t n;
     const uint8_t *d = heff_bytes_data(b, &n);
 #ifndef _WIN32
-    if (heff_group && s->in_mode == HEFF_IN_PIPED && s->fin >= 0) {
-      // (what its pipe takes now written; pending for the rest)
-      s->given = (char *)d;
-      s->ngiven = (size_t)n;
-      s->at = 0;
-      sigset_t before;
-      heff_nopipe(&before);
-      heff_sub_feed(s);
-      heff_nopipe_end(&before);
-      if (s->fin >= 0 && s->at < s->ngiven) {
-        ProcWait *w = pw_new(PW_WRITE, s, v);
+    if (heff_group && heff_sub_takes_input(s)) {
+      HEFF_SUB_LOCK(s);
+      ProcWait *w = NULL;
+      int ok = 0;
+      if (heff_sub_give(s, d, (size_t)n)) ok = heff_sub_give_end(s, d);
+      else {
+        w = pw_new(PW_WRITE, s, v);
         w->held2 = b;
-        return pw_begin(w, f, k);
       }
-      int ok = s->fin >= 0;
-      s->given = NULL;
-      s->ngiven = s->at = 0;
+      HEFF_SUB_UNLOCK(s);
+      if (w) return pw_begin(w, f, k);
       heff_drop(v);
       heff_drop(b);
       V x = heff_answer(f, heff_bool(ok));
@@ -1711,18 +1618,20 @@ static V heff_provider_process(V p, V k) {
     HeffStream *st = errors ? &s->err : &s->out;
 #ifndef _WIN32
     if (heff_group && st->mode == HEFF_OUT_PIPED) {
-      // (what has come taken, where it is what is asked; pending else)
+      HEFF_SUB_LOCK(s);
       heff_round(&s, 1, 0);
       V got;
+      ProcWait *pw = NULL;
       int r = heff_stream_take(st, &w, st->fd < 0, &got);
       if (r == 0) {
-        ProcWait *pw = pw_new(PW_READ, s, v);
+        pw = pw_new(PW_READ, s, v);
         pw->held2 = portion;
         pw->st = st;
         pw->portion = w;
         pw->until = limit ? heff_now_ms() + limit : 0;
-        return pw_begin(pw, f, k);
       }
+      HEFF_SUB_UNLOCK(s);
+      if (pw) return pw_begin(pw, f, k);
       heff_drop(v);
       heff_drop(portion);
       V x = heff_answer(f, r > 0 ? heff_got(got) : NTAG(TAG_Closed));
@@ -1738,25 +1647,18 @@ static V heff_provider_process(V p, V k) {
   case TAG_Exec: {
     char *c = heff_cstr_text(heff_field(p, 0));
     char **as = c ? heff_argv_of(c, heff_field(p, 1)) : NULL;
-    // (std.progress's lines, if any are drawn, cleared for good: the
-    // command has the terminal now)
     if (heff_lines) heff_lines(2);
     fflush(stdout);
     fflush(stderr);
     errno = EINVAL;
     if (as) {
 #ifdef _WIN32
-      // (no exec on Windows: the command is run, and its exit code this
-      // program's)
       HANDLE h = heff_spawn(as, GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE));
       if (h) heff_exit((int)heff_wait(h));
 #else
-      // (the program's process becomes the command's: in this
-      // thread's directory, as it would be between a fork and an exec)
       if (chdir(heff_working_dir()) == 0) execvp(c, as);
 #endif
     }
-    // (why, as a `ProcessError` says it)
     int e = errno ? errno : ENOENT;
     fprintf(stderr, "%s: %s: %s\n", c ? c : "the command", heff_errno_name(e), strerror(e));
     heff_exit(1);
