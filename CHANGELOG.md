@@ -6,6 +6,10 @@
 
 - std.process: `writeInput` while another thread waits in `readOutput`, `readErrors` or `wait` on the same command gives it each byte once, and what comes of it wakes the thread that waits.
 
+### Compiler and tools
+
+- A guard of a `case` may end in an `if`, a `let`, a `case` or a lambda without brackets: `m | b && if m == 0 then True else False -> 1`.
+
 ## 0.9.0
 
 Released 2026-12-29.
