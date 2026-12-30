@@ -4,46 +4,46 @@ heff is a functional language where a type names the effects a program has, and 
 
 ## Effects in the type
 
-`port` may throw a `String`, and its type says so. `Either.run` handles that effect, so what is left for the runtime is `main`'s `stdio`:
+`price` may throw a `String`, and its type says so. `Either.run` handles that effect, so what is left for the runtime is `main`'s `stdio`:
 
 ```haskell
-module ports
+module prices
 
 import co
 import exception as Exception using (throw)
 import std.io
 
-port : {e : HFunctor} -> {{ex : Exception.exception String <: e}} -> String -> Co e Int
-port s = case parseInt s of
+price : {e : HFunctor} -> {{ex : Exception.exception String <: e}} -> String -> Co e Int
+price s = case parseInt s of
   Just n -> pure n
-  Nothing -> throw "not a port: \(s)"
+  Nothing -> throw "not a price: \(s)"
 
 main : Co stdio Unit
 main = do
   r <- Either.run String do
-    a <- port "443"
-    b <- port "http"
+    a <- price "120"
+    b <- price "free"
     pure (a + b)
   case r of
     Left why -> print why
     Right n -> print (show n)
 ```
 
-This prints `not a port: http`.
+This prints `not a price: free`.
 
 ## Effects that take a block
 
-An effect's operation can take a whole block of code, not only values. `try` is such an operation of `exception`'s: it runs a block, and another if the first throws. In `ports`, a default for the second port is
+An effect's operation can take a whole block of code, not only values. `try` is such an operation of `exception`'s: it runs a block, and another if the first throws. In `prices`, a default for the second price is
 
 ```haskell
     b <- do
       try
-        port "http"
+        price "free"
       catch (why : String) ->
-        pure 80
+        pure 0
 ```
 
-and the program prints `523`. An effect of your own can have such operations too, and its handler says how the block runs. These are called higher-order effects.
+and the program prints `120`. An effect of your own can have such operations too, and its handler says how the block runs. These are called higher-order effects.
 
 Exceptions and state are handled in heff; the console, files and HTTP by the runtime.
 
