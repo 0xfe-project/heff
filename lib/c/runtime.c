@@ -3461,13 +3461,18 @@ HEFF_FN V heff_buf_append(V a, V b, uint16_t kind) {
   return (V)s;
 }
 
+HEFF_FAST int64_t heff_cap_not_paired_with_len(const Str *x) {
+  return __atomic_load_n(&x->cap, __ATOMIC_RELAXED);
+}
+
 // (one byte, where there is room for it in a string held only here: put
 // there, not a call.  A string of one byte is static, or is made here so
 // seldom that it is left to the call; so is what is held here and by a
 // thread before.  A view has no room, and is not looked at)
 HEFF_FAST V heff_buf_append_short(V a, V b, uint16_t kind) {
   Str *x = (Str *)a, *y = (Str *)b;
-  if (y->len == 1 && y->h.rc == IMMORTAL && x->len < x->cap && heff_rc(&x->h) == 1) {
+  if (y->len == 1 && y->h.rc == IMMORTAL && x->len < heff_cap_not_paired_with_len(x) &&
+      heff_rc(&x->h) == 1) {
     x->s[x->len++] = y->p[0];
     return a;
   }
