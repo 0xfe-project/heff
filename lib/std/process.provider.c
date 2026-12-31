@@ -266,6 +266,13 @@ typedef struct {
   size_t at;
 } HeffStream;
 
+typedef struct HeffInput HeffInput;
+struct HeffInput {
+  const char *d;
+  size_t n, at;
+  HeffInput *next;
+};
+
 struct HeffSub {
   uint32_t magic;
 #ifdef _WIN32
@@ -283,15 +290,14 @@ struct HeffSub {
   int reaped;
   int st;
   int fin;
-  size_t at;
+  HeffInput *inputs;
   int exitfd;
   int exit_tried;
   pthread_mutex_t lock;
   struct ProcWait *waits;
 #endif
   int in_mode;
-  char *given;
-  size_t ngiven;
+  HeffInput given;
   HeffStream out, err;
   int64_t keep, deadline;
   int timed;
@@ -329,12 +335,12 @@ static DWORD WINAPI heff_stream_drain(LPVOID u) {
 
 static DWORD WINAPI heff_sub_feeder(LPVOID u) {
   HeffSub *s = u;
-  size_t at = 0;
+  HeffInput *in = &s->given;
   DWORD put;
-  while (at < s->ngiven) {
-    DWORD want = s->ngiven - at > 65536 ? 65536 : (DWORD)(s->ngiven - at);
-    if (!WriteFile(s->feedh, s->given + at, want, &put, NULL)) break;
-    at += put;
+  while (in->at < in->n) {
+    DWORD want = in->n - in->at > 65536 ? 65536 : (DWORD)(in->n - in->at);
+    if (!WriteFile(s->feedh, in->d + in->at, want, &put, NULL)) break;
+    in->at += put;
   }
   CloseHandle(s->feedh);
   return 0;
@@ -436,7 +442,7 @@ static void heff_sub_free(HeffSub *s) {
   DeleteCriticalSection(&s->lock);
   free(s->out.b.s);
   free(s->err.b.s);
-  free(s->given);
+  free((char *)s->given.d);
   free(s->name);
   free(s);
 }
@@ -500,8 +506,7 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
   if (s->err.h) s->err.thread = heff_thread_or_here(heff_stream_drain, &s->err);
   if (iw && v->in_mode == HEFF_IN_PIPED) s->fin = iw;
   else if (iw) {
-    s->given = v->in;
-    s->ngiven = v->nin;
+    s->given = (HeffInput){ v->in, v->nin, 0, NULL };
     v->in = NULL;
     s->feedh = iw;
     s->feeder = heff_thread_or_here(heff_sub_feeder, s);
@@ -576,9 +581,14 @@ static void heff_nopipe_end(const sigset_t *before) {
 }
 
 static void heff_sub_feed(HeffSub *s) {
-  while (s->fin >= 0 && s->at < s->ngiven) {
-    ssize_t put = write(s->fin, s->given + s->at, s->ngiven - s->at);
-    if (put > 0) s->at += (size_t)put;
+  while (s->fin >= 0 && s->inputs) {
+    HeffInput *in = s->inputs;
+    if (in->at >= in->n) {
+      s->inputs = in->next;
+      continue;
+    }
+    ssize_t put = write(s->fin, in->d + in->at, in->n - in->at);
+    if (put > 0) in->at += (size_t)put;
     else if (put < 0 && errno == EINTR) continue;
     else if (put < 0 && errno == EAGAIN) return;
     else {
@@ -666,7 +676,7 @@ static void heff_sub_polled(HeffSub *s, struct pollfd *fds, int room, int *k, in
   if (heff_sub_done(s)) { *ms = 0; return; }
   heff_polled_put(fds, room, k, s->out.fd, POLLIN);
   heff_polled_put(fds, room, k, s->err.fd, POLLIN);
-  if (s->fin >= 0 && s->at < s->ngiven) heff_polled_put(fds, room, k, s->fin, POLLOUT);
+  if (s->fin >= 0 && s->inputs) heff_polled_put(fds, room, k, s->fin, POLLOUT);
   if (!s->reaped) {
     int x = heff_sub_exit_fd(s);
     if (x >= 0) heff_polled_put(fds, room, k, x, POLLIN);
@@ -683,7 +693,7 @@ static void heff_sub_came(HeffSub *s) {
   heff_nopipe(&before);
   if (s->out.fd >= 0) heff_stream_read(s, &s->out);
   if (s->err.fd >= 0) heff_stream_read(s, &s->err);
-  if (s->fin >= 0 && s->at < s->ngiven) heff_sub_feed(s);
+  if (s->fin >= 0 && s->inputs) heff_sub_feed(s);
   heff_nopipe_end(&before);
   heff_sub_reap(s, 0);
 #if defined(HEFF_KQUEUE)
@@ -727,7 +737,7 @@ static void heff_sub_free(HeffSub *s) {
   pthread_mutex_destroy(&s->lock);
   free(s->out.b.s);
   free(s->err.b.s);
-  free(s->given);
+  free((char *)s->given.d);
   free(s->name);
   free(s);
 }
@@ -827,8 +837,8 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
     fcntl(s->fin, F_SETNOSIGPIPE, 1);
 #endif
     if (v->in_mode == HEFF_IN_GIVEN) {
-      s->given = v->in;
-      s->ngiven = v->nin;
+      s->given = (HeffInput){ v->in, v->nin, 0, NULL };
+      s->inputs = &s->given;
       v->in = NULL;
       sigset_t before;
       heff_nopipe(&before);
@@ -1170,36 +1180,37 @@ static V heff_sub_read(HeffSub *s, HeffStream *st, HeffPortion *w, int64_t ms) {
   }
 }
 
-static int heff_sub_fed(HeffSub *s) {
+static int heff_sub_fed(HeffSub *s, HeffInput *in) {
   HEFF_SUB_LOCK(s);
   if (heff_sub_done(s)) heff_close(&s->fin);
-  int fed = s->fin < 0 || s->at >= s->ngiven;
+  int fed = s->fin < 0 || in->at >= in->n;
   HEFF_SUB_UNLOCK(s);
   return fed;
 }
 
-static int heff_sub_give(HeffSub *s, const uint8_t *d, size_t n) {
+static HeffInput *heff_sub_give(HeffSub *s, const uint8_t *d, size_t n) {
+  HeffInput *in = heff_alloc(sizeof *in);
+  *in = (HeffInput){ (const char *)d, n, 0, NULL };
   sigset_t before;
   HEFF_SUB_LOCK(s);
-  s->given = (char *)d;
-  s->ngiven = n;
-  s->at = 0;
+  HeffInput **last = &s->inputs;
+  while (*last) last = &(*last)->next;
+  *last = in;
   heff_nopipe(&before);
   heff_sub_feed(s);
   heff_nopipe_end(&before);
-  int fed = heff_sub_fed(s);
+  heff_sub_wake_waits(s);
   HEFF_SUB_UNLOCK(s);
-  return fed;
+  return in;
 }
 
-static int heff_sub_give_end(HeffSub *s, const uint8_t *d) {
+static int heff_sub_give_end(HeffSub *s, HeffInput *in) {
   HEFF_SUB_LOCK(s);
-  int ok = s->fin >= 0;
-  if (s->given == (const char *)d) {
-    s->given = NULL;
-    s->ngiven = s->at = 0;
-  }
+  for (HeffInput **at = &s->inputs; *at; at = &(*at)->next)
+    if (*at == in) { *at = in->next; break; }
   HEFF_SUB_UNLOCK(s);
+  int ok = in->at >= in->n;
+  free(in);
   return ok;
 }
 
@@ -1212,9 +1223,9 @@ static int heff_sub_takes_input(HeffSub *s) {
 
 static int heff_sub_write(HeffSub *s, const uint8_t *d, size_t n) {
   if (!heff_sub_takes_input(s)) return 0;
-  if (!heff_sub_give(s, d, n))
-    do heff_round(&s, 1, -1); while (!heff_sub_fed(s));
-  return heff_sub_give_end(s, d);
+  HeffInput *in = heff_sub_give(s, d, n);
+  while (!heff_sub_fed(s, in)) heff_round(&s, 1, -1);
+  return heff_sub_give_end(s, in);
 }
 
 static void heff_sub_close_input(HeffSub *s) {
@@ -1240,6 +1251,7 @@ struct ProcWait {
   HeffPortion portion;
   int64_t until;
   V result;
+  HeffInput *input;
   int written;
   int64_t group;
   int among;
@@ -1261,7 +1273,7 @@ static int pw_due(ProcWait *p) {
   switch (p->what) {
   case PW_WAIT: return heff_sub_done(s);
   case PW_READ: return heff_stream_find(p->st, &p->portion, p->st->fd < 0, &take) != 0;
-  default: return heff_sub_fed(s);
+  default: return heff_sub_fed(s, p->input);
   }
 }
 
@@ -1277,10 +1289,7 @@ static void pw_leave(ProcWait *p) {
   if (p->sprev) p->sprev->snext = p->snext;
   else s->waits = p->snext;
   if (p->snext) p->snext->sprev = p->sprev;
-  if (p->what == PW_WRITE) {
-    int64_t n;
-    p->written = heff_sub_give_end(s, heff_bytes_data(p->held2, &n));
-  }
+  if (p->what == PW_WRITE) p->written = heff_sub_give_end(s, p->input);
 }
 
 static int pw_ready(ProcWait *p, int64_t now) {
@@ -1578,10 +1587,12 @@ static V heff_provider_process(V p, V k) {
       HEFF_SUB_LOCK(s);
       ProcWait *w = NULL;
       int ok = 0;
-      if (heff_sub_give(s, d, (size_t)n)) ok = heff_sub_give_end(s, d);
+      HeffInput *in = heff_sub_give(s, d, (size_t)n);
+      if (heff_sub_fed(s, in)) ok = heff_sub_give_end(s, in);
       else {
         w = pw_new(PW_WRITE, s, v);
         w->held2 = b;
+        w->input = in;
       }
       HEFF_SUB_UNLOCK(s);
       if (w) return pw_begin(w, f, k);

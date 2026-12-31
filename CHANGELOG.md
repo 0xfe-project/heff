@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Library
+
+- std.process: `writeInput`s at once on one command are each written whole, one after the other.
+
 ## 0.9.1
 
 Released 2026-12-30.
