@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- A string or `Bytes` grown a byte at a time is faster on Apple silicon, where it had become slower in 0.9.0 (#206).
+
 ## 0.9.2
 
 Released 2026-12-31.
