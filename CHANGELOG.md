@@ -5,6 +5,7 @@
 ### Compiler and tools
 
 - A string or `Bytes` grown a byte at a time is faster on Apple silicon, where it had become slower in 0.9.0 (#206).
+- `heff build` after an edit to the first of a program's C files, often its `main`, no longer has zig build every file again (#180).
 
 ## 0.9.2
 
