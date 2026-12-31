@@ -8,6 +8,7 @@ title: Projects
 ```
 hello/
 ├── package.hf          the package
+├── build.hf            what else is built, if anything
 ├── src/
 │   └── hello/
 │       └── *.hf        its modules
@@ -132,3 +133,107 @@ A program imports only what its backend has:
 
 A C program importing a `browser.*` module is E0351, and a page
 importing an effect only C has is E0352.
+
+## Other parts
+
+A project with parts not written in heff describes them in a `build.hf`
+at its root, and `heff build` then builds everything. It is a program,
+of [[7bf7a71d-5d25-5e18-8fa9-7006a7400d2c]], where an
+`app/NAME/build.hf` is data.
+
+```haskell
+import co
+import std.build
+import std.process
+
+library : String
+library = ".heff/native/libthing.dylib"
+
+build : Co builder Unit
+build = do
+  root <- projectDirectory
+  native <-
+    step
+      "native"
+      { inputs = ["native"]
+      , outputs = [library]
+      , run =
+          [ { command = "c++"
+            , args =
+                [ "-dynamiclib"
+                , "-install_name"
+                , root ^ "/" ^ library
+                , "native/thing.cc"
+                , "-o"
+                , library
+                ]
+            }
+          ]
+      }
+  server <-
+    program
+      "server"
+      { needs = [native]
+      , includeDirs = ["native"]
+      , libDirs = [".heff/native"]
+      }
+  desktop <-
+    step
+      "desktop"
+      { needs = [native]
+      , inputs = ["desktop"]
+      , outputs = [".heff/bin/desktop"]
+      , run =
+          [ { command = "swiftc"
+            , args = ["desktop/main.swift", library, "-o", ".heff/bin/desktop"]
+            }
+          ]
+      }
+  command "run" { needs = [server, desktop] } (exec ".heff/bin/server" [])
+```
+
+| Part      | What it is                                                              | When it runs                                                   |
+| --------- | ----------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `step`    | commands that make files                                                | when something it is made from has changed                     |
+| `program` | `app/NAME/main.hf`, with the fields of `Build`, each with a default     | each `heff build`, which builds again only what changed        |
+| `command` | a computation: to start, test or deploy what is built                   | each time it is named, `heff build run`; never by `heff build` |
+
+A program is either here or has its own `app/NAME/build.hf`, not both;
+those that have one are built beside what is described here.
+
+### When a step runs again
+
+A step is passed over while all of these are as they were when it last
+went well:
+
+- the content of its inputs. Times do not matter. In a directory, names
+  that start with `.` are passed over, and so is what the step itself
+  makes;
+- its commands, with their arguments, directory and environment;
+- the steps it needs, and the programs it needs, by content;
+- where the project is, since what a tool writes often holds its path;
+- that its outputs are there.
+
+What heff cannot see is yours to say. A file read but not in `inputs`
+is not noticed when it changes. Nor is a new version of a tool found on
+the `PATH`: name the tool's file as an input if that matters.
+
+### Describing and running
+
+`build` runs first, only to describe, and the steps after it. So no
+step can depend on what another printed, and `build` can read nothing of
+the world but the project's directory, the platform and environment
+variables (`projectDirectory`, `hostPlatform`, `variable`). What it
+described is kept until its source, a module it imports, a variable it
+asked for or heff itself changes.
+
+Steps that do not need each other run at once. When one fails, its
+output is shown, those under way finish, no other is begun, and
+`heff build` ends with status 1.
+
+The modules of `src/` are checked once the steps that programs need are
+done, so a step can make a module.
+
+A required package's `build.hf` is never run, nor read: requiring a
+package runs none of its code while building. `heff install DIR` does run
+the one at DIR's root, as it runs the build of any project it is given.

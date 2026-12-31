@@ -1,0 +1,245 @@
+-- A step's key: what it was made from, by content.  A step whose key is
+-- the one kept when it last ended well, its outputs there, is not run.
+
+module heff.build.steps
+
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import heff.build.described as Described
+import heff.util.files as Files
+import heff.util.hash as Hash
+import heff.util.hostpath as HostPath
+import json as JSON
+import std.filesystem
+import std.path as Path
+import std.process
+import string as String
+
+keyFormat : String
+keyFormat = "heff-step/1"
+
+contentOf : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> {{ex : exception FileError <: e}}
+          -> Path.Path
+          -> Co e String
+contentOf path = do
+  bytes <- readBytes path
+  pure (Hash.strHash (Bytes.asString bytes))
+
+-- | a file's content; "" where it cannot be read
+fileKey : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> String
+        -> Co e String
+fileKey path = do
+  r <- Files.tried (contentOf path)
+  pure (Either.fold (\_ -> "") id r)
+
+linkedTo : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> Path.Path
+         -> Co e String
+linkedTo path = do
+  to <- readLink path
+  file <- isFile path
+  content <- if file then contentOf path else pure ""
+  pure (Path.render to ^ " " ^ content)
+
+saidOf : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{ex : exception FileError <: e}}
+       -> Path.Path
+       -> Kind
+       -> Co e String
+saidOf path Regular = contentOf path
+saidOf path Link = linkedTo path
+saidOf path _ = pure ""
+
+passedOver : List Path.Path -> Path.Path -> Path.Path -> Bool
+passedOver outputs input path =
+  not (path == input) && String.startsWith "." (Path.basename path)
+  || List.any (Path.isUnder path) outputs
+
+-- | the files under an input, each with its content: a directory is what
+-- | it holds, so that one made for an output is nothing
+treeOnto : {e : HFunctor}
+         -> {{disk : filesystem <: e}}
+         -> {{ex : exception FileError <: e}}
+         -> List Path.Path
+         -> Path.Path
+         -> List String
+         -> List Path.Path
+         -> Co e (List String)
+treeOnto outputs input acc [] = pure acc
+treeOnto outputs input acc (p :: rest) =
+  if passedOver outputs input p then treeOnto outputs input acc rest
+  else do
+    st <- if p == input then pathStatus p else linkStatus p
+    if isDirectoryKind st.kind
+    then do
+      under <- readDirectory p
+      treeOnto outputs input acc (under ++ rest)
+    else do
+      said <- saidOf p st.kind
+      treeOnto outputs input (said :: Path.render p :: acc) rest
+
+inputsOnto : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{ex : exception FileError <: e}}
+           -> List Path.Path
+           -> List String
+           -> List String
+           -> Co e (List String)
+inputsOnto outputs acc [] = pure acc
+inputsOnto outputs acc (i :: rest) = do
+  let input = Path.normal (Path.parse i)
+  next <- treeOnto outputs input acc [input]
+  inputsOnto outputs next rest
+
+-- | the key of a step, given the project's root and the keys of what it
+-- | needs; or the input that cannot be read, and why
+keyOf : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> String
+      -> List String
+      -> Described.Step
+      -> Co e (Either FileError String)
+keyOf root needs s = do
+  let outputs = List.map (\o -> Path.normal (Path.parse o)) s.outputs
+  read <- Files.tried (inputsOnto outputs Nil s.inputs)
+  pure (case read of
+    Left err -> Left err
+    Right inputs ->
+      Right
+        (Hash.strHash
+           (JSON.stringify
+              (JArray
+                 [ JSON.jstr keyFormat
+                 , JSON.jstr root
+                 , JSON.jstr s.said
+                 , JArray (List.map JSON.jstr needs)
+                 , JArray (List.map JSON.jstr s.inputs)
+                 , JArray (List.map JSON.jstr s.outputs)
+                 , JArray (List.map JSON.jstr inputs)
+                 ]))))
+
+keptAt : Path.Style -> String -> String
+keptAt st name = HostPath.join st (HostPath.join st ".heff" "steps") (Hash.strHash name)
+
+missing : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> List String
+        -> Co e (Maybe String)
+missing [] = pure Nothing
+missing (o :: rest) = do
+  there <- exists (Path.parse o)
+  if there then missing rest else pure (Just o)
+
+-- | does the step stand as it was made, of this key?
+stands : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> Path.Style
+       -> String
+       -> String
+       -> Described.Step
+       -> Co e Bool
+stands st name key s = do
+  before <- Files.readFile (keptAt st name)
+  gone <- missing s.outputs
+  pure (before == Just key && gone == Nothing)
+
+directoriesFor : {e : HFunctor}
+               -> {{disk : filesystem <: e}}
+               -> List String
+               -> Co e Unit
+directoriesFor [] = pure MkUnit
+directoriesFor (o :: rest) = do
+  _ <- Files.makeDirectory (Path.dirname (Path.parse o))
+  directoriesFor rest
+
+type Said = { ok : Bool, out : String, err : String }
+
+commandSaid : Invocation -> String
+commandSaid c = String.unwords (c.command :: c.args)
+
+endedSaid : Ended -> String
+endedSaid (Exited n) = "ended with status " ^ debug n
+endedSaid (Signalled n) = "was ended by the signal " ^ debug n
+endedSaid TimedOut = "was killed at its time limit"
+endedSaid (NotRun err) = "could not be run: " ^ show err
+
+ranOne : {e : HFunctor}
+       -> {{sys : process <: e}}
+       -> {{ex : exception ProcessError <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> Invocation
+       -> Co e Ran
+ranOne c = do
+  try
+    withProcess c (\p -> wait p)
+  catch (err : ProcessError) ->
+    pure { ended = NotRun err, out = "", err = "" }
+
+ranAll : {e : HFunctor}
+       -> {{sys : process <: e}}
+       -> {{ex : exception ProcessError <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> String
+       -> Said
+       -> List Invocation
+       -> Co e Said
+ranAll name said [] = pure said
+ranAll name said (c :: rest) = do
+  r <- ranOne c
+  let out = said.out ^ r.out
+  let err = said.err ^ r.err
+  if succeeded r then ranAll name { ok = True, out = out, err = err } rest
+  else pure
+      { ok = False
+      , out = out
+      , err =
+          err
+          ^ "heff: `"
+          ^ name
+          ^ "`: `"
+          ^ commandSaid c
+          ^ "` "
+          ^ endedSaid r.ended
+          ^ "\n"
+      }
+
+-- | the step's commands run, and its key kept if they went well and made
+-- | what it says they make
+made : {e : HFunctor}
+     -> {{sys : process <: e}}
+     -> {{disk : filesystem <: e}}
+     -> {{ex : exception ProcessError <: e}}
+     -> {{cu : Custodian.custodian <: e}}
+     -> Path.Style
+     -> String
+     -> String
+     -> Described.Step
+     -> Co e Said
+made st name key s = do
+  _ <- Files.remove (keptAt st name)
+  directoriesFor s.outputs
+  said <- ranAll name { ok = True, out = "", err = "" } s.run
+  gone <- missing s.outputs
+  case gone of
+    Just o
+      | said.ok ->
+        pure
+          { said
+          | ok = False
+          , err = said.err ^ "heff: `" ^ name ^ "`: it did not make " ^ o ^ "\n"
+          }
+    _ -> do
+      _ <- Files.makeDirectory (HostPath.dirname st (keptAt st name))
+      _ <-
+        if said.ok then Files.writeFile (keptAt st name) key
+        else pure False
+      pure said

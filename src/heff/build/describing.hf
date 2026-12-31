@@ -1,0 +1,223 @@
+-- The project's root build.hf, compiled and run for what it describes,
+-- and what it described kept until what it was made from changes.
+
+module heff.build.describing
+
+import co
+import heff.build.commands as Commands
+import heff.build.described as Described
+import heff.build.driver as Driver
+import heff.build.identity as Identity
+import heff.build.load as Load
+import heff.lsp.report as Report
+import heff.util.files as Files
+import heff.util.hash as Hash
+import heff.util.hostpath as HostPath
+import json as JSON
+import std.filesystem
+import std.io
+import std.path as Path
+import std.process
+import std.progress as Progress
+
+file : String
+file = "build.hf"
+
+describingModule : String
+describingModule = "heffDescribing"
+
+describingText : String
+describingText =
+  "module "
+  ^ describingModule
+  ^ "\n\nimport build as Project\nimport co\nimport std.build as Build\n\nmain : Co Build.tools Unit\nmain = Build.described Project.build\n"
+
+madeIn : Path.Style -> String
+madeIn st = HostPath.join st (HostPath.join st ".heff" "run") "build"
+
+programAt : Path.Style -> String
+programAt st = HostPath.join st (madeIn st) (Commands.programFile st "main")
+
+keptAt : Path.Style -> String
+keptAt st = HostPath.join st (madeIn st) "described.json"
+
+type Kept = { key : String, sources : List String, description : Described.Description }
+
+keptOf : Either JSON.ParseError JSON.Json -> Maybe Kept
+keptOf (Left why) = Nothing
+keptOf (Right j) = case JSON.str ["key"] j of
+  Nothing -> Nothing
+  Just key -> case Described.texts ["sources"] j of
+    Nothing -> Nothing
+    Just sources -> case JSON.field "description" j of
+      Nothing -> Nothing
+      Just d ->
+        maybe
+          Nothing
+          (\said -> Just { key = key, sources = sources, description = said })
+          (Described.descriptionOf d)
+
+-- | what was described last, whether or not it still stands
+kept : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> Path.Style
+     -> Co e (Maybe Kept)
+kept st = do
+  text <- Files.readFile (keptAt st)
+  pure (maybe Nothing (\t -> keptOf (JSON.parse t)) text)
+
+describingShown : String
+describingShown = "build.hf, as heff runs it"
+
+withShown : Load.Loaded -> Load.Loaded
+withShown l =
+  { l
+  | sources =
+      List.map
+        (\(s : Driver.Source) ->
+           if s.module == describingModule then { s | path = describingShown }
+           else s)
+        l.sources
+  }
+
+providersIn : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> List Driver.Source
+            -> List String
+            -> Co e (List String)
+providersIn [] acc = pure acc
+providersIn (s :: rest) acc = do
+  c <- Files.readFile (Load.dropHf s.path ^ ".provider.c")
+  providersIn rest (maybe acc (\t -> Hash.strHash t :: acc) c)
+
+keyNow : {e : HFunctor}
+       -> {{self : Identity.identity <: e}}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> List Driver.Source
+       -> Co e String
+keyNow sources = do
+  compiler <- Identity.compilerIdentity
+  root <- Commands.cwdNow
+  runtime <- Commands.readRuntimeC
+  providers <- providersIn sources Nil
+  let parts : List String =
+    compiler
+    :: root
+    :: Either.fold id (\(r : Commands.RuntimeC) -> Hash.strHash (r.c ^ r.custody)) runtime
+    :: List.concatMap (\(s : Driver.Source) -> [s.path, Hash.strHash s.source]) sources
+       ++ providers
+  pure (Hash.strHash (JSON.stringify (JArray (List.map JSON.jstr parts))))
+
+stillAsked : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> List Described.Asked
+           -> Co e Bool
+stillAsked [] = pure True
+stillAsked (a :: rest) = do
+  v <- getEnv a.name
+  if v == a.value then stillAsked rest else pure False
+
+stands : {e : HFunctor}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> Path.Style
+       -> String
+       -> Maybe Kept
+       -> Co e (Maybe Described.Description)
+stands st key Nothing = pure Nothing
+stands st key (Just k) = do
+  same <- stillAsked k.description.asked
+  there <- exists (programAt st)
+  pure
+      (if k.key == key && same && there then Just k.description
+       else Nothing)
+
+ownSources : List Driver.Source -> List String
+ownSources sources =
+  List.mapMaybe
+    (\(s : Driver.Source) ->
+       if s.library || s.module == describingModule then Nothing else Just s.path)
+    sources
+
+failed : {e : HFunctor}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
+       -> String
+       -> Co e Unit
+failed why = do
+  printErr why
+  exit 1
+
+ran : {e : HFunctor}
+    -> {{io : stdio <: e}}
+    -> {{sys : process <: e}}
+    -> {{disk : filesystem <: e}}
+    -> Path.Style
+    -> String
+    -> List Driver.Source
+    -> (Described.Description -> Co e Unit)
+    -> Co e Unit
+ran st key sources next = do
+  r <- run { command = programAt st, args = ["describe"] }
+  writeErr (Commands.ranErr r)
+  case (succeeded r, JSON.parse r.out) of
+    (True, Right said) -> case Described.descriptionOf said of
+      Just d -> do
+        _ <-
+          Files.writeFile
+            (keptAt st)
+            (JSON.stringify
+               (JSON.obj
+                  [ JSON.kv "key" (JSON.jstr key)
+                  , JSON.kv
+                    "sources"
+                    (JArray (List.map JSON.jstr (ownSources sources)))
+                  , JSON.kv "description" said
+                  ]))
+        next d
+      Nothing -> failed "heff: build.hf: what it described cannot be read"
+    _ -> failed "heff: build.hf: it did not come to its end"
+
+-- | what the build.hf of the project here describes, given to `next`;
+-- | one that does not check or run ends heff
+described : {e : HFunctor}
+          -> {{self : Identity.identity <: e}}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{rep : Report.report <: e}}
+          -> {{prog : Progress.progress <: e}}
+          -> Path.Style
+          -> (Described.Description -> Co e Unit)
+          -> Co e Unit
+described st next = do
+  let path = describingModule ^ ".hf"
+  l <-
+    Commands.loadBy
+      (\p -> if p == path then pure (Just describingText) else Files.readFile p)
+      path
+  key <- keyNow l.sources
+  before <- kept st
+  found <- stands st key before
+  case found of
+    Just d | List.null l.errors -> next d
+    _ -> do
+      p <- Progress.start Progress.root file 2
+      c <- Progress.start p "compiling to C" 0
+      Commands.cLoaded
+          False
+          (withShown l)
+          (Runs "main")
+          (madeIn st ^ "/")
+          file
+          (Commands.ended
+             c
+             (Commands.zigBuild
+                "heff build"
+                st
+                "-O1"
+                p
+                (madeIn st)
+                (programAt st)
+                (Commands.ended p (ran st key l.sources next))))

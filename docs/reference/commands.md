@@ -6,7 +6,7 @@ title: Commands
 | Command                                              | What it does                                                                                                                       |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `heff init [DIR]`                                    | make a project: a module, a program and a test                                                                                     |
-| `heff build`                                         | check every module of `src/`, and build every program into `.heff/bin/`                                                            |
+| `heff build [NAME...]`                               | check every module of `src/`, build every program into `.heff/bin/`, and make what the root `build.hf` describes; or only the NAMEs |
 | `heff run FILE [ARGS...]`                            | build and run a file's `main`                                                                                                      |
 | `heff test [FILE...]`                                | check doc tests and watches, and run tests; no FILE: `src/` and `test/`                                                            |
 | `heff bench [FILE...]`                               | run benchmarks; no FILE: `bench/`                                                                                                  |
@@ -45,6 +45,12 @@ addition to what was typed, except for `heff` alone.
 - `heff build` and `heff run` build C with `zig -O1`, quick to build
   again. `heff install` and `heff bench` use `zig -O2`, quick to run.
   All of them need zig.
+- `heff build NAME...` builds the programs and makes the steps named,
+  and what they need, then runs the commands named, in order. A
+  command's exit status is heff's. See
+  [Other parts](6429c506-74e1-4500-a140-e764f48fe926#other-parts).
+- `heff install DIR` runs the `build.hf` at DIR's root, if it has one:
+  install a project you trust.
 - `heff run` builds again only what changed, so a second run costs a
   check and a link.
 - The backends are `page` and `esm` (JavaScript, for the browser) and
@@ -102,8 +108,9 @@ heff dev
 ```
 
 `heff dev` builds the project and runs its C programs (the APPs named,
-or all). When a file of `package.hf`, `src/` or `app/` changes, it
-builds again and restarts what runs.
+or all). When a file of `package.hf`, `src/` or `app/` changes, or the
+root `build.hf` or what its steps read, it builds again and restarts
+what runs.
 
 - A page's script is built as `heff build` builds it; serve the page
   with any file server.

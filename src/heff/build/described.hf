@@ -1,0 +1,241 @@
+-- What a project's root build.hf described, as heff reads it: each part a
+-- step, a program or a command, and what is wrong with them together.
+
+module heff.build.described
+
+import heff.build.project as Project
+import json as JSON
+import std.path as Path
+import std.process
+import string as String
+
+type Step =
+  { inputs : List String
+  , outputs : List String
+  , run : List Invocation
+  , said : String
+  }
+
+data Made = AStep Step | AProgram Project.Build | ACommand
+
+type Part = { name : String, needs : List String, made : Made }
+
+type Asked = { name : String, value : Maybe String }
+
+type Description = { parts : List Part, asked : List Asked }
+
+bind : {a b : Type} -> Maybe a -> (a -> Maybe b) -> Maybe b
+bind (Just x) f = f x
+bind Nothing f = Nothing
+
+pure : {a : Type} -> a -> Maybe a
+pure x = Just x
+
+each : {a : Type} -> (JSON.Json -> Maybe a) -> List JSON.Json -> Maybe (List a)
+each read [] = Just Nil
+each read (j :: rest) = do
+  x <- read j
+  xs <- each read rest
+  pure (x :: xs)
+
+texts : List String -> JSON.Json -> Maybe (List String)
+texts at j = do
+  xs <- JSON.arr at j
+  each (JSON.str []) xs
+
+pairOf : JSON.Json -> Maybe (String, String)
+pairOf j = do
+  xs <- texts [] j
+  case xs of
+    [a, b] -> Just (a, b)
+    _ -> Nothing
+
+inputOf : Maybe JSON.Json -> Maybe Input
+inputOf (Just (JString s)) = Just (Given s)
+inputOf (Just (JBool True)) = Just Inherited
+inputOf (Just (JBool False)) = Just Piped
+inputOf (Just JNull) = Just NoInput
+inputOf _ = Nothing
+
+outputOf : String -> Maybe Output
+outputOf "collected" = Just Collected
+outputOf "piped" = Just Piped
+outputOf "inherited" = Just Inherited
+outputOf _ = Nothing
+
+invocationOf : JSON.Json -> Maybe Invocation
+invocationOf j = do
+  command <- JSON.str ["command"] j
+  args <- texts ["args"] j
+  dir <- JSON.str ["dir"] j
+  variables <- JSON.arr ["env"] j
+  env <- each pairOf variables
+  input <- inputOf (JSON.field "input" j)
+  out <- JSON.str ["output"] j
+  output <- outputOf out
+  err <- JSON.str ["errors"] j
+  errors <- outputOf err
+  timeout <- JSON.int ["timeout"] j
+  keep <- JSON.int ["keep"] j
+  group <- JSON.bool ["group"] j
+  pure
+      { command = command
+      , args = args
+      , dir = Path.parse dir
+      , env = env
+      , input = input
+      , output = output
+      , errors = errors
+      , timeout = timeout
+      , keep = keep
+      , group = group
+      }
+
+stepOf : JSON.Json -> Maybe Made
+stepOf j = do
+  inputs <- texts ["inputs"] j
+  outputs <- texts ["outputs"] j
+  commands <- JSON.arr ["run"] j
+  run <- each invocationOf commands
+  pure
+      (AStep
+         { inputs = inputs
+         , outputs = outputs
+         , run = run
+         , said = JSON.stringify (JArray commands)
+         })
+
+programOf : JSON.Json -> Maybe Made
+programOf j = do
+  backend <- JSON.str ["backend"] j
+  run <- JSON.str ["run"] j
+  ships <- texts ["ships"] j
+  fuel <- JSON.bool ["fuel"] j
+  includeDirs <- texts ["includeDirs"] j
+  libDirs <- texts ["libDirs"] j
+  pure
+      (AProgram
+         { backend = backend
+         , run = run
+         , ships = ships
+         , fuel = fuel
+         , includeDirs = includeDirs
+         , libDirs = libDirs
+         })
+
+madeOf : String -> JSON.Json -> Maybe Made
+madeOf "step" j = stepOf j
+madeOf "program" j = programOf j
+madeOf "command" j = Just ACommand
+madeOf _ j = Nothing
+
+partOf : JSON.Json -> Maybe Part
+partOf j = do
+  name <- JSON.str ["name"] j
+  needs <- texts ["needs"] j
+  kind <- JSON.str ["kind"] j
+  made <- madeOf kind j
+  pure { name = name, needs = needs, made = made }
+
+askedOf : JSON.Json -> Maybe Asked
+askedOf j = do
+  name <- JSON.str ["name"] j
+  pure { name = name, value = JSON.str ["value"] j }
+
+descriptionOf : JSON.Json -> Maybe Description
+descriptionOf j = do
+  said <- JSON.arr ["parts"] j
+  parts <- each partOf said
+  variables <- JSON.arr ["asked"] j
+  asked <- each askedOf variables
+  pure { parts = parts, asked = asked }
+
+isCommand : Part -> Bool
+isCommand p = case p.made of
+  ACommand -> True
+  _ -> False
+
+isProgram : Part -> Bool
+isProgram p = case p.made of
+  AProgram b -> True
+  _ -> False
+
+outputsOf : Path.Style -> Part -> List String
+outputsOf st p = case p.made of
+  AStep s -> s.outputs
+  AProgram b -> [".heff/bin/" ^ p.name ^ (if b.backend == "page" then ".js" else "")]
+  ACommand -> Nil
+
+placeOf : Path.Style -> String -> String
+placeOf st path =
+  Path.render
+    (os := Posix)
+    (Path.normal (Path.parse (os := st) path))
+
+nameWrong : Part -> Maybe String
+nameWrong p =
+  if p.name == "" then Just "a name is not empty"
+  else if String.startsWith "-" p.name
+  then Just
+      ("`" ^ p.name ^ "` is not a name: a word starting with `-` is a flag")
+  else Nothing
+
+namesWrong : List String -> List Part -> List String
+namesWrong seen [] = Nil
+namesWrong seen (p :: rest) =
+  if List.elem p.name seen
+  then ("two are named `" ^ p.name ^ "`") :: namesWrong seen rest
+  else List.mapMaybe nameWrong [p] ++ namesWrong (p.name :: seen) rest
+
+outputsWrong : List (String, String) -> List (String, String) -> List String
+outputsWrong seen [] = Nil
+outputsWrong seen ((place, name) :: rest) = case List.lookup place seen of
+  Just other ->
+    ("`" ^ other ^ "` and `" ^ name ^ "` both make " ^ place)
+    :: outputsWrong seen rest
+  Nothing -> outputsWrong ((place, name) :: seen) rest
+
+isPiped : Invocation -> Bool
+isPiped { input = Piped } = True
+isPiped { output = Piped } = True
+isPiped { errors = Piped } = True
+isPiped _ = False
+
+madeWrong : Part -> List String
+madeWrong p = case p.made of
+  AStep s ->
+    List.map
+      (\(c : Invocation) ->
+         "`"
+         ^ p.name
+         ^ "` runs `"
+         ^ c.command
+         ^ "` with a pipe, which nothing is at the other end of")
+      (List.keepIf isPiped s.run)
+  AProgram b -> List.mapMaybe Project.shipWrong b.ships
+  ACommand -> Nil
+
+wrongs : Path.Style -> List Part -> List String
+wrongs st parts =
+  namesWrong Nil parts
+  ++ outputsWrong
+    Nil
+    (List.concatMap
+       (\(p : Part) -> List.map (\o -> (placeOf st o, p.name)) (outputsOf st p))
+       parts)
+  ++ List.concatMap madeWrong parts
+
+withNeeds : List Part -> List String -> List String -> List String
+withNeeds parts seen [] = seen
+withNeeds parts seen (n :: rest) =
+  if List.elem n seen then withNeeds parts seen rest
+  else case List.find (\(p : Part) -> p.name == n) parts of
+    Just p -> withNeeds parts (n :: seen) (p.needs ++ rest)
+    Nothing -> withNeeds parts seen rest
+
+-- | the parts of these names and all they need, in the order they were
+-- | described: each after what it needs
+needing : List Part -> List String -> List Part
+needing parts names =
+  let wanted = withNeeds parts Nil names in
+  List.keepIf (\(p : Part) -> List.elem p.name wanted) parts
