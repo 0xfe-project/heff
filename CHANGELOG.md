@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- The C files of a program need no header of the system's but its `main`'s, and each takes a little less time to compile, most of all for Windows.
+
 ## 0.9.3
 
 Released 2026-12-31.

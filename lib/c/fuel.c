@@ -20,6 +20,7 @@
 // resume: what the frames jumped over were doing is left undone, what
 // they made leaked, as an abandon leaves it.
 
+#ifndef HEFF_PART
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #elif defined(__linux__) && defined(__has_include)
@@ -28,6 +29,7 @@
 #include <sys/syscall.h>
 #ifdef __NR_perf_event_open
 #define HEFF_FUEL_PERF 1
+#endif
 #endif
 #endif
 #endif

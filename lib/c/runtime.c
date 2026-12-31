@@ -34,6 +34,7 @@
 // `heff_room`.  A call not last of a closure of as many parameters is
 // made where it is (`heff_call`), not through `heff_apply`.
 
+#ifndef HEFF_PART
 #ifdef _WIN32
 #include <direct.h>
 #include <fcntl.h>
@@ -41,9 +42,6 @@
 #include <malloc.h>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#ifdef HEFF_PART
-#define __X86INTRIN_H
-#endif
 #include <windows.h>
 #else
 #include <alloca.h>
@@ -78,15 +76,16 @@ extern char **environ;
 #endif
 #endif
 #include <errno.h>
-#include <limits.h>
-#include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
-#include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#endif
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 // (a float's operations each rounded, as JavaScript's are: none of them
 // fused into another, `a * b + c` into an FMA -- the program's own,
@@ -704,6 +703,7 @@ static inline int heff_unique(V v) { return heff_alone(OBJ(v)); }
 // for its thread to be through, as the library's own close would.  A
 // thread still in the library as it is torn down may crash the program
 // at its very end.
+#ifndef HEFF_PART
 typedef struct {
   void (*run)(void *);
   void (*stop)(void *);
@@ -716,15 +716,9 @@ typedef struct {
   pthread_t first, ender;
   int known;    // whether `first` is set
 } HeffFirst;
-#ifdef HEFF_PART
-extern HeffFirst heff_first;
-extern pthread_mutex_t heff_first_mu;
-extern pthread_cond_t heff_first_cv;
-#else
 HeffFirst heff_first;
 pthread_mutex_t heff_first_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t heff_first_cv = PTHREAD_COND_INITIALIZER;
-#endif
 
 HEFF_FN int heff_is_first_thread(void) {
   return heff_first.known && pthread_equal(pthread_self(), heff_first.first);
@@ -792,6 +786,7 @@ HEFF_FN __attribute__((noreturn)) void heff_exit(int status) {
   heff_end(status, 0);
   exit(status);
 }
+#endif
 
 // (the program ended by a failure, by `status`, from any thread of it,
 // at once: its output flushed, what was put by `at_quick_exit` run)
@@ -824,7 +819,9 @@ HEFF_FN __attribute__((noreturn)) void heff_fail_exit(int status) {
 // mask: macOS's `setjmp` does, a call of the system each time, a third
 // of a fork's cost.  A stack that overflowed comes back by a way of its
 // own, which restores the mask.
-HEFF_VAR(HEFF_TLS jmp_buf *heff_catch);
+#ifndef HEFF_PART
+HEFF_TLS jmp_buf *heff_catch;
+#endif
 HEFF_VAR(HEFF_TLS const char *heff_caught);
 #ifdef _WIN32
 #define HEFF_SETJMP(b) setjmp(b)
@@ -1074,7 +1071,9 @@ typedef struct {
 } HeffTls;
 HEFF_VAR(_Thread_local HeffTls heff_tls_own);
 #if defined(__APPLE__) && defined(__aarch64__)
-HEFF_VAR(pthread_key_t heff_tls_key);
+#ifndef HEFF_PART
+pthread_key_t heff_tls_key;
+#endif
 // (the block: the key read in the same instructions, out of sight of
 // the compiler, which may then find the block once for a whole
 // function -- the thread, its key and its slot the same all through
@@ -1281,7 +1280,6 @@ HEFF_FN __attribute__((noinline)) void *heff_page_alloc(size_t c) {
 #ifdef HEFF_PART
 extern unsigned long heff_remote_news;
 extern HeffPage *heff_abandoned[SMALL_MAX / 8 + 1];
-extern pthread_mutex_t heff_abandoned_mu;
 #else
 unsigned long heff_remote_news;
 HeffPage *heff_abandoned[SMALL_MAX / 8 + 1];
@@ -1996,14 +1994,14 @@ static inline void heff_dead_push(V v) {
   heff_dead_put(v);
 }
 
-static void heff_foreign_gone(struct Fgn *g);
+HEFF_FN void heff_foreign_gone(struct Fgn *g);
 
 // (an object whose last reference is gone: what it holds counted down,
 // its size reckoned as it is looked at, and it freed; of what it holds,
 // each whose last reference that was is given back after it -- the last
 // of them next, at once, the others from the stack: a list's cells one
 // after another, its spine never on the stack)
-__attribute__((noinline)) HEFF_FN void heff_free(V v) {
+HEFF_FN __attribute__((noinline)) void heff_free(V v) {
   size_t base = heff_ndead;
   for (;;) {
     Obj *o = OBJ(v);
@@ -2538,10 +2536,7 @@ static inline int heff_exact(V f, int n, V *a) {
 #ifdef HEFF_THREADS
 #define HEFF_ONCE uintptr_t
 #define HEFF_DONE(st) HEFF_LIKELY(__atomic_load_n(&(st), __ATOMIC_ACQUIRE) == 2)
-#ifdef HEFF_PART
-extern pthread_mutex_t heff_once_mu;
-extern pthread_cond_t heff_once_cv;
-#else
+#ifndef HEFF_PART
 pthread_mutex_t heff_once_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t heff_once_cv = PTHREAD_COND_INITIALIZER;
 #endif
@@ -3821,6 +3816,7 @@ HEFF_FN V heff_floatFloor(V a) {
   return heff_int_of_double(f);
 }
 
+#ifndef HEFF_PART
 static const uint64_t heff_pow5[326][2] = {
   {0x0000000000000000u, 0x1000000000000000u}, {0x0000000000000000u, 0x1400000000000000u},
   {0x0000000000000000u, 0x1900000000000000u}, {0x0000000000000000u, 0x1f40000000000000u},
@@ -4176,6 +4172,7 @@ static inline uint64_t heff_mul_shift(uint64_t m, const uint64_t *mul, uint32_t 
   unsigned __int128 b0 = (unsigned __int128)m * mul[0], b2 = (unsigned __int128)m * mul[1];
   return (uint64_t)(((b0 >> 64) + b2) >> (j - 64));
 }
+#endif
 
 HEFF_FN uint64_t heff_shortest(uint64_t bits, int mbits, int ebits, int32_t *exponent) {
   int32_t bias = (1 << (ebits - 1)) - 1;
@@ -4301,6 +4298,7 @@ HEFF_FN void heff_show_float32(float f, char *out) {
   heff_float_literal(bits, 23, 8, out);
 }
 
+#ifndef HEFF_PART
 static inline int64_t heff_digits_end(const char *p, int64_t n, int64_t i) {
   while (i < n && p[i] >= '0' && p[i] <= '9') i++;
   return i;
@@ -4730,8 +4728,9 @@ static inline int heff_eight_digits(const char *p, uint64_t *out) {
   *out = (uint32_t)((v1 + v2) >> 32);
   return 1;
 }
+#endif
 
-static double heff_float_of_text(const char *p, int64_t n, int bits) {
+HEFF_FN double heff_float_of_text(const char *p, int64_t n, int bits) {
   char room[128];
   char *t = n < (int64_t)sizeof room ? room : malloc((size_t)n + 1);
   memcpy(t, p, (size_t)n);
@@ -4743,6 +4742,7 @@ static double heff_float_of_text(const char *p, int64_t n, int bits) {
   return d;
 }
 
+#ifndef HEFF_PART
 static inline __attribute__((always_inline)) double heff_decimal_as(const char *p, int64_t n, const HeffFloatForm *f) {
   int bits = f->mbits == 23 ? 32 : 64;
   int neg = p[0] == '-', digits = 0, many = 0;
@@ -4793,6 +4793,7 @@ static inline __attribute__((always_inline)) double heff_decimal_as(const char *
   memcpy(&v, &u, 8);
   return v;
 }
+#endif
 
 HEFF_FN double heff_float_of_decimal(const char *p, int64_t n, int bits) {
   if (!heff_is_decimal(p, n)) return NAN;
@@ -6595,6 +6596,7 @@ HEFF_FN char *heff_bytes(V v, size_t *n) {
   return c;
 }
 
+#ifndef HEFF_PART
 // (content written out to `f`)
 HEFF_FN void heff_put(FILE *f, V v) {
   Str *s = (Str *)v;
@@ -6836,6 +6838,7 @@ HEFF_FN pid_t heff_exec_in_dir(char **as, char **env, int in, int out, int err, 
   return pid;
 }
 #endif
+#endif
 
 // `Bytes` cross by these alone, as they are: in, `n` bytes copied, by
 // `heff_bytes_in`; out, read where they are kept, `*n` of them, by
@@ -6944,7 +6947,7 @@ HEFF_FN void heff_root_failed(const char *why) {
 // (a foreign value let go of: taken out of its custodian's custody,
 // ended where it is not already, then let go of; where it fails to end,
 // its custodian's failure)
-static void heff_foreign_gone(Fgn *g) {
+HEFF_FN void heff_foreign_gone(Fgn *g) {
   if (g->owner && heff_foreign_disowned) heff_foreign_disowned(g);
   const char *why = g->end && !g->ended ? g->end(g->p) : NULL;
   char *said = why ? heff_strdup(why) : NULL;
@@ -6979,6 +6982,7 @@ static inline V heff_custodyIn(V c) {
   return NTAG(TAG_MkUnit);
 }
 
+#ifndef HEFF_PART
 // (a computation an operation carries, `m a`, consumed: as the provider
 // runs it, given the custodian current where the operation was asked)
 static inline V heff_carried(V m) {
@@ -6999,6 +7003,7 @@ static inline V heff_carried_fn(V f) {
   V e[2] = { f, heff_dup(heff_custody_env) };
   return heff_clo(heff_carried_then, 1, 2, e);
 }
+#endif
 
 // (an errno's name, the same on every system where its number is not)
 HEFF_FN const char *heff_errno_name(int e) {
@@ -7045,6 +7050,7 @@ HEFF_FN V heff_errno(int err, uint32_t *shape) {
   return heff_rec(3, shape, f);
 }
 
+#ifndef HEFF_PART
 // A stack that overflows
 // ---------------------------------------------------------------------
 //
@@ -9845,6 +9851,7 @@ HEFF_FN void heff_giving_taken(void) {
     if (gave) heff_finished_put(root, gave);
   }
 }
+#endif
 
 // Running
 // ---------------------------------------------------------------------
@@ -9855,6 +9862,7 @@ HEFF_FN V heff_nomatch(V s) {
   return 0;
 }
 
+#ifndef HEFF_PART
 // Values, shown (`heff dump-c`: each definition of
 // the file printed as the tests print JavaScript's)
 // ---------------------------------------------------------------------
@@ -10416,5 +10424,6 @@ int main(int argc, char **argv) {
   fflush(stdout);
   return status;
 }
+#endif
 #endif
 #endif

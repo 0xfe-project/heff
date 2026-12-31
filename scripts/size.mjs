@@ -57,7 +57,7 @@ for (const file of parts) {
     const match = definition.exec(lines[k]);
     if (!match) continue;
     const name = match[1];
-    if (file === "heff.h") continue;
+    if (file.endsWith(".h")) continue;
     defined.set(name, file);
     let end = k + 1;
     while (end < lines.length && lines[end] !== "}") end++;
