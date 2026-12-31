@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler and tools
+
+- A `build.hf` at a project's root is a program (std.build) that describes steps, programs and commands, so that `heff build` also builds what is not written in heff; `heff build NAME` builds one part and what it needs, or runs a command (#212).
+
 ## 0.9.3
 
 Released 2026-12-31.
