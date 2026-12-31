@@ -42,7 +42,7 @@ const zigCache = ".heff/zig-cache";
 
 // (for any machine of this kind, not only this one: zig's default is this
 // machine's processor, whose instructions another may not have)
-const flags = [_][]const u8{ "-mcpu=baseline", "-O2", "-w" } ++ noUnwind[0..unwound(builtin.os.tag == .windows)].*;
+const flags = [_][]const u8{ "-mcpu=baseline", "-O2", "-g0", "-w" } ++ noUnwind[0..unwound(builtin.os.tag == .windows)].*;
 
 /// No unwind tables (#69): heff's C throws nothing through them -- a
 /// failure is a longjmp, which needs none -- and they were 1.4 MB of
@@ -479,7 +479,7 @@ const Bootstrap = struct {
             const directory = b.concat(&.{ out, "/native/", target });
             b.root.createDirPath(b.io, directory) catch |err| b.fail("heff native: {s}: {t}", .{ directory, err });
             const program = b.concat(&.{ directory, "/", programName(target) });
-            const compile = std.mem.concat(b.arena, []const u8, &.{ &.{ "-target", target, "-O2", "-w" }, unwind(isWindows(target)) }) catch
+            const compile = std.mem.concat(b.arena, []const u8, &.{ &.{ "-target", target, "-O2", "-g0", "-w" }, unwind(isWindows(target)) }) catch
                 b.fail("heff native: out of memory", .{});
             const link = [_][]const u8{ "-target", target, "-O2", "-s", "-w" };
             if (!b.cc("heff native", nativeKept, parts, program, compile, &link)) b.fail("heff native: {s} failed", .{target});
