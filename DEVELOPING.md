@@ -45,7 +45,8 @@ to an object apart, as many at once as there are cores, and links
 them; each object is kept in `.heff/out/heff.o/`, named by what it is
 made of (the zig and the machine it builds for, the flags, `heff.h`
 and the part), so a part as it was is not built again, whichever stage
-it is of, and one no stage of the build is made of is let go.  (zig's
+it is of, and one no stage of the build is made of is let go; for many
+parts at once `heff.h` is precompiled, once for all of them.  (zig's
 own cache, `.zig-cache/`, holds `scripts/bootstrap.zig` built.)
 
 With Nix, `nix develop` gives a shell with zig 0.17, make and Node.js,

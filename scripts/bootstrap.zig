@@ -42,7 +42,7 @@ const zigCache = ".heff/zig-cache";
 
 // (for any machine of this kind, not only this one: zig's default is this
 // machine's processor, whose instructions another may not have)
-const flags = [_][]const u8{ "-mcpu=baseline", "-O2", "-w" } ++ noUnwind[0..unwound(builtin.os.tag == .windows)].*;
+const flags = [_][]const u8{ "-mcpu=baseline", "-O2", "-g0", "-w" } ++ noUnwind[0..unwound(builtin.os.tag == .windows)].*;
 
 /// No unwind tables (#69): heff's C throws nothing through them -- a
 /// failure is a longjmp, which needs none -- and they were 1.4 MB of
@@ -54,6 +54,9 @@ fn unwound(windows: bool) usize {
 fn unwind(windows: bool) []const []const u8 {
     return noUnwind[0..unwound(windows)];
 }
+
+const precompiledFrom = 64;
+const partMark = "#define HEFF_PART\n";
 
 // (what the sources of the compiler are: a heff newer than every one of
 // them, and than the seed, is up to date)
@@ -202,32 +205,49 @@ const Bootstrap = struct {
         for (files, texts) |file, *text| {
             text.* = b.read(b.concat(&.{ directory, "/", file })) orelse return false;
         }
-        var anew: std.ArrayList(Job) = .empty;
+        var missing: std.ArrayList(usize) = .empty;
         for (files, texts, 0..) |file, text, k| {
-            const object = b.objectOf(into, madeOf, text, file[0 .. file.len - 2]) orelse return false;
-            objects[k] = object;
-            if (b.modified(object) != null) continue;
-            const argv = std.mem.concat(b.arena, []const u8, &.{
-                &.{ b.zig, "cc" },
-                compile,
-                &.{ "-c", b.concat(&.{ directory, "/", file }), "-o", b.concat(&.{ object, ".part" }) },
-            }) catch return false;
-            anew.append(b.arena, .{ .argv = argv, .object = object }) catch return false;
+            objects[k] = b.objectOf(into, madeOf, text, file[0 .. file.len - 2]) orelse return false;
+            if (b.modified(objects[k]) == null) missing.append(b.arena, k) catch return false;
         }
 
         const name = if (std.mem.eql(u8, who, "heff build")) std.fs.path.basename(to) else to;
-        const node = b.progress.start(b.concat(&.{ "zig builds ", name }), anew.items.len);
+        const node = b.progress.start(b.concat(&.{ "zig builds ", name }), missing.items.len);
         defer node.end();
         const start = Io.Timestamp.now(b.io, .awake);
-        if (!b.compileParts(anew.items, node)) return false;
+        const header: []const []const u8 = if (missing.items.len < precompiledFrom) &.{} else b.precompiled(into, directory, compile, node) orelse return false;
+        const jobs = b.arena.alloc(Job, missing.items.len) catch return false;
+        for (missing.items, jobs) |k, *job| {
+            const argv = std.mem.concat(b.arena, []const u8, &.{
+                &.{ b.zig, "cc" },
+                compile,
+                if (std.mem.indexOf(u8, texts[k], partMark) != null) header else &.{},
+                &.{ "-c", b.concat(&.{ directory, "/", files[k] }), "-o", b.concat(&.{ objects[k], ".part" }) },
+            }) catch return false;
+            job.* = .{ .argv = argv, .object = objects[k] };
+        }
+        if (!b.compileParts(jobs, node)) return false;
         var argv: std.ArrayList([]const u8) = .empty;
         argv.appendSlice(b.arena, &.{ b.zig, "cc" }) catch return false;
         argv.appendSlice(b.arena, link) catch return false;
         argv.appendSlice(b.arena, objects) catch return false;
         argv.appendSlice(b.arena, &.{ "-o", to, "-lm" }) catch return false;
         if (!b.run(argv.items, node)) return false;
-        b.say("{s}: zig built {s} ({d} of its {d} parts anew) in {d:.1} s", .{ who, name, anew.items.len, objects.len, b.seconds(start) });
+        b.say("{s}: zig built {s} ({d} of its {d} parts anew) in {d:.1} s", .{ who, name, missing.items.len, objects.len, b.seconds(start) });
         return true;
+    }
+
+    fn precompiled(b: *const Bootstrap, into: []const u8, directory: []const u8, compile: []const []const u8, node: std.Progress.Node) ?[]const []const u8 {
+        const source = b.concat(&.{ into, "/parts.h" });
+        const header = b.concat(&.{ into, "/parts.pch" });
+        b.root.writeFile(b.io, .{ .sub_path = source, .data = partMark ++ "#import \"heff.h\"\n" }) catch return null;
+        const argv = std.mem.concat(b.arena, []const u8, &.{
+            &.{ b.zig, "cc" },
+            compile,
+            &.{ "-I", directory, "-x", "c-header", source, "-o", header },
+        }) catch return null;
+        if (!b.run(argv, node)) return null;
+        return b.arena.dupe([]const u8, &.{ "-include-pch", header }) catch null;
     }
 
     /// The object a part is kept as, in `into`: named `stem`, then by
@@ -479,7 +499,7 @@ const Bootstrap = struct {
             const directory = b.concat(&.{ out, "/native/", target });
             b.root.createDirPath(b.io, directory) catch |err| b.fail("heff native: {s}: {t}", .{ directory, err });
             const program = b.concat(&.{ directory, "/", programName(target) });
-            const compile = std.mem.concat(b.arena, []const u8, &.{ &.{ "-target", target, "-O2", "-w" }, unwind(isWindows(target)) }) catch
+            const compile = std.mem.concat(b.arena, []const u8, &.{ &.{ "-target", target, "-O2", "-g0", "-w" }, unwind(isWindows(target)) }) catch
                 b.fail("heff native: out of memory", .{});
             const link = [_][]const u8{ "-target", target, "-O2", "-s", "-w" };
             if (!b.cc("heff native", nativeKept, parts, program, compile, &link)) b.fail("heff native: {s} failed", .{target});

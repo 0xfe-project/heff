@@ -41,6 +41,9 @@
 #include <malloc.h>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#ifdef HEFF_PART
+#define __X86INTRIN_H
+#endif
 #include <windows.h>
 #else
 #include <alloca.h>
