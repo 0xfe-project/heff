@@ -7,7 +7,7 @@ import co
 import custodian as Custodian
 import exception
 import heff.build.commands as Commands
-import heff.build.project as Project
+import heff.build.graph as Graph
 import heff.build.watch as Watch
 import heff.util.hostpath as HostPath
 import std.filesystem
@@ -22,7 +22,7 @@ import string as String
 
 type Running (e : HFunctor) = { name : String, ended : Co e (Maybe Ran) }
 
-type Dev = { builds : Int, wanted : List String }
+type Dev = { builds : Int, wanted : List String, watched : Watch.Watched }
 
 type Built = { dev : Dev, apps : List Commands.App, stamp : String }
 
@@ -39,29 +39,6 @@ inheritingStreams cmd argv =
   , output = Inherited
   , errors = Inherited
   }
-
-readApps : {e : HFunctor}
-         -> {{io : stdio <: e}}
-         -> {{disk : filesystem <: e}}
-         -> {{prog : Progress.progress <: e}}
-         -> Path.Style
-         -> Co e (List Commands.App)
-readApps st = do
-  found <- Files.readDirectory "app"
-  rd <-
-    Progress.start
-      Progress.root
-      "reading the programs' build.hf"
-      (List.length (fromMaybe Nil found))
-  read <-
-    Commands.appsIn
-      st
-      (Commands.buildTarget st ".")
-      rd
-      { apps = Nil, bad = 0 }
-      (fromMaybe Nil found)
-  Progress.end rd
-  pure (if read.bad > 0 then Nil else read.apps)
 
 failedSaid : {e : HFunctor} -> {{io : stdio <: e}} -> Ran -> Co e Unit
 failedSaid r = do
@@ -87,7 +64,7 @@ rebuilt st = do
   Progress.end task
   if succeeded r
   then do
-    apps <- readApps st
+    apps <- Graph.programsKept st
     pure (Just apps)
   else do
     failedSaid r
@@ -113,6 +90,28 @@ stillRunning acc (r :: rest) = do
       printErr ("heff dev: " ^ r.name ^ " ended (" ^ endedSaid ran.ended ^ ")")
       stillRunning acc rest
 
+type Watching = { dev : Dev, stamp : String }
+
+-- | what is watched may be other files once it is built: what changed
+-- | of the files watched while it was built is built again
+watchedAnew : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> Path.Style
+            -> Dev
+            -> String
+            -> Co e Watching
+watchedAnew st d stamp = do
+  now <- Graph.watched st
+  if now.paths == d.watched.paths && now.except == d.watched.except
+  then pure { dev = d, stamp = stamp }
+  else do
+    latest <- Watch.stamped st d.watched
+    next <- Watch.stamped st now
+    pure
+        { dev = { d | watched = now }
+        , stamp = if latest == stamp then next else ""
+        }
+
 watchUntilBuilt : {e : HFunctor}
                 -> {{io : stdio <: e}}
                 -> {{sys : process <: e}}
@@ -127,15 +126,19 @@ watchUntilBuilt : {e : HFunctor}
 watchUntilBuilt st d stamp running = do
   Time.sleep (Duration.milliseconds 250)
   still <- stillRunning Nil running
-  latest <- Watch.stamped st Watch.projectPaths
+  latest <- Watch.stamped st d.watched
   if latest == stamp then watchUntilBuilt st d stamp still
   else do
     built <- rebuilt st
+    w <- watchedAnew st d latest
     case built of
-      Nothing -> watchUntilBuilt st d latest still
+      Nothing -> watchUntilBuilt st w.dev w.stamp still
       Just apps ->
         pure
-          { dev = { d | builds = d.builds + 1 }, apps = apps, stamp = latest }
+          { dev = { w.dev | builds = d.builds + 1 }
+          , apps = apps
+          , stamp = w.stamp
+          }
 
 runHeld : {e : HFunctor}
         -> {{io : stdio <: e}}
@@ -214,11 +217,16 @@ devCmd wanted = do
       printErr "heff dev: no package.hf here: run it at the project's root"
       exit 1
     Just _ -> do
-      stamp <- Watch.stamped st Watch.projectPaths
-      let d : Dev = { builds = 0, wanted = wanted }
+      before <- Graph.watched st
+      stamp <- Watch.stamped st before
       first <- rebuilt st
+      w <-
+        watchedAnew
+          st
+          { builds = 0, wanted = wanted, watched = before }
+          stamp
       case first of
-        Just apps -> runBuilds st { d | builds = 1 } stamp apps
+        Just apps -> runBuilds st { w.dev | builds = 1 } w.stamp apps
         Nothing -> do
-          next <- watchUntilBuilt st d stamp Nil
+          next <- watchUntilBuilt st w.dev w.stamp Nil
           runBuilds st next.dev next.stamp next.apps

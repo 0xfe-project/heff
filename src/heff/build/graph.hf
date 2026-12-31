@@ -1,0 +1,638 @@
+-- `heff build` and `heff install`.  Where the project has a build.hf at
+-- its root, what that describes is a graph: its steps, its programs and
+-- the check of the project's modules are each a command of its own, run
+-- once what it needs is made, as many at once as there are cores.
+
+module heff.build.graph
+
+import co
+import custodian as Custodian
+import exception
+import heff.build.commands as Commands
+import heff.build.described as Described
+import heff.build.describing as Describing
+import heff.build.identity as Identity
+import heff.build.project as Project
+import heff.build.steps as Steps
+import heff.build.watch as Watch
+import heff.lsp.report as Report
+import heff.util.files as Files
+import heff.util.hostpath as HostPath
+import std.filesystem
+import std.io
+import std.path as Path
+import std.process
+import std.progress as Progress
+import std.reactor as Reactor
+import string as String
+
+data Act = Makes Described.Step | Builds Project.Build | Checks
+
+type Node = { name : String, needs : List String, act : Act }
+
+-- | no part has the name: a part's is not empty
+checkName : String
+checkName = ""
+
+type Ended = { name : String, key : Maybe String }
+
+type Making =
+  { st : Path.Style
+  , heff : String
+  , root : String
+  , fast : Bool
+  , most : Int
+  , task : Progress.Task
+  , group : Reactor.Group Ended
+  }
+
+type Course =
+  { waiting : List Node
+  , going : Int
+  , keys : List (String, String)
+  , failed : List String
+  }
+
+partName : Described.Part -> String
+partName p = p.name
+
+needsProgram : List Described.Part -> Described.Part -> Bool
+needsProgram parts p = List.any Described.isProgram (Described.needing parts p.needs)
+
+-- | what the programs need made before the modules are checked, a module
+-- | of theirs perhaps among it: the steps that wait for no program
+beforeCheck : List Described.Part -> List String
+beforeCheck parts =
+  List.map
+    partName
+    (List.keepIf
+       (\p -> not (Described.isProgram p) && not (needsProgram parts p))
+       (Described.needing
+          parts
+          (List.concatMap
+             (\(p : Described.Part) -> p.needs)
+             (List.keepIf Described.isProgram parts))))
+
+nodeOf : Described.Part -> Maybe Node
+nodeOf p = case p.made of
+  AStep s -> Just { name = p.name, needs = p.needs, act = Makes s }
+  AProgram b -> Just { name = p.name, needs = checkName :: p.needs, act = Builds b }
+  ACommand -> Nothing
+
+nodesOf : List Described.Part -> Bool -> List Node
+nodesOf parts checked =
+  List.append
+    (if checked
+     then [{ name = checkName, needs = beforeCheck parts, act = Checks }]
+     else Nil)
+    (List.mapMaybe nodeOf parts)
+
+nodeSaid : Node -> String
+nodeSaid n = if n.name == checkName then "checking modules" else n.name
+
+outputSaid : {e : HFunctor}
+           -> {{io : stdio <: e}}
+           -> Steps.Said
+           -> Co e Unit
+outputSaid said = do
+  write said.out
+  writeErr said.err
+
+stepMade : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> Making
+         -> List String
+         -> String
+         -> Described.Step
+         -> Co e (Maybe String)
+stepMade m needs name s = do
+  k <- Steps.keyOf m.root needs s
+  case k of
+    Left err -> do
+      printErr ("heff: `" ^ name ^ "`: its input cannot be read: " ^ show err)
+      pure Nothing
+    Right key -> do
+      same <- Steps.stands m.st name key s
+      if same then pure (Just key)
+      else do
+        said <- Steps.made m.st name key s
+        outputSaid said
+        if said.ok
+        then do
+          print ("made " ^ name)
+          pure (Just key)
+        else pure Nothing
+
+heffRan : {e : HFunctor}
+        -> {{io : stdio <: e}}
+        -> {{sys : process <: e}}
+        -> {{ex : exception ProcessError <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> Making
+        -> List String
+        -> Co e Bool
+heffRan m argv = do
+  r <- Steps.ranOne { command = m.heff, args = argv }
+  outputSaid { ok = True, out = r.out, err = Commands.ranErr r }
+  pure (succeeded r)
+
+programPlace : Path.Style -> String -> Project.Build -> String
+programPlace st name b =
+  HostPath.join
+    st
+    (Commands.binDir st)
+    (if b.backend == "page" then name ^ ".js" else name)
+
+acted : {e : HFunctor}
+      -> {{io : stdio <: e}}
+      -> {{sys : process <: e}}
+      -> {{disk : filesystem <: e}}
+      -> {{ex : exception ProcessError <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Making
+      -> List String
+      -> Node
+      -> Co e (Maybe String)
+acted m needs n = case n.act of
+  Makes s -> stepMade m needs n.name s
+  Checks -> do
+    ok <- heffRan m ["check-modules"]
+    pure (if ok then Just "" else Nothing)
+  Builds b -> do
+    ok <- heffRan m ("build-program" :: n.name :: (if m.fast then ["--fast"] else Nil))
+    if ok
+    then do
+      key <- Steps.fileKey (programPlace m.st n.name b)
+      pure (Just key)
+    else pure Nothing
+
+nodeMade : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> Making
+         -> List String
+         -> Node
+         -> Co e Ended
+nodeMade m needs n = do
+  task <- Progress.start m.task (nodeSaid n) 0
+  key <- acted m needs n
+  Progress.end task
+  pure { name = n.name, key = key }
+
+keysFor : List (String, String) -> List String -> Maybe (List String)
+keysFor keys [] = Just Nil
+keysFor keys (n :: rest) = case List.lookup n keys of
+  Nothing -> Nothing
+  Just k -> maybe Nothing (\ks -> Just ((n ^ " " ^ k) :: ks)) (keysFor keys rest)
+
+type Ready = { node : Node, needs : List String }
+
+readyAmong : List (String, String) -> List Node -> List Node -> Maybe (Ready, List Node)
+readyAmong keys passed [] = Nothing
+readyAmong keys passed (n :: rest) = case keysFor keys n.needs of
+  Just needs -> Just ({ node = n, needs = needs }, List.append (List.reverse passed) rest)
+  Nothing -> readyAmong keys (n :: passed) rest
+
+withEnded : Course -> Ended -> Course
+withEnded c e = case e.key of
+  Just k -> { c | going = c.going - 1, keys = (e.name, k) :: c.keys }
+  Nothing -> { c | going = c.going - 1, failed = e.name :: c.failed }
+
+nextOf : Making -> Course -> Maybe (Ready, List Node)
+nextOf m c =
+  if c.going < m.most && List.null c.failed then readyAmong c.keys Nil c.waiting
+  else Nothing
+
+-- | once one has failed no other is begun, and those begun come to
+-- | their end
+followed : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{rx : Reactor.reactor <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> Making
+         -> Course
+         -> Co e Course
+followed m c = case nextOf m c of
+  Just (ready, rest) -> do
+    begun <- Reactor.start m.group (nodeMade m ready.needs ready.node)
+    let c2 : Course = { c | waiting = rest, going = c.going + 1 }
+    followed m (maybe c2 (withEnded c2) begun)
+  Nothing ->
+    if c.going == 0 then pure c
+    else do
+      ended <- Reactor.finished m.group True
+      followed m (List.foldl withEnded c ended)
+
+failedSaid : String -> List String -> String
+failedSaid cmd names =
+  "heff "
+  ^ cmd
+  ^ ": not built: "
+  ^ String.join
+    ", "
+    (List.map
+       (\n -> if n == checkName then "the project's modules" else "`" ^ n ^ "`")
+       (List.reverse names))
+
+runGraph : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{rx : Reactor.reactor <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> Path.Style
+         -> String
+         -> Bool
+         -> List Node
+         -> Co e Unit
+         -> Co e Unit
+runGraph st cmd fast nodes next = do
+  self <- Commands.selfPath
+  real <- Files.realPath self
+  root <- Commands.cwdNow
+  most <- processors
+  task <- Progress.start Progress.root "building" (List.length nodes)
+  g <- Reactor.open
+  let m : Making =
+    { st = st
+    , heff = Either.fold (\_ -> self) Path.render real
+    , root = root
+    , fast = fast
+    , most = most
+    , task = task
+    , group = g
+    }
+  c <- followed m { waiting = nodes, going = 0, keys = Nil, failed = Nil }
+  Reactor.close g
+  Progress.end task
+  case c.failed of
+    [] -> next
+    names -> do
+      printErr (failedSaid cmd names)
+      exit 1
+
+hasBuild : {e : HFunctor} -> {{disk : filesystem <: e}} -> Co e Bool
+hasBuild = isFile (Path.parse Describing.file)
+
+programPart : Commands.App -> Described.Part
+programPart a = { name = a.name, needs = Nil, made = AProgram a.build }
+
+-- | what is built here: what the root build.hf describes, then the
+-- | programs an app/NAME/build.hf says; one wrong ends heff
+partsThen : {e : HFunctor}
+          -> {{self : Identity.identity <: e}}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{rep : Report.report <: e}}
+          -> {{prog : Progress.progress <: e}}
+          -> Path.Style
+          -> String
+          -> (List Described.Part -> Co e Unit)
+          -> Co e Unit
+partsThen st cmd next =
+  Describing.described st (\d -> do
+    apps <- Commands.appsOf st (Commands.buildTarget st ".")
+    let parts = List.append d.parts (List.map programPart apps.apps)
+    if apps.bad > 0
+    then Commands.nothingBuilt
+        cmd
+        (Commands.errorsSaid apps.bad ^ " in the programs' build.hf")
+    else case Described.wrongs st parts of
+      [] -> next parts
+      whys -> do
+        _ <- Commands.printErrs "heff: build.hf" whys 0
+        Commands.nothingBuilt
+            cmd
+            (Commands.errorsSaid (List.length whys) ^ " in build.hf"))
+
+appsAmong : List Described.Part -> List Commands.App
+appsAmong parts =
+  List.mapMaybe
+    (\(p : Described.Part) -> case p.made of
+     AProgram b -> Just { name = p.name, build = b }
+     _ -> Nothing)
+    parts
+
+-- | the programs built here last, by what was described then
+programsKept : {e : HFunctor}
+             -> {{io : stdio <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{prog : Progress.progress <: e}}
+             -> Path.Style
+             -> Co e (List Commands.App)
+programsKept st = do
+  apps <- Commands.appsOf st (Commands.buildTarget st ".")
+  there <- hasBuild
+  kept <- if there then Describing.kept st else pure Nothing
+  pure
+      (if apps.bad > 0 then Nil
+       else List.append
+           (maybe
+              Nil
+              (\(k : Describing.Kept) -> appsAmong k.description.parts)
+              kept)
+           apps.apps)
+
+stepsAmong : List Described.Part -> List Described.Step
+stepsAmong parts =
+  List.mapMaybe
+    (\(p : Described.Part) -> case p.made of
+     AStep s -> Just s
+     _ -> Nothing)
+    parts
+
+-- | the files a build here depends on, by what was described last: the
+-- | project's, the root build.hf's and what the steps read, but not what
+-- | they make
+watched : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> Path.Style
+        -> Co e Watch.Watched
+watched st = do
+  there <- hasBuild
+  kept <- if there then Describing.kept st else pure Nothing
+  let paths : List String = Describing.file :: Watch.projectPaths
+  pure (case kept of
+    Nothing -> Watch.watching paths
+    Just k ->
+      let steps = stepsAmong k.description.parts in
+      { paths =
+          List.unique
+            (paths
+             ++ k.sources
+             ++ List.concatMap (\(s : Described.Step) -> s.inputs) steps)
+      , except = List.concatMap (\(s : Described.Step) -> s.outputs) steps
+      })
+
+unshipped : {e : HFunctor}
+          -> {{disk : filesystem <: e}}
+          -> Path.Style
+          -> List Commands.App
+          -> Co e (List String)
+unshipped st apps = Commands.notInProject st (Commands.buildTarget st ".") (Commands.shippedBy apps)
+
+shipsThere : {e : HFunctor}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> Path.Style
+           -> String
+           -> List Described.Part
+           -> Co e Unit
+           -> Co e Unit
+shipsThere st cmd parts next = do
+  gone <- unshipped st (appsAmong parts)
+  case gone of
+    [] -> next
+    _ -> do
+      printErr
+          ("heff "
+           ^ cmd
+           ^ ": a program ships "
+           ^ String.join ", " (List.map (\n -> "`" ^ n ^ "`") gone)
+           ^ ", which the project does not have")
+      exit 1
+
+commandsRun : {e : HFunctor}
+            -> {{io : stdio <: e}}
+            -> {{sys : process <: e}}
+            -> Path.Style
+            -> List String
+            -> Co e Unit
+commandsRun st [] = pure MkUnit
+commandsRun st [n] = exec (Describing.programAt st) ["command", n]
+commandsRun st (n :: rest) = do
+  r <-
+    run
+      { command = Describing.programAt st
+      , args = ["command", n]
+      , input = Inherited
+      , output = Inherited
+      , errors = Inherited
+      }
+  if succeeded r then commandsRun st rest
+  else do
+    writeErr (Commands.notRunSaid r.ended)
+    exit (case r.ended of
+      Exited k -> k
+      _ -> 1)
+
+commandNamed : List Described.Part -> String -> Bool
+commandNamed parts n =
+  List.any
+    (\(p : Described.Part) -> p.name == n && Described.isCommand p)
+    parts
+
+unknownName : List Described.Part -> List String -> Maybe String
+unknownName parts names = List.find (\n -> not (List.elem n (List.map partName parts))) names
+
+buildParts : {e : HFunctor}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{prog : Progress.progress <: e}}
+           -> {{rx : Reactor.reactor <: e}}
+           -> {{ex : exception ProcessError <: e}}
+           -> {{cu : Custodian.custodian <: e}}
+           -> Path.Style
+           -> List String
+           -> List Described.Part
+           -> Co e Unit
+buildParts st names parts = case unknownName parts names of
+  Just n ->
+    Commands.nothingBuilt
+      "build"
+      (Commands.unknownSaid n (List.map partName parts))
+  Nothing -> do
+    let chosen : List Described.Part =
+      if List.null names then parts else Described.needing parts names
+    runGraph
+        st
+        "build"
+        False
+        (nodesOf chosen (List.null names || List.any Described.isProgram chosen))
+        (shipsThere
+           st
+           "build"
+           chosen
+           (commandsRun st (List.keepIf (commandNamed parts) names)))
+
+buildCmd : {e : HFunctor}
+         -> {{self : Identity.identity <: e}}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{rep : Report.report <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{rx : Reactor.reactor <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> List String
+         -> Co e Unit
+buildCmd names = do
+  text <- Files.readFile "package.hf"
+  st <- Commands.styleNow
+  there <- hasBuild
+  case text of
+    Nothing -> do
+      printErr "heff build: no package.hf here: build at the project's root"
+      exit 1
+    Just _ ->
+      if there then partsThen st "build" (buildParts st names)
+      else Commands.buildProject
+          st
+          "build"
+          (Commands.buildTarget st ".")
+          names
+          (pure MkUnit)
+          (pure MkUnit)
+
+-- | one node of a graph, in a heff of its own
+checkModulesCmd : {e : HFunctor}
+                -> {{self : Identity.identity <: e}}
+                -> {{io : stdio <: e}}
+                -> {{sys : process <: e}}
+                -> {{disk : filesystem <: e}}
+                -> {{rep : Report.report <: e}}
+                -> {{prog : Progress.progress <: e}}
+                -> Co e Unit
+checkModulesCmd = do
+  st <- Commands.styleNow
+  Commands.modulesChecked
+      st
+      "build"
+      (Commands.buildTarget st ".")
+      (\n -> do
+       printErr
+           ("heff build: "
+            ^ Commands.errorsSaid n
+            ^ " in the project's modules")
+       exit 1)
+      (pure MkUnit)
+
+-- | one node of a graph, in a heff of its own: a program of what was
+-- | described last
+buildProgramCmd : {e : HFunctor}
+                -> {{self : Identity.identity <: e}}
+                -> {{io : stdio <: e}}
+                -> {{sys : process <: e}}
+                -> {{disk : filesystem <: e}}
+                -> {{rep : Report.report <: e}}
+                -> {{prog : Progress.progress <: e}}
+                -> String
+                -> Bool
+                -> Co e Unit
+buildProgramCmd name fast = do
+  st <- Commands.styleNow
+  apps <- programsKept st
+  let slow : Commands.Target = Commands.buildTarget st "."
+  let target : Commands.Target = if fast then { slow | opt = "-O2" } else slow
+  Commands.buildPrograms
+      st
+      target
+      (pure MkUnit)
+      (List.keepIf (\(a : Commands.App) -> a.name == name) apps)
+
+noPrograms : {e : HFunctor}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> String
+           -> Co e Unit
+noPrograms dir = do
+  printErr
+      ("heff install: no programs in "
+       ^ dir
+       ^ ": app/X/ with a build.hf is the program X")
+  exit 1
+
+installParts : {e : HFunctor}
+             -> {{io : stdio <: e}}
+             -> {{sys : process <: e}}
+             -> {{disk : filesystem <: e}}
+             -> {{prog : Progress.progress <: e}}
+             -> {{rx : Reactor.reactor <: e}}
+             -> {{ex : exception ProcessError <: e}}
+             -> {{cu : Custodian.custodian <: e}}
+             -> Path.Style
+             -> String
+             -> Commands.Target
+             -> Co e Unit
+             -> List Described.Part
+             -> Co e Unit
+installParts st dir t done parts = case appsAmong parts of
+  [] -> noPrograms dir
+  apps ->
+    runGraph
+      st
+      "install"
+      True
+      (nodesOf parts True)
+      (shipsThere
+         st
+         "install"
+         parts
+         (Commands.placeIn st t (Commands.shipIn st t done apps t.shipTo) apps))
+
+installCmd : {e : HFunctor}
+           -> {{self : Identity.identity <: e}}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{rep : Report.report <: e}}
+           -> {{prog : Progress.progress <: e}}
+           -> {{rx : Reactor.reactor <: e}}
+           -> {{ex : exception ProcessError <: e}}
+           -> {{cu : Custodian.custodian <: e}}
+           -> String
+           -> Co e Unit
+installCmd dir = do
+  st <- Commands.styleNow
+  given <- Commands.heffHome
+  cwd <- Commands.cwdNow
+  text <- Files.readFile (HostPath.join st dir "package.hf")
+  there <- Commands.isThere (HostPath.join st dir Describing.file)
+  let home = HostPath.join st cwd given
+  let bin = HostPath.join st home "bin"
+  let target : String -> Commands.Target = \root ->
+      { root = root
+      , bin = bin
+      , said = "installed"
+      , pages = False
+      , shipTo = Just home
+      , opt = "-O2"
+      }
+  let done : Co e Unit = Commands.onPathHint st bin
+  case text of
+    Nothing -> do
+      printErr ("heff install: no package.hf in " ^ dir)
+      exit 1
+    Just _ ->
+      if there
+      then do
+        _ <- setWorkingDir (Path.parse dir)
+        partsThen st "install" (installParts st dir (target ".") done)
+      else Commands.buildProject
+          st
+          "install"
+          (target dir)
+          Nil
+          (noPrograms dir)
+          (if Commands.isHeffPackage text
+           then Commands.sourceSaved st (target dir) home dir done
+           else done)

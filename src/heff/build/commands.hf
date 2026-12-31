@@ -2539,6 +2539,69 @@ nothingBuilt cmd what = do
   printErr ("heff " ^ cmd ^ ": " ^ what ^ ": nothing built")
   exit 1
 
+modulesChecked : {e : HFunctor}
+               -> {{self : Identity.identity <: e}}
+               -> {{io : stdio <: e}}
+               -> {{sys : process <: e}}
+               -> {{disk : filesystem <: e}}
+               -> {{rep : Report.report <: e}}
+               -> {{prog : Progress.progress <: e}}
+               -> Path.Style
+               -> String
+               -> Target
+               -> (Int -> Co e Unit)
+               -> Co e Unit
+               -> Co e Unit
+modulesChecked st cmd t wrong next = do
+  files <- hfFilesUnder [inProject st t "src"] Nil
+  chk <- Progress.start Progress.root "checking modules" (List.length files)
+  checked <- checkModules chk { seen = Nil, errors = 0 } files
+  Progress.end chk
+  if checked.errors > 0 then wrong checked.errors
+  else do
+    print
+        ("heff "
+         ^ cmd
+         ^ ": "
+         ^ modulesSaid (List.length checked.seen)
+         ^ " checked")
+    next
+
+appsOf : {e : HFunctor}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> {{prog : Progress.progress <: e}}
+       -> Path.Style
+       -> Target
+       -> Co e Apps
+appsOf st t = do
+  found <- Files.readDirectory (inProject st t "app")
+  rd <-
+    Progress.start
+      Progress.root
+      "reading the programs' build.hf"
+      (List.length (fromMaybe Nil found))
+  read <- appsIn st t rd { apps = Nil, bad = 0 } (fromMaybe Nil found)
+  Progress.end rd
+  pure read
+
+-- | the programs of these names, or all where none is named; or the
+-- | first name that is none's
+namedApps : List String -> List App -> Either String (List App)
+namedApps [] apps = Right apps
+namedApps names apps = case List.find
+    (\n -> not (List.any (\(a : App) -> a.name == n) apps))
+    names of
+  Just n -> Left n
+  Nothing -> Right (List.keepIf (\(a : App) -> List.elem a.name names) apps)
+
+-- | >>> unknownSaid "x" ["a", "b"]
+-- | "there is no `x`; there are a, b"
+unknownSaid : String -> List String -> String
+unknownSaid n [] = "there is no `" ^ n ^ "`, nor anything else to build"
+unknownSaid n names = "there is no `" ^ n ^ "`; there are " ^ String.join ", " names
+
 buildProject : {e : HFunctor}
              -> {{self : Identity.identity <: e}}
              -> {{io : stdio <: e}}
@@ -2549,57 +2612,28 @@ buildProject : {e : HFunctor}
              -> Path.Style
              -> String
              -> Target
+             -> List String
              -> Co e Unit
              -> Co e Unit
              -> Co e Unit
-buildProject st cmd t none done = do
-  files <- hfFilesUnder [inProject st t "src"] Nil
-  chk <- Progress.start Progress.root "checking modules" (List.length files)
-  checked <- checkModules chk { seen = Nil, errors = 0 } files
-  Progress.end chk
-  if checked.errors > 0
-  then nothingBuilt
-      cmd
-      (errorsSaid checked.errors ^ " in the project's modules")
-  else do
-    print
-        ("heff "
-         ^ cmd
-         ^ ": "
-         ^ modulesSaid (List.length checked.seen)
-         ^ " checked")
-    found <- Files.readDirectory (inProject st t "app")
-    rd <-
-      Progress.start
-        Progress.root
-        "reading the programs' build.hf"
-        (List.length (fromMaybe Nil found))
-    progs <- appsIn st t rd { apps = Nil, bad = 0 } (fromMaybe Nil found)
-    Progress.end rd
-    if progs.bad > 0
-    then nothingBuilt
-        cmd
-        (errorsSaid progs.bad ^ " in the programs' build.hf")
-    else case progs.apps of
-      [] -> none
-      _ -> buildPrograms st t done progs.apps
-
-buildCmd : {e : HFunctor}
-         -> {{self : Identity.identity <: e}}
-         -> {{io : stdio <: e}}
-         -> {{sys : process <: e}}
-         -> {{disk : filesystem <: e}}
-         -> {{rep : Report.report <: e}}
-         -> {{prog : Progress.progress <: e}}
-         -> Co e Unit
-buildCmd = do
-  text <- Files.readFile "package.hf"
-  st <- styleNow
-  case text of
-    Nothing -> do
-      printErr "heff build: no package.hf here: build at the project's root"
-      exit 1
-    Just _ -> buildProject st "build" (buildTarget st ".") (pure MkUnit) (pure MkUnit)
+buildProject st cmd t names none done =
+  modulesChecked
+    st
+    cmd
+    t
+    (\n -> nothingBuilt cmd (errorsSaid n ^ " in the project's modules")) (do
+      progs <- appsOf st t
+      if progs.bad > 0
+      then nothingBuilt
+          cmd
+          (errorsSaid progs.bad ^ " in the programs' build.hf")
+      else case namedApps names progs.apps of
+        Left n ->
+          nothingBuilt
+            cmd
+            (unknownSaid n (List.map (\(a : App) -> a.name) progs.apps))
+        Right [] -> none
+        Right apps -> buildPrograms st t done apps)
 
 pathDirs : String -> String -> List String
 pathDirs p path = String.split (if p == "win32" then ";" else ":") path
@@ -2648,47 +2682,6 @@ sourceSaved st t home dir next = do
       (HostPath.normalize st (HostPath.join st cwd dir) ^ "\n")
   if ok then wrote t (sourceFile st home) next
   else shipFails ("cannot write " ^ sourceFile st home)
-
-installCmd : {e : HFunctor}
-           -> {{self : Identity.identity <: e}}
-           -> {{io : stdio <: e}}
-           -> {{sys : process <: e}}
-           -> {{disk : filesystem <: e}}
-           -> {{rep : Report.report <: e}}
-           -> {{prog : Progress.progress <: e}}
-           -> String
-           -> Co e Unit
-installCmd dir = do
-  st <- styleNow
-  home <- heffHome
-  text <- Files.readFile (HostPath.join st dir "package.hf")
-  t <-
-    pure
-      { root = dir
-      , bin = HostPath.join st home "bin"
-      , said = "installed"
-      , pages = False
-      , shipTo = Just home
-      , opt = "-O2"
-      }
-  case text of
-    Nothing -> do
-      printErr ("heff install: no package.hf in " ^ dir)
-      exit 1
-    Just _ ->
-      buildProject
-        st
-        "install"
-        t
-        (do
-         printErr
-             ("heff install: no programs in "
-              ^ dir
-              ^ ": app/X/ with a build.hf is the program X")
-         exit 1)
-        (if isHeffPackage text
-         then sourceSaved st t home dir (onPathHint st t.bin)
-         else onPathHint st t.bin)
 
 type CompileOpts =
   { file : String
