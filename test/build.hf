@@ -1,0 +1,563 @@
+-- `heff build` where the project's root build.hf describes what is
+-- built: its steps, programs and commands, run in order, passed over
+-- when nothing they are made from has changed, by content and by where
+-- the project is.  Each test a project of its own, built by the heff that
+-- runs the tests (`HEFF`); `sh` and `cc` are its other tools:
+--
+--   heff test --run build/library test/build.hf
+
+module test.build
+
+import check
+import co
+import exception
+import std.file as File
+import std.filesystem
+import std.path as Path
+import std.port as Port
+import std.process
+import string as String
+
+given : {e : HFunctor}
+      -> {{chk : check <: e}}
+      -> {{sys : process <: e}}
+      -> String
+      -> Co e String
+given name = do
+  v <- getEnv name
+  case v of
+    Just s -> pure s
+    Nothing -> failure (name ^ " is not set: `heff test` sets it")
+
+statusOf : Ended -> String
+statusOf (Exited n) = debug n
+statusOf _ = "null"
+
+said : Ran -> String
+said r = r.out ^ "--stderr--\n" ^ r.err ^ "--exit " ^ statusOf r.ended ^ "\n"
+
+exitedWith : Int -> Ran -> Bool
+exitedWith n r = case r.ended of
+  Exited k -> k == n
+  _ -> False
+
+holds : {e : HFunctor} -> {{chk : check <: e}} -> String -> Bool -> Ran -> Co e Unit
+holds what True r = pure MkUnit
+holds what False r = failure (what ^ " does not hold:\n" ^ said r)
+
+write : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> {{fx : exception FileError <: e}}
+      -> String
+      -> String
+      -> Co e Unit
+write path text = do
+  makeDirectory (Path.dirname (Path.parse path))
+  f <- File.open path (replacing := True)
+  Port.write f text
+  Port.close f
+
+textOf : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{fx : exception FileError <: e}}
+       -> String
+       -> Co e String
+textOf path = recover (readFile path) (\(_ : FileError) -> pure "")
+
+heffWith : {e : HFunctor}
+         -> {{chk : check <: e}}
+         -> {{sys : process <: e}}
+         -> String
+         -> List (String, String)
+         -> List String
+         -> Co e Ran
+heffWith dir env argv = do
+  heff <- given "HEFF"
+  run
+      { command = heff
+      , args = argv
+      , dir = Path.parse dir
+      , env = env
+      , timeout = 300000
+      }
+
+heffIn : {e : HFunctor}
+       -> {{chk : check <: e}}
+       -> {{sys : process <: e}}
+       -> String
+       -> List String
+       -> Co e Ran
+heffIn dir argv = heffWith dir Nil argv
+
+heffVersion : {e : HFunctor}
+            -> {{chk : check <: e}}
+            -> {{sys : process <: e}}
+            -> Co e String
+heffVersion = do
+  r <- heffIn "." ["version"]
+  pure (fromMaybe "" (List.last (String.words r.out)))
+
+packageText : String -> String -> String -> String
+packageText version name rest =
+  "import manifest\n\npackage : Package\npackage = { module = \""
+  ^ name
+  ^ "\", heff = \""
+  ^ version
+  ^ "\""
+  ^ rest
+  ^ " }\n"
+
+projectWith : {e : HFunctor}
+            -> {{chk : check <: e}}
+            -> {{sys : process <: e}}
+            -> {{disk : filesystem <: e}}
+            -> {{fx : exception FileError <: e}}
+            -> String
+            -> List String
+            -> Co e Unit
+projectWith dir described = do
+  v <- heffVersion
+  write (dir ^ "/package.hf") (packageText v "made" "")
+  write (dir ^ "/build.hf") (buildText described)
+  where
+  buildText : List String -> String
+  buildText lines =
+    String.unlines
+      (List.append
+         [ "import co"
+         , "import std.build"
+         , "import std.io"
+         , "import std.process"
+         , ""
+         , "sh : String -> Invocation"
+         , "sh script = { command = \"sh\", args = [\"-c\", script] }"
+         , ""
+         , "build : Co builder Unit"
+         , "build = do"
+         ]
+         (List.map (\l -> "  " ^ l) lines))
+
+madeIn : Ran -> List String
+madeIn r =
+  List.mapMaybe
+    (\l ->
+       if String.startsWith "made " l
+       then Just (String.slice 5 (String.length l) l)
+       else Nothing)
+    (String.lines r.out)
+
+makes : {e : HFunctor}
+      -> {{chk : check <: e}}
+      -> {{sys : process <: e}}
+      -> String
+      -> String
+      -> List String
+      -> Co e Unit
+makes what dir steps = do
+  r <- heffIn dir ["build"]
+  holds what (succeeded r && List.sort (madeIn r) == steps) r
+
+says : {e : HFunctor}
+     -> {{chk : check <: e}}
+     -> {{sys : process <: e}}
+     -> String
+     -> String
+     -> String
+     -> Co e Unit
+says what program text = do
+  r <- run { command = program }
+  holds what (succeeded r && r.out == text) r
+
+-- A library, a program linking it, and another tool's
+--------------------------------------------------------------------------------
+
+twiceModule : String
+twiceModule =
+  String.unlines
+    [ "module twice"
+    , ""
+    , "import co"
+    , "import ffi as FFI"
+    , ""
+    , "data TwiceF (m : Type -> Type) x = Twice Int (Int -> x)"
+    , ""
+    , "twice : HFunctor"
+    , "twice ="
+    , "  { f = TwiceF"
+    , "  , hfmap = \\m g p -> case p of"
+    , "      Twice a k -> Twice a (\\r -> g (k r))"
+    , "  , hmap = \\m n nt p -> case p of"
+    , "      Twice a k -> Twice a k"
+    , "  }"
+    , ""
+    , "twiceInC : FFI.Described"
+    , "twiceInC ="
+    , "  FFI.describe"
+    , "    [\"<twice.h>\"]"
+    , "    [FFI.operation \"Twice\" (FFI.fun \"twice_of\" [FFI.int64] (FFI.gives FFI.int64))]"
+    , ""
+    , "twiceLinks : FFI.Links"
+    , "twiceLinks = { libs = [\"twice\"] }"
+    , ""
+    , "twiceOf : {e : HFunctor} -> {{ev : twice <: e}} -> Int -> Co e Int"
+    , "twiceOf n = op (ev (Twice n (\\r -> r))) val"
+    ]
+
+serverMain : String
+serverMain =
+  String.unlines
+    [ "module app.server.main"
+    , ""
+    , "import co"
+    , "import std.io"
+    , "import twice"
+    , ""
+    , "main : Co (twice <+> stdio) Unit"
+    , "main = do"
+    , "  r <- twiceOf 21"
+    , "  print (\"server: \" ^ debug r)"
+    ]
+
+twiceC : String -> String
+twiceC body = "#include \"twice.h\"\nint64_t twice_of(int64_t n) { return " ^ body ^ "; }\n"
+
+-- | the library's own name is where it is, absolute, as a shared
+-- | library's often is: what links it finds it there alone
+described : List String
+described =
+  [ "root <- projectDirectory"
+  , "os <- hostPlatform"
+  , "let library ="
+  , "  \".heff/native/libtwice\" ^ (if os == \"darwin\" then \".dylib\" else \".so\")"
+  , "let named ="
+  , "  (if os == \"darwin\" then \"-Wl,-install_name,\" else \"-Wl,-soname,\")"
+  , "  ^ root"
+  , "  ^ \"/\""
+  , "  ^ library"
+  , "native <-"
+  , "  step"
+  , "    \"native\""
+  , "    { inputs = [\"native\"]"
+  , "    , outputs = [library]"
+  , "    , run ="
+  , "        [ { command = \"cc\""
+  , "          , args = [\"-shared\", \"-fPIC\", named, \"native/twice.c\", \"-o\", library]"
+  , "          }"
+  , "        ]"
+  , "    }"
+  , "server <-"
+  , "  program"
+  , "    \"server\""
+  , "    { needs = [native], includeDirs = [\"native\"], libDirs = [\".heff/native\"] }"
+  , "desktop <-"
+  , "  step"
+  , "    \"desktop\""
+  , "    { needs = [native]"
+  , "    , inputs = [\"desktop\"]"
+  , "    , outputs = [\"out/desktop\"]"
+  , "    , run ="
+  , "        [ { command = \"cc\""
+  , "          , args = [\"-Inative\", \"desktop/main.c\", library, \"-o\", \"out/desktop\"]"
+  , "          }"
+  , "        ]"
+  , "    }"
+  , "command \"start\" { needs = [server, desktop] } $ do"
+  , "  print \"started\""
+  , "  exec \".heff/bin/server\" []"
+  ]
+
+library : String -> Test
+library name = integration name $ do
+  projectWith "here" described
+  write "here/native/twice.h" "#include <stdint.h>\nint64_t twice_of(int64_t n);\n"
+  write "here/native/twice.c" (twiceC "2 * n")
+  write "here/src/twice.hf" twiceModule
+  write "here/app/server/main.hf" serverMain
+  write
+      "here/desktop/main.c"
+      "#include <stdio.h>\n#include \"twice.h\"\nint main(void) { printf(\"desktop: %d\\n\", (int)twice_of(4)); }\n"
+  makes "from nothing, each step made" "here" ["desktop", "native"]
+  says "the program linked" "here/.heff/bin/server" "server: 42\n"
+  says "the other tool's linked" "here/out/desktop" "desktop: 8\n"
+  makes "built again, no step made" "here" []
+  started <- heffIn "here" ["build", "start"]
+  holds
+      "a command, run after what it needs"
+      (succeeded started
+       && String.endsWith "started\nserver: 42\n" started.out)
+      started
+  move "here" "there"
+  makes "elsewhere, what holds its path made again" "there" ["desktop", "native"]
+  says "the program there" "there/.heff/bin/server" "server: 42\n"
+  says "the other tool's there" "there/out/desktop" "desktop: 8\n"
+  write "there/native/twice.c" (twiceC "2 * n + 1")
+  makes "the library's source changed" "there" ["desktop", "native"]
+  says "the program linked again" "there/.heff/bin/server" "server: 43\n"
+  says "the other tool's linked again" "there/out/desktop" "desktop: 9\n"
+
+-- What a step is made from
+--------------------------------------------------------------------------------
+
+counting : List String
+counting =
+  [ "word <- variable \"WORD\""
+  , "_ <-"
+  , "  step"
+  , "    \"count\""
+  , "    { inputs = [\"in\"]"
+  , "    , outputs = [\"in/out/files\"]"
+  , "    , run = [sh (\"echo \" ^ fromMaybe \"none\" word ^ \" > in/out/files; ls in >> in/out/files\")]"
+  , "    }"
+  , "pure MkUnit"
+  ]
+
+content : String -> Test
+content name = integration name $ do
+  projectWith "p" counting
+  write "p/in/a" "1\n"
+  write "p/in/deep/b" "1\n"
+  makes "from nothing" "p" ["count"]
+  makes "what a step makes is not what it reads" "p" []
+  write "p/in/a" "1\n"
+  makes "written again as it was" "p" []
+  write "p/in/a" "2\n"
+  makes "of the same size, other content" "p" ["count"]
+  write "p/in/a" "1\n"
+  makes "the content before the last" "p" ["count"]
+  write "p/in/deep/c" ""
+  makes "a file more, empty" "p" ["count"]
+  move "p/in/deep/c" "p/in/deep/d"
+  makes "a file named otherwise" "p" ["count"]
+  remove "p/in/deep/d"
+  makes "a file fewer" "p" ["count"]
+  write "p/in/.hidden" "1\n"
+  makes "a hidden file" "p" []
+  remove "p/in/out/files"
+  makes "its output gone" "p" ["count"]
+  worded <- heffWith "p" [("WORD", "one")] ["build"]
+  text <- textOf "p/in/out/files"
+  holds
+      "a variable asked for, changed"
+      (madeIn worded == ["count"] && String.startsWith "one\n" text)
+      worded
+  again <- heffWith "p" [("WORD", "one")] ["build"]
+  holds "the variable as it was" (succeeded again && List.null (madeIn again)) again
+
+-- Order and failure
+--------------------------------------------------------------------------------
+
+-- | each waits for the other's file, so that one after the other neither
+-- | would end
+meeting : List String
+meeting =
+  [ "let wait : String -> String -> Invocation = \\a b ->"
+  , "  sh (\"touch \" ^ a ^ \"; i=0; while [ ! -e \" ^ b ^ \" ]; do i=$((i+1)); [ $i -lt 200 ] || exit 1; sleep 0.1; done\")"
+  , "a <- step \"a\" { outputs = [\"a\"], run = [wait \"a\" \"b\"] }"
+  , "b <- step \"b\" { outputs = [\"b\"], run = [wait \"b\" \"a\"] }"
+  , "_ <- step \"both\" { needs = [a, b], outputs = [\"both\"], run = [sh \"cat a b > both\"] }"
+  , "pure MkUnit"
+  ]
+
+atOnce : String -> Test
+atOnce name = integration name $ do
+  projectWith "p" meeting
+  makes "two steps at once, then what needs them" "p" ["a", "b", "both"]
+
+failing : List String
+failing =
+  [ "bad <-"
+  , "  step"
+  , "    \"bad\""
+  , "    { inputs = [\"in\"]"
+  , "    , outputs = [\"bad\"]"
+  , "    , run = [sh \"touch bad; echo why; echo wrong >&2; sleep 1; test -e in/mended\", sh \"echo second\"]"
+  , "    }"
+  , "_ <- step \"slow\" { outputs = [\"slow\"], run = [sh \"sleep 2; touch slow\"] }"
+  , "_ <- step \"after\" { needs = [bad], outputs = [\"after\"], run = [sh \"touch after\"] }"
+  , "empty <- step \"empty\" { outputs = [\"nowhere\"], run = [sh \"true\"] }"
+  , "command \"status\" {} (exit 7)"
+  , "command \"never\" { needs = [empty] } (print \"never\")"
+  ]
+
+failures : String -> Test
+failures name = integration name $ do
+  projectWith "p" failing
+  makeDirectory "p/in"
+  first <- heffIn "p" ["build", "slow", "after"]
+  after <- exists "p/after"
+  holds
+      "a step that fails: said, what needs it not made, the other to its end"
+      (exitedWith 1 first
+       && madeIn first == ["slow"]
+       && String.contains "why\n" first.out
+       && not (String.contains "second" first.out)
+       && String.contains "wrong\n" first.err
+       && String.contains "ended with status 1" first.err
+       && String.contains "not built: `bad`" first.err
+       && not after)
+      first
+  second <- heffIn "p" ["build", "after"]
+  holds
+      "not kept as made, though its output is there"
+      (exitedWith 1 second && String.contains "why\n" second.out)
+      second
+  write "p/in/mended" ""
+  mended <- heffIn "p" ["build", "after"]
+  holds
+      "mended"
+      (succeeded mended && madeIn mended == ["bad", "after"])
+      mended
+  never <- heffIn "p" ["build", "never"]
+  holds
+      "a step that does not make its output, and no command after it"
+      (exitedWith 1 never
+       && String.contains "`empty`: it did not make nowhere" never.err
+       && not (String.contains "never" never.out))
+      never
+  status <- heffIn "p" ["build", "status"]
+  holds "a command's status is heff's" (exitedWith 7 status) status
+  unknown <- heffIn "p" ["build", "nope"]
+  holds
+      "a name of none"
+      (exitedWith 1 unknown
+       && String.contains
+         "there is no `nope`; there are bad, slow, after, empty, status, never"
+         unknown.err)
+      unknown
+
+wrong : String -> Test
+wrong name = integration name $ do
+  projectWith
+      "p"
+      [ "_ <- step \"a\" { outputs = [\"out/x\"], run = [sh \"touch ran\"] }"
+      , "_ <- step \"b\" { outputs = [\"./out/y/../x\"], run = [sh \"touch ran\"] }"
+      , "_ <- program \"server\" {}"
+      , "command \"a\" {} (pure MkUnit)"
+      ]
+  write "p/app/server/build.hf" "import manifest\n\nbuild : Build\nbuild = { backend = C, run = \"main\" }\n"
+  r <- heffIn "p" ["build"]
+  ran <- exists "p/ran"
+  holds
+      "names and outputs of two"
+      (exitedWith 1 r
+       && String.contains "two are named `a`" r.err
+       && String.contains "two are named `server`" r.err
+       && String.contains "`a` and `b` both make out/x" r.err
+       && not ran)
+      r
+  projectWith "p" ["_ <- step \"a\" { runs = [] }", "pure MkUnit"]
+  untyped <- heffIn "p" ["build"]
+  holds
+      "a build.hf that does not check"
+      (exitedWith 1 untyped
+       && String.contains "build.hf:11:" untyped.err
+       && String.contains "error[E0303]" untyped.err)
+      untyped
+
+-- What is built beside it
+--------------------------------------------------------------------------------
+
+saying : String -> String -> String -> String
+saying name imports what =
+  "module app."
+  ^ name
+  ^ ".main\n\nimport co\nimport std.io\nimport made.word\n"
+  ^ imports
+  ^ "\nmain : Co stdio Unit\nmain = print ("
+  ^ what
+  ^ " ^ word)\n"
+
+-- | makes a module of a text
+wordScript : String
+wordScript =
+  "printf 'module made.word\\\\n\\\\nword : String\\\\nword = \\\"%s\\\"\\\\n' \\\"$(cat word.txt)\\\" > src/made/word.hf"
+
+requiring : String
+requiring =
+  ", require = [{ name = \"dep\", path = \"x.org/dep\", version = \"1.0.0\" }, { name = \"torn\", path = \"x.org/torn\", version = \"1.0.0\" }], replace = [{ name = \"dep\", dir = \"../dep\" }, { name = \"torn\", dir = \"../torn\" }]"
+
+dataBuild : String
+dataBuild = "import manifest\n\nbuild : Build\nbuild = { backend = C, run = \"main\" }\n"
+
+-- | a module that a step makes, and a program said as data beside those
+-- | the build.hf describes, built and installed; the build.hf of a
+-- | package required is not run -- it would leave a file -- nor read: the
+-- | other's is no program
+beside : String -> Test
+beside name = integration name $ do
+  v <- heffVersion
+  working <- workingDir
+  let home = show working ^ "/home"
+  projectWith
+      "p"
+      [ "word <-"
+      , "  step"
+      , "    \"word\""
+      , "    { inputs = [\"word.txt\"]"
+      , "    , outputs = [\"src/made/word.hf\"]"
+      , "    , run = [sh \"" ^ wordScript ^ "\"]"
+      , "    }"
+      , "_ <- program \"one\" { needs = [word], ships = [\"word.txt\"] }"
+      , "pure MkUnit"
+      ]
+  write "p/package.hf" (packageText v "made" requiring)
+  write "p/word.txt" "hello"
+  write "p/app/one/main.hf" (saying "one" "" "\"one \"")
+  write
+      "p/app/two/main.hf"
+      (saying
+         "two"
+         "import dep.name\nimport torn.name\n"
+         "depName ^ tornName")
+  write "p/app/two/build.hf" dataBuild
+  projectWith
+      "dep"
+      [ "_ <- step \"trace\" { run = [sh \"touch ../trace\"] }"
+      , "pure MkUnit"
+      ]
+  write "dep/package.hf" (packageText v "x.org/dep" "")
+  write
+      "dep/src/dep/name.hf"
+      "module dep.name\n\ndepName : String\ndepName = \"dep \"\n"
+  write "torn/package.hf" (packageText v "x.org/torn" "")
+  write "torn/build.hf" "this is no build.hf\n"
+  write
+      "torn/src/torn/name.hf"
+      "module torn.name\n\ntornName : String\ntornName = \"torn \"\n"
+  makes "a module made, then checked and built" "p" ["word"]
+  says "the program described" "p/.heff/bin/one" "one hello\n"
+  says "the program said as data" "p/.heff/bin/two" "dep torn hello\n"
+  trace <- exists "trace"
+  one <- heffIn "p" ["build", "one"]
+  holds
+      "a package's build.hf not run; one program alone"
+      (not trace
+       && succeeded one
+       && String.contains "wrote .heff/bin/one" one.out
+       && not (String.contains "wrote .heff/bin/two" one.out))
+      one
+  write "p/word.txt" "again"
+  installed <- heffWith "." [("HEFF_HOME", home)] ["install", "p"]
+  shipped <- textOf (home ^ "/word.txt")
+  traced <- exists "trace"
+  holds
+      "installed, its steps made"
+      (succeeded installed
+       && madeIn installed == ["word"]
+       && shipped == "again"
+       && not traced)
+      installed
+  says "the program installed" (home ^ "/bin/one") "one again\n"
+  says "the other installed" (home ^ "/bin/two") "dep torn again\n"
+
+build : Test
+build =
+  group
+    "build"
+    [ library "library"
+    , content "content"
+    , atOnce "at once"
+    , failures "failure"
+    , wrong "wrong"
+    , beside "beside"
+    ]
