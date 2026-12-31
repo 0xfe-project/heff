@@ -1,0 +1,300 @@
+-- For a project's build: what is made besides its programs, or for them,
+-- as the `build.hf` at the project's root says.  Its `build : Co builder Unit` only
+-- describes: `heff build` then runs what it described, each step after
+-- those it needs, as many at once as there are cores, and passes over a
+-- step whose inputs, commands and needs are as they were.
+--
+-- ```haskell
+-- import co
+-- import std.build
+-- import std.process
+--
+-- build : Co builder Unit
+-- build = do
+--   native <-
+--     step
+--       "native"
+--       { inputs = ["native"]
+--       , outputs = [".heff/native/libthing.a"]
+--       , run =
+--           [ { command = "cc", args = ["-c", "native/thing.c", "-o", ".heff/native/thing.o"] }
+--           , { command = "ar", args = ["rcs", ".heff/native/libthing.a", ".heff/native/thing.o"] }
+--           ]
+--       }
+--   server <- program "server" { needs = [native], libDirs = [".heff/native"] }
+--   command "serve" { needs = [server] } (exec ".heff/bin/server" [])
+-- ```
+--
+-- `heff build` makes every step and program, `heff build native` one and
+-- what it needs, `heff build serve` runs a command.  Paths are from the
+-- project's root, where commands run too.
+
+module std.build
+  ( builder
+  , Step
+  , StepOf
+  , ProgramOf
+  , CommandOf
+  , Backend(..)
+  , tools
+  , step
+  , program
+  , command
+  , projectDirectory
+  , hostPlatform
+  , variable
+  , described
+  )
+
+import co
+import custodian as Custodian
+import json as JSON
+import manifest
+import std.duration
+import std.filesystem
+import std.io
+import std.path as Path
+import std.process
+import std.time as Time
+import string as String
+
+-- | What is built, for a step or a command to need: had from `step` and
+-- | `program`, so that nothing needs what comes after it.
+data Step = MkStep String
+
+-- | A step, made by running commands.
+-- |
+-- | - `needs`: what is built before it;
+-- | - `inputs`: the files and directories it reads.  Of a directory, all
+-- |   it holds, however deep, but what is named with a `.` first: name
+-- |   such a one itself;
+-- | - `outputs`: the files and directories it makes.  The directories
+-- |   above them are made before it runs;
+-- | - `run`: its commands, one after another until one fails.
+-- |
+-- | It is run again when what it reads, a command, what it needs or
+-- | where the project is has changed, or an output is gone.
+type StepOf =
+  { needs : List Step = []
+  , inputs : List String = []
+  , outputs : List String = []
+  , run : List Invocation
+  }
+
+-- | A program, app/NAME/main.hf, as manifest's `Build` says one in an
+-- | app/NAME/build.hf, and what is built before it.
+type ProgramOf =
+  { needs : List Step = []
+  , backend : Backend = C
+  , run : String = "main"
+  , ships : List String = []
+  , fuel : Bool = False
+  , includeDirs : List String = []
+  , libDirs : List String = []
+  }
+
+-- | A command: what is built before it.
+type CommandOf = { needs : List Step = [] }
+
+-- | What a command's computation may do.
+tools : HFunctor
+tools = stdio <+> filesystem <+> process <+> Time.time <+> Custodian.custodian
+
+data BuilderF (m : Type -> Type) x
+  = AddStep String StepOf x
+  | AddProgram String ProgramOf x
+  | AddCommand String CommandOf (Co tools Unit) x
+  | ProjectDirectory (String -> x)
+  | HostPlatform (String -> x)
+  | Variable String (Maybe String -> x)
+
+-- | For saying what a project's build makes.
+builder : HFunctor
+builder =
+  { f = BuilderF
+  , hfmap = \m g p -> case p of
+      AddStep name s x -> AddStep name s (g x)
+      AddProgram name s x -> AddProgram name s (g x)
+      AddCommand name s act x -> AddCommand name s act (g x)
+      ProjectDirectory k -> ProjectDirectory (\d -> g (k d))
+      HostPlatform k -> HostPlatform (\d -> g (k d))
+      Variable name k -> Variable name (\v -> g (k v))
+  , hmap = \m n nt p -> case p of
+      AddStep name s x -> AddStep name s x
+      AddProgram name s x -> AddProgram name s x
+      AddCommand name s act x -> AddCommand name s act x
+      ProjectDirectory k -> ProjectDirectory k
+      HostPlatform k -> HostPlatform k
+      Variable name k -> Variable name k
+  }
+
+-- | A step of this name: `heff build NAME` makes it.
+step : {e : HFunctor} -> {{ev : builder <: e}} -> String -> StepOf -> Co e Step
+step name s = op (ev (AddStep name s (MkStep name))) val
+
+-- | The program app/NAME/main.hf, built to .heff/bin/.
+program : {e : HFunctor}
+        -> {{ev : builder <: e}}
+        -> String
+        -> ProgramOf
+        -> Co e Step
+program name s = op (ev (AddProgram name s (MkStep name))) val
+
+-- | A command of this name: `heff build NAME` runs the computation, each
+-- | time, once what it needs is built; `heff build` alone does not.
+command : {e : HFunctor}
+        -> {{ev : builder <: e}}
+        -> String
+        -> CommandOf
+        -> Co tools Unit
+        -> Co e Unit
+command name s act = op (ev (AddCommand name s act MkUnit)) val
+
+-- | The project's root, absolute.
+projectDirectory : {e : HFunctor} -> {{ev : builder <: e}} -> Co e String
+projectDirectory = op (ev (ProjectDirectory (\d -> d))) val
+
+-- | The platform built on, as std.process's `platform` names it.
+hostPlatform : {e : HFunctor} -> {{ev : builder <: e}} -> Co e String
+hostPlatform = op (ev (HostPlatform (\d -> d))) val
+
+-- | An environment variable, if it is set: what is built is described
+-- | again when it changes.
+variable : {e : HFunctor}
+         -> {{ev : builder <: e}}
+         -> String
+         -> Co e (Maybe String)
+variable name = op (ev (Variable name (\v -> v))) val
+
+type Said =
+  { parts : List JSON.Json
+  , asked : List JSON.Json
+  , commands : List (String, Co tools Unit)
+  }
+
+nothingSaid : Said
+nothingSaid = { parts = [], asked = [], commands = [] }
+
+strings : List String -> JSON.Json
+strings xs = JArray (List.map JSON.jstr xs)
+
+needed : List Step -> JSON.Json
+needed xs = strings (List.map (\(MkStep n) -> n) xs)
+
+inputSaid : Input -> JSON.Json
+inputSaid NoInput = JNull
+inputSaid (Given s) = JSON.jstr s
+inputSaid Piped = JBool False
+inputSaid Inherited = JBool True
+
+outputSaid : Output -> String
+outputSaid Collected = "collected"
+outputSaid Piped = "piped"
+outputSaid Inherited = "inherited"
+
+invocationSaid : Invocation -> JSON.Json
+invocationSaid c =
+  JSON.obj
+    [ JSON.kv "command" (JSON.jstr c.command)
+    , JSON.kv "args" (strings c.args)
+    , JSON.kv "dir" (JSON.jstr (Path.render c.dir))
+    , JSON.kv
+      "env"
+      (JArray (List.map (\(p : (String, String)) -> strings [fst p, snd p]) c.env))
+    , JSON.kv "input" (inputSaid c.input)
+    , JSON.kv "output" (JSON.jstr (outputSaid c.output))
+    , JSON.kv "errors" (JSON.jstr (outputSaid c.errors))
+    , JSON.kv "timeout" (JSON.num c.timeout)
+    , JSON.kv "keep" (JSON.num c.keep)
+    , JSON.kv "group" (JBool c.group)
+    ]
+
+stepSaid : String -> StepOf -> JSON.Json
+stepSaid name s =
+  JSON.obj
+    [ JSON.kv "kind" (JSON.jstr "step")
+    , JSON.kv "name" (JSON.jstr name)
+    , JSON.kv "needs" (needed s.needs)
+    , JSON.kv "inputs" (strings s.inputs)
+    , JSON.kv "outputs" (strings s.outputs)
+    , JSON.kv "run" (JArray (List.map invocationSaid s.run))
+    ]
+
+backendSaid : Backend -> String
+backendSaid C = "c"
+backendSaid Page = "page"
+
+programSaid : String -> ProgramOf -> JSON.Json
+programSaid name s =
+  JSON.obj
+    [ JSON.kv "kind" (JSON.jstr "program")
+    , JSON.kv "name" (JSON.jstr name)
+    , JSON.kv "needs" (needed s.needs)
+    , JSON.kv "backend" (JSON.jstr (backendSaid s.backend))
+    , JSON.kv "run" (JSON.jstr s.run)
+    , JSON.kv "ships" (strings s.ships)
+    , JSON.kv "fuel" (JBool s.fuel)
+    , JSON.kv "includeDirs" (strings s.includeDirs)
+    , JSON.kv "libDirs" (strings s.libDirs)
+    ]
+
+commandSaid : String -> CommandOf -> JSON.Json
+commandSaid name s =
+  JSON.obj
+    [ JSON.kv "kind" (JSON.jstr "command")
+    , JSON.kv "name" (JSON.jstr name)
+    , JSON.kv "needs" (needed s.needs)
+    ]
+
+withPart : JSON.Json -> Said -> Said
+withPart p s = { s | parts = p :: s.parts }
+
+askedSaid : String -> Maybe String -> JSON.Json
+askedSaid name v =
+  JSON.obj
+    [ JSON.kv "name" (JSON.jstr name)
+    , JSON.kv "value" (maybe JNull JSON.jstr v)
+    ]
+
+saying : Handler builder
+saying =
+  { M = \x -> Said -> Co tools (x, Said)
+  , ret = \x s -> pure (x, s)
+  , bind = \m k s -> bind (m s) (\r -> k (fst r) (snd r))
+  , malg = \p s -> case p of
+      AddStep name of_ x -> pure (x, withPart (stepSaid name of_) s)
+      AddProgram name of_ x -> pure (x, withPart (programSaid name of_) s)
+      AddCommand name of_ act x ->
+        pure
+          ( x
+          , { withPart (commandSaid name of_) s
+            | commands = (name, act) :: s.commands
+            }
+          )
+      ProjectDirectory k -> bind workingDir (\d -> pure (k (Path.render d), s))
+      HostPlatform k -> bind platform (\d -> pure (k d, s))
+      Variable name k ->
+        bind
+          (getEnv name)
+          (\v -> pure (k v, { s | asked = askedSaid name v :: s.asked }))
+  }
+
+saidText : Said -> String
+saidText s =
+  JSON.stringify
+    (JSON.obj
+       [ JSON.kv "parts" (JArray (List.reverse s.parts))
+       , JSON.kv "asked" (JArray (List.reverse s.asked))
+       ])
+
+answered : List String -> Said -> Co tools Unit
+answered ["command", name] s = fromMaybe (exit 1) (List.lookup name s.commands)
+answered _ s = write (saidText s)
+
+-- | What heff runs of a build.hf, not for a program to call: what it
+-- | describes written to the output, or a command of it run.
+described : Co builder Unit -> Co tools Unit
+described build = do
+  said <- handle saying build nothingSaid
+  argv <- args
+  answered argv (snd said)
