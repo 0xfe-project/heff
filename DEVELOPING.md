@@ -43,10 +43,12 @@ and builds for whatever machine it is on.  `make build-seed` (`zig
 build seed`) always starts from the seed.  zig builds each C part
 to an object apart, as many at once as there are cores, and links
 them; each object is kept in `.heff/out/heff.o/`, named by what it is
-made of (the zig and the machine it builds for, the flags, `heff.h`
+made of (the zig and the machine it builds for, the flags, the headers
 and the part), so a part as it was is not built again, whichever stage
 it is of, and one no stage of the build is made of is let go; for many
-parts at once `heff.h` is precompiled, once for all of them.  (zig's
+parts at once their header, `part.h` -- the runtime declared, with no
+header of the system's in it, where `heff.h` is all of it -- is
+precompiled, once for all of them.  (zig's
 own cache, `.zig-cache/`, holds `scripts/bootstrap.zig` built.)
 
 With Nix, `nix develop` gives a shell with zig 0.17, make and Node.js,

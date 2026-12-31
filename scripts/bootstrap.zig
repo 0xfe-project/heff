@@ -186,8 +186,8 @@ const Bootstrap = struct {
 
     /// The parts in `directory` built by zig into `to`: each part an
     /// object, by `zig cc`, kept in `into` and named by what it is made
-    /// of (the zig and the machine it builds for, the flags, heff.h and
-    /// the part), so that a part as it was is not built again,
+    /// of (the zig and the machine it builds for, the flags, the headers
+    /// and the part), so that a part as it was is not built again,
     /// wherever it is and whichever stage it is of; as many at once as
     /// there are cores, then the objects linked.  (zig's own cache knows
     /// a C file by its path, time and inode, not by what is in it, so it
@@ -199,7 +199,8 @@ const Bootstrap = struct {
         var madeOf = std.crypto.hash.sha2.Sha256.init(.{});
         madeOf.update(b.zigIs);
         madeOf.update(std.mem.join(b.arena, " ", compile) catch return false);
-        madeOf.update(b.read(b.concat(&.{ directory, "/heff.h" })) orelse "");
+        for ([_][]const u8{ "/heff.h", "/part.h" }) |name|
+            madeOf.update(b.read(b.concat(&.{ directory, name })) orelse "");
         const objects = b.arena.alloc([]const u8, files.len) catch return false;
         const texts = b.arena.alloc([]const u8, files.len) catch return false;
         for (files, texts) |file, *text| {
@@ -239,8 +240,9 @@ const Bootstrap = struct {
 
     fn precompiled(b: *const Bootstrap, into: []const u8, directory: []const u8, compile: []const []const u8, node: std.Progress.Node) ?[]const []const u8 {
         const source = b.concat(&.{ into, "/parts.h" });
+        const partHeader = if (b.modified(b.concat(&.{ directory, "/part.h" })) == null) "heff.h" else "part.h";
         const header = b.concat(&.{ into, "/parts.pch" });
-        b.root.writeFile(b.io, .{ .sub_path = source, .data = partMark ++ "#import \"heff.h\"\n" }) catch return null;
+        b.root.writeFile(b.io, .{ .sub_path = source, .data = b.concat(&.{ partMark, "#import \"", partHeader, "\"\n" }) }) catch return null;
         const argv = std.mem.concat(b.arena, []const u8, &.{
             &.{ b.zig, "cc" },
             compile,

@@ -34,7 +34,9 @@
 // cleans up after; one that fails is a failure of its custodian's.
 
 typedef struct HeffDueQ HeffDueQ;
+typedef struct HeffDue HeffDue;
 
+#ifndef HEFF_PART
 // A share of the cpu, `cores` of it: what the behaviours of a custodian
 // may still compute at once, `credit` ns of it as of `counted`, less
 // than none where they have computed more than was theirs.  What is not
@@ -116,11 +118,12 @@ typedef struct HeffDue {
   HeffCustody *owner;
   struct HeffDue *next;
 } HeffDue;
+#endif
 
 struct HeffDueQ {
   HeffDue *head;
   int n;
-#ifdef HEFF_THREADS
+#if defined(HEFF_THREADS) && !defined(HEFF_PART)
   pthread_mutex_t mu;
 #endif
 };
@@ -129,6 +132,7 @@ struct HeffDueQ {
 // as what a thread kept may outlive it)
 HEFF_VAR(HEFF_TLS HeffDueQ *heff_due_here);
 
+#ifndef HEFF_PART
 static void heff_due_drained(void);
 
 HEFF_FN HeffDueQ *heff_due_queue(void) {
@@ -280,6 +284,7 @@ static V heff_due_finished(V self, V *a) {
   heff_drop(self);
   return NTAG(TAG_MkUnit);
 }
+#endif
 
 // (what is on this thread's queue run, each once, in the order kept; one
 // that abandons, its custodian's failure; one that fails, the program's
@@ -316,10 +321,12 @@ HEFF_SLOW void heff_due_run(void) {
   }
 }
 
+#ifndef HEFF_PART
 // (what is due on this thread run, before an operation)
 static void heff_due_drained(void) {
   if (heff_due_here && __atomic_load_n(&heff_due_here->n, __ATOMIC_ACQUIRE)) heff_due_run();
 }
+#endif
 
 static inline V heff_custodianDue(void) {
   if (__builtin_expect(heff_due_here && __atomic_load_n(&heff_due_here->n, __ATOMIC_ACQUIRE), 0))
@@ -327,6 +334,7 @@ static inline V heff_custodianDue(void) {
   return NTAG(TAG_MkUnit);
 }
 
+#ifndef HEFF_PART
 // (a thing out of the custody of the custodian `o`, the last of its
 // things put where it was; the lock held)
 static void heff_custody_out(HeffCustody *o, Fgn *g) {
@@ -360,3 +368,4 @@ static V heff_custody_owned(HeffCustody *c, V cv, Fgn *g, char **why) {
   if (c->shut) heff_custody_end(g, why);
   return was;
 }
+#endif
