@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.9.3
+
+Released 2026-12-31.
 
 ### Compiler and tools
 
