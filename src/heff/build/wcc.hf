@@ -1,0 +1,217 @@
+module heff.build.wcc
+
+import co
+import custodian as Custodian
+import exception
+import heff.build.commands as Commands
+import heff.build.steps as Steps
+import heff.util.files as Files
+import heff.util.hash as Hash
+import heff.util.hostpath as HostPath
+import std.filesystem
+import std.io
+import std.path as Path
+import std.process
+import std.progress as Progress
+import std.reactor as Reactor
+import string as String
+
+type Compiling =
+  { st : Path.Style
+  , wcc : String
+  , flags : List String
+  , key : String
+  , dir : String
+  , group : Reactor.Group Bool
+  , task : Progress.Task
+  , most : Int
+  }
+
+type Part = { source : String, object : String }
+
+-- | beside the C, whose directory is cleared of all else
+objectsFor : String -> String
+objectsFor dir = dir ^ ".objects"
+
+ofCompiler : String -> Bool
+ofCompiler flag = String.startsWith "-D" flag || String.startsWith "-I" flag
+
+partMark : String
+partMark = "\n#define HEFF_PART\n"
+
+objectOf : Compiling -> String -> String -> String
+objectOf c name text =
+  HostPath.join
+    c.st
+    (objectsFor c.dir)
+    (String.slice 0 (String.length name - 2) name ^ "-" ^ Hash.strHash (c.key ^ text) ^ ".o")
+
+compiled : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> Compiling
+         -> Part
+         -> Co e Bool
+compiled c p = do
+  let unfinished = p.object ^ ".unfinished.o"
+  r <-
+    Steps.ranOne
+      { command = c.wcc
+      , args =
+          ["--target=native", "-O2", "-w"]
+          ++ c.flags
+          ++ ["-c", p.source, "-o", unfinished]
+      }
+  Progress.complete c.task
+  if succeeded r then Files.move unfinished p.object
+  else do
+    writeErr r.err
+    printErr ("heff: WCC could not compile " ^ p.source)
+    pure False
+
+ended : {e : HFunctor}
+      -> {{rx : Reactor.reactor <: e}}
+      -> Compiling
+      -> Int
+      -> Bool
+      -> Co e Bool
+ended c going ok =
+  if going == 0 then pure ok
+  else do
+    done <- Reactor.finished c.group True
+    ended c (going - List.length done) (List.foldl (\a b -> a && b) ok done)
+
+allCompiled : {e : HFunctor}
+            -> {{io : stdio <: e}}
+            -> {{sys : process <: e}}
+            -> {{disk : filesystem <: e}}
+            -> {{prog : Progress.progress <: e}}
+            -> {{rx : Reactor.reactor <: e}}
+            -> {{ex : exception ProcessError <: e}}
+            -> {{cu : Custodian.custodian <: e}}
+            -> Compiling
+            -> Int
+            -> List Part
+            -> Co e Bool
+allCompiled c going [] = ended c going True
+allCompiled c going (p :: rest) =
+  if going >= c.most
+  then do
+    done <- Reactor.finished c.group True
+    let left = going - List.length done
+    if List.all id done then allCompiled c left (p :: rest)
+    else ended c left False
+  else do
+    begun <- Reactor.start c.group (compiled c p)
+    case begun of
+      Nothing -> allCompiled c (going + 1) rest
+      Just True -> allCompiled c going rest
+      Just False -> ended c going False
+
+type Sorted = { inputs : List String, objects : List String, missing : List Part }
+
+sorted : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> Compiling
+       -> Sorted
+       -> List String
+       -> Co e Sorted
+sorted c s [] = pure s
+sorted c s (name :: rest) = do
+  let source = HostPath.join c.st c.dir name
+  text <- Files.readFile source
+  case text of
+    Just t
+      | String.contains partMark t -> do
+        let object = objectOf c name t
+        there <- exists (Path.parse object)
+        sorted
+            c
+            { inputs = object :: s.inputs
+            , objects = object :: s.objects
+            , missing =
+                if there then s.missing
+                else { source = source, object = object } :: s.missing
+            }
+            rest
+    _ -> sorted c { s | inputs = source :: s.inputs } rest
+
+letGo : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> Path.Style
+      -> String
+      -> List String
+      -> List String
+      -> Co e Unit
+letGo st at kept [] = pure MkUnit
+letGo st at kept (n :: rest) = do
+  let path = HostPath.join st at n
+  _ <- if List.elem path kept then pure True else Files.remove path
+  letGo st at kept rest
+
+-- | what the parts are compiled by and with: WCC, its code generator
+-- | beside it, the flags and the header
+keyOf : {e : HFunctor}
+      -> {{disk : filesystem <: e}}
+      -> Path.Style
+      -> String
+      -> String
+      -> List String
+      -> Co e String
+keyOf st wcc dir flags = do
+  front <- Steps.fileKey wcc
+  back <- Steps.fileKey (HostPath.join st (HostPath.dirname st wcc) "wcc-aot")
+  header <- Steps.fileKey (HostPath.join st dir "part.h")
+  pure (Hash.strHash (String.join "\n" (front :: back :: header :: flags)))
+
+-- | what is left for zig to compile and link of the C in a directory,
+-- | written a line each: the objects WCC made of the parts, and the rest
+partsCmd : {e : HFunctor}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{rx : Reactor.reactor <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> String
+         -> String
+         -> List String
+         -> Co e Unit
+partsCmd wcc dir given = do
+  st <- Commands.styleNow
+  let flags = List.keepIf ofCompiler given
+  key <- keyOf st wcc dir flags
+  names <- Files.readDirectory dir
+  most <- processors
+  g <- Reactor.open
+  task <- Progress.start Progress.root "wcc" 0
+  let c : Compiling =
+    { st = st
+    , wcc = wcc
+    , flags = flags
+    , key = key
+    , dir = dir
+    , group = g
+    , task = task
+    , most = most
+    }
+  s <-
+    sorted
+      c
+      { inputs = Nil, objects = Nil, missing = Nil }
+      (List.keepIf (String.endsWith ".c") (fromMaybe Nil names))
+  _ <- Files.makeDirectory (objectsFor dir)
+  ok <- allCompiled c 0 (List.reverse s.missing)
+  Reactor.close g
+  Progress.end task
+  if ok
+  then do
+    kept <- Files.readDirectory (objectsFor dir)
+    letGo st (objectsFor dir) s.objects (fromMaybe Nil kept)
+    print (String.join "\n" (List.reverse s.inputs))
+  else exit 1

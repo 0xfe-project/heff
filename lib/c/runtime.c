@@ -165,7 +165,7 @@ typedef struct { V f[12]; } HeffT12;
 // (`HEFF_JUMPS`).  Elsewhere, or with `-DHEFF_NO_JUMPS`, a call, which
 // a C compiler may still make a jump: a call of what is not known then
 // counted, as any other (`heff_exact`))
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(HEFF_NO_JUMPS)
+#if (defined(__clang__) || defined(__wcc__)) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(HEFF_NO_JUMPS)
 #define HEFF_LAST __attribute__((musttail))
 #define HEFF_JUMPS 1
 #else
@@ -1070,7 +1070,7 @@ typedef struct {
 #endif
 } HeffTls;
 HEFF_VAR(_Thread_local HeffTls heff_tls_own);
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(__wcc__)
 #ifndef HEFF_PART
 pthread_key_t heff_tls_key;
 #endif

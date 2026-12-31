@@ -2035,6 +2035,48 @@ endingIn st dir ending names =
     (\n -> HostPath.join st dir n)
     (List.keepIf (\n -> String.endsWith ending n) names)
 
+-- | the variable that says where WCC is, for the parts that need no
+-- | header of the system's
+wccVariable : String
+wccVariable = "HEFF_WCC"
+
+-- | what zig compiles and links: the C of a directory, or, where WCC is
+-- | chosen, its objects and the C it is not given
+zigInputs : {e : HFunctor}
+          -> {{io : stdio <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{prog : Progress.progress <: e}}
+          -> Path.Style
+          -> List String
+          -> Progress.Task
+          -> String
+          -> Co e (Maybe (List String))
+zigInputs st flags task dir = do
+  chosen <- getEnv wccVariable
+  case chosen of
+    Nothing -> do
+      names <- Files.readDirectory dir
+      pure (Just (endingIn st dir ".c" (fromMaybe Nil names)))
+    Just wcc -> do
+      self <- selfPath
+      r <- Progress.runUnder task self ("wcc-parts" :: wcc :: dir :: "--" :: flags)
+      if succeeded r then pure (Just (String.lines (String.trim r.out)))
+      else do
+        writeErr (ranErr r)
+        pure Nothing
+
+zigFailed : {e : HFunctor}
+          -> {{io : stdio <: e}}
+          -> (String -> Co e Unit)
+          -> String
+          -> String
+          -> Co e Unit
+zigFailed failed who out = do
+  let why = who ^ ": `zig cc` could not build " ^ out
+  printErr why
+  failed why
+
 zigBuildFlagsOr : {e : HFunctor}
                 -> {{io : stdio <: e}}
                 -> {{sys : process <: e}}
@@ -2050,32 +2092,35 @@ zigBuildFlagsOr : {e : HFunctor}
                 -> Co e Unit
                 -> Co e Unit
 zigBuildFlagsOr failed who st flags p dir out next = do
-  names <- Files.readDirectory dir
-  files <- pure (endingIn st dir ".c" (fromMaybe Nil names))
-  z <- Progress.start p "zig cc" (List.length files + 1)
-  links <- Files.readFile (HostPath.join st dir "heff.link")
-  r <-
-    Progress.runUnder
-      z
-      "zig"
-      ("cc"
-       :: List.append
-         flags
-         ("-g0"
-          :: "-w"
-          :: List.append
-            files
-            (List.append
-               (List.keepIf
-                  (\l -> not (l == ""))
-                  (String.lines (fromMaybe "" links)))
-               ["-o", out, "-lm"])))
-  Progress.end z
-  if succeeded r then next
-  else do
-    writeErr (ranErr r)
-    printErr (who ^ ": `zig cc` could not build " ^ out)
-    failed (who ^ ": `zig cc` could not build " ^ out)
+  z <- Progress.start p "zig cc" 0
+  inputs <- zigInputs st flags z dir
+  case inputs of
+    Nothing -> do
+      Progress.end z
+      zigFailed failed who out
+    Just files -> do
+      links <- Files.readFile (HostPath.join st dir "heff.link")
+      r <-
+        Progress.runUnder
+          z
+          "zig"
+          ("cc"
+           :: List.append
+             flags
+             ("-g0"
+              :: "-w"
+              :: List.append
+                files
+                (List.append
+                   (List.keepIf
+                      (\l -> not (l == ""))
+                      (String.lines (fromMaybe "" links)))
+                   ["-o", out, "-lm"])))
+      Progress.end z
+      if succeeded r then next
+      else do
+        writeErr (ranErr r)
+        zigFailed failed who out
 
 zigBuildOr : {e : HFunctor}
            -> {{io : stdio <: e}}
