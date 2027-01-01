@@ -40,6 +40,8 @@
 -- `cancelled s` | whether it is: by `cancel`, or as a thread of it or its body abandoned
 -- `tried c` | `c` run here: `Right` its answer, or `Left why` where it abandons
 -- `cores` | how many threads the machine runs at once
+-- `prepare f` | `f`, its computation handled here, to be run later, on any thread
+-- `perform w x` | what was prepared run here, given `x`
 -- `newAtomic v` | a cell holding `v`, for every thread
 -- `get a` / `set a v` | what it holds; ... and it holds `v` now
 -- `cas a seen v` | it holds `v` now, where it held `seen`: whether it did
@@ -47,11 +49,15 @@
 -- `newMutex` / `lock m` / `unlock m` | a mutex, held by one thread at a time
 -- `newCondition` | a condition, for threads to wait on
 -- `wait c m` | `m` let go of until the condition is signalled, then held again
+-- `waitFor c m d` | the same, and for `d` at most
 -- `signal c` / `broadcast c` | one thread waiting on `c` woken; ... every one
+-- `elapsed` | the time since some moment before the program began, on a clock that only goes forward
 --
--- A thread is spawned in a scope, by its body or by another thread of
--- it, and none outlives it.  Every handler between the `spawn` and the
--- program's world runs the thread's computation too, on its thread.
+-- A thread is spawned in a scope, by the scope's block alone, and none
+-- outlives it.  What it runs is a computation of the world around the
+-- `with`: none of the handlers between the `with` and the `spawn` is
+-- around it, so it opens what it needs itself.  One that wants threads
+-- of its own opens a scope of its own.
 --
 -- So is the scope's block: as with any operation that holds a
 -- computation, a `throw` not caught within one abandons it, and what it
@@ -66,10 +72,15 @@
 -- (`cancelled`), and ends as it chooses.  A thread waiting on a mutex or
 -- a condition does not see it.
 --
+-- A scheduler keeps the computations it is to go on with.  Kept as they
+-- are, each operation in one looks for its handler as it runs; kept as
+-- `prepare` makes them, they were handled where they were written, and
+-- run as fast as if they were run there.
+--
 -- `cas` compares by identity: a number that fits a word, or a
 -- constructor without fields, is itself; of anything else, only the
 -- value that was read is the same, not an equal one built again.  A
--- `wait` may end with no signal, so what it waits for is checked again,
+-- `wait` or a `waitFor` may end with no signal, so what it waits for is checked again,
 -- in a loop.
 --
 -- In C each is a thread of the system.  In JavaScript they take turns in
@@ -83,6 +94,7 @@ module std.thread
   , Condition
   , Scope
   , Scoping
+  , scoped
   , scope
   , spawn
   , join
@@ -90,6 +102,10 @@ module std.thread
   , cancelled
   , tried
   , cores
+  , Work
+  , prepare
+  , preparing
+  , perform
   , newAtomic
   , get
   , set
@@ -100,19 +116,25 @@ module std.thread
   , unlock
   , newCondition
   , wait
+  , waitFor
   , signal
   , broadcast
+  , elapsed
   , instanceBinderScope
   , instanceHolderScope
   )
 
 import co
+import std.duration as Duration
 
 -- | A thread whose answer is an `a`.
 data Thread a
 
 -- | A cell holding an `a`, for every thread.
 data Atomic a
+
+-- | A computation prepared, to be run given an `i`.
+data Work i
 
 -- | A mutex.
 data Mutex
@@ -130,6 +152,10 @@ someThen h s = \r use -> s r (\a v -> use a (h v))
 data Spawning (m : Type -> Type) x a = MkSpawning Crew (m a) (Thread a -> x)
 
 data Trying (m : Type -> Type) x a = MkTrying (Unit -> m a) (Either String a -> x)
+
+data Preparing (m : Type -> Type) x a = MkPreparing (a -> m Unit) (Work a -> x)
+
+data Performing x a = MkPerforming (Work a) a (Unit -> x)
 
 data Joining x a = MkJoining (Thread a) (a -> x)
 
@@ -161,6 +187,23 @@ tryingBy : {m n : Type -> Type}
          -> Trying n x a
 tryingBy nt (MkTrying c k) = MkTrying (\u -> nt (c u)) k
 
+preparingThen : {m : Type -> Type}
+              -> {x y a : Type}
+              -> (x -> y)
+              -> Preparing m x a
+              -> Preparing m y a
+preparingThen g (MkPreparing f k) = MkPreparing f (\w -> g (k w))
+
+preparingBy : {m n : Type -> Type}
+            -> {x a : Type}
+            -> ({t : Type} -> m t -> n t)
+            -> Preparing m x a
+            -> Preparing n x a
+preparingBy nt (MkPreparing f k) = MkPreparing (\i -> nt (f i)) k
+
+performingThen : {x y a : Type} -> (x -> y) -> Performing x a -> Performing y a
+performingThen g (MkPerforming w i k) = MkPerforming w i (\u -> g (k u))
+
 joiningThen : {x y a : Type} -> (x -> y) -> Joining x a -> Joining y a
 joiningThen g (MkJoining t k) = MkJoining t (\v -> g (k v))
 
@@ -176,10 +219,14 @@ writingThen g (MkWriting at v x) = MkWriting at v (g x)
 comparingThen : {x y a : Type} -> (x -> y) -> Comparing x a -> Comparing y a
 comparingThen g (MkComparing at seen v k) = MkComparing at seen v (\b -> g (k b))
 
-data RunningF (m : Type -> Type) x = Spawn (Some (Spawning m x)) | Tried (Some (Trying m x))
+data RunningF (m : Type -> Type) x
+  = Spawn (Some (Spawning m x))
+  | Tried (Some (Trying m x))
+  | Prepare (Some (Preparing m x))
 
 data SharingF x
   = Join (Some (Joining x))
+  | Perform (Some (Performing x))
   | Cores (Int -> x)
   | NewCrew (Crew -> x)
   | EndCrew Crew (Maybe String -> x)
@@ -195,6 +242,8 @@ data SharingF x
   | Unlock Mutex x
   | NewCondition (Condition -> x)
   | Wait Condition Mutex x
+  | WaitFor Condition Mutex Int x
+  | Elapsed (Int -> x)
   | Signal Condition x
   | Broadcast Condition x
 
@@ -203,6 +252,7 @@ data ThreadF (m : Type -> Type) x = Running (RunningF m x) | Sharing (SharingF x
 runningThen : {m : Type -> Type} -> {x y : Type} -> (x -> y) -> RunningF m x -> RunningF m y
 runningThen g (Spawn s) = Spawn (someThen (spawningThen g) s)
 runningThen g (Tried s) = Tried (someThen (tryingThen g) s)
+runningThen g (Prepare s) = Prepare (someThen (preparingThen g) s)
 
 runningBy : {m n : Type -> Type}
           -> {x : Type}
@@ -211,9 +261,11 @@ runningBy : {m n : Type -> Type}
           -> RunningF n x
 runningBy nt (Spawn s) = Spawn (someThen (spawningBy nt) s)
 runningBy nt (Tried s) = Tried (someThen (tryingBy nt) s)
+runningBy nt (Prepare s) = Prepare (someThen (preparingBy nt) s)
 
 sharingThen : {x y : Type} -> (x -> y) -> SharingF x -> SharingF y
 sharingThen g (Join s) = Join (someThen (joiningThen g) s)
+sharingThen g (Perform s) = Perform (someThen (performingThen g) s)
 sharingThen g (Cores k) = Cores (\n -> g (k n))
 sharingThen g (NewCrew k) = NewCrew (\w -> g (k w))
 sharingThen g (EndCrew w k) = EndCrew w (\why -> g (k why))
@@ -229,6 +281,8 @@ sharingThen g (Lock mu x) = Lock mu (g x)
 sharingThen g (Unlock mu x) = Unlock mu (g x)
 sharingThen g (NewCondition k) = NewCondition (\cd -> g (k cd))
 sharingThen g (Wait cd mu x) = Wait cd mu (g x)
+sharingThen g (WaitFor cd mu ns x) = WaitFor cd mu ns (g x)
+sharingThen g (Elapsed k) = Elapsed (\ns -> g (k ns))
 sharingThen g (Signal cd x) = Signal cd (g x)
 sharingThen g (Broadcast cd x) = Broadcast cd (g x)
 
@@ -265,6 +319,20 @@ tried c = op (th (Running (Tried (\r use -> use a (MkTrying (\u -> c) (\v -> v))
 -- | How many threads the machine runs at once: its cores.
 cores : {e : HFunctor} -> {{th : thread <: e}} -> Co e Int
 cores = shared (Cores (\n -> n))
+
+-- | `prepare`'s operation, for a handler written on another: `f`'s
+-- | computation handled already, in any monad.
+preparing : {m : Type -> Type} -> {i : Type} -> (i -> m Unit) -> ThreadF m (Work i)
+preparing f = Running (Prepare (\r use -> use i (MkPreparing f (\w -> w))))
+
+-- | `f`, the computation it comes to handled here by every handler
+-- | around, kept to be run later, by any thread, as often as it is asked.
+prepare : {e : HFunctor} -> {i : Type} -> {{th : thread <: e}} -> (i -> Co e Unit) -> Co e (Work i)
+prepare f = op (th (preparing f)) val
+
+-- | What was prepared, run here given `x`; then this goes on.
+perform : {e : HFunctor} -> {i : Type} -> {{th : thread <: e}} -> Work i -> i -> Co e Unit
+perform w x = shared (Perform (\r use -> use i (MkPerforming w x (\u -> u))))
 
 -- Cells
 --------------------------------------------------------------------------------
@@ -316,6 +384,21 @@ newCondition = shared (NewCondition (\cd -> cd))
 wait : {e : HFunctor} -> {{th : thread <: e}} -> Condition -> Mutex -> Co e Unit
 wait cd mu = shared (Wait cd mu MkUnit)
 
+-- | As `wait`, and no longer than `d`.
+waitFor : {e : HFunctor}
+        -> {{th : thread <: e}}
+        -> Condition
+        -> Mutex
+        -> Duration.Duration
+        -> Co e Unit
+waitFor cd mu d = shared (WaitFor cd mu (Duration.totalNanoseconds d) MkUnit)
+
+-- | The time since some moment before the program began, on a clock
+-- | that only goes forward: two of them, and what passed between is their
+-- | difference.
+elapsed : {e : HFunctor} -> {{th : thread <: e}} -> Co e Duration.Duration
+elapsed = shared (Elapsed (\ns -> Duration.nanoseconds ns))
+
 -- | One thread waiting on the condition woken, if one is.
 signal : {e : HFunctor} -> {{th : thread <: e}} -> Condition -> Co e Unit
 signal cd = shared (Signal cd MkUnit)
@@ -328,8 +411,22 @@ broadcast cd = shared (Broadcast cd MkUnit)
 --------------------------------------------------------------------------------
 
 -- | A scope of threads, `with s := Thread.scope do`.  `s` is the region
--- | of the `with` that made it, so the scope cannot leave the block.
-data Scope s = MkScope Crew
+-- | of the `with` that made it, so the scope cannot leave the block; `w`
+-- | is the world around it, its threads' world.
+data Scope s (w : HFunctor) = MkScope Crew
+
+data ScopedF (w : HFunctor) (m : Type -> Type) x = SpawnIn (Some (Spawning (Co w) x))
+
+-- | What a scope's block has beside the world around it, `w`: threads
+-- | spawned in the scope.
+scoped : HFunctor -> HFunctor
+scoped w =
+  { f = ScopedF w
+  , hfmap = \m g p -> case p of
+      SpawnIn s -> SpawnIn (someThen (spawningThen g) s)
+  , hmap = \m n nt p -> case p of
+      SpawnIn s -> SpawnIn s
+  }
 
 -- | What a `with s := Thread.scope do` opens.
 data Scoping = OpenScope
@@ -340,25 +437,25 @@ data Scoping = OpenScope
 scope : Scoping
 scope = OpenScope
 
--- | `c` run on a thread of its own, one of the scope's; this one goes on.
--- | `join` gives its answer.  Every handler around the `spawn` runs `c`
--- | too, on its thread.
-spawn : {e : HFunctor}
+-- | `c`, a computation of the world around the scope's `with`, run on a
+-- | thread of its own, one of the scope's; this one goes on.  `join`
+-- | gives its answer.
+spawn : {e w : HFunctor}
       -> {s a : Type}
-      -> {{th : thread <: e}}
-      -> Scope s
-      -> Co e a
+      -> {{sc : scoped w <: e}}
+      -> Scope s w
+      -> Co w a
       -> Co e (Thread a)
-spawn (MkScope w) c = op (th (Running (Spawn (\r use -> use a (MkSpawning w c (\t -> t)))))) val
+spawn (MkScope crew) c = op (sc (SpawnIn (\r use -> use a (MkSpawning crew c (\t -> t))))) val
 
 -- | The scope marked cancelled.  No thread of it is stopped: each looks
 -- | at the mark where it chooses (`cancelled`).
-cancel : {e : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s -> Co e Unit
+cancel : {e w : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s w -> Co e Unit
 cancel (MkScope w) = shared (Cancel w MkUnit)
 
 -- | Whether the scope is cancelled: by `cancel`, or as one of its
 -- | threads abandoned, or its body did.
-cancelled : {e : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s -> Co e Bool
+cancelled : {e w : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s w -> Co e Bool
 cancelled (MkScope w) = shared (Cancelled w (\b -> b))
 
 abandonedAs : {e : HFunctor} -> {a : Type} -> String -> Co e a
@@ -380,20 +477,40 @@ scopeEnded w (Right v) = do
     Nothing -> pure v
     Just why -> abandonedAs why
 
+started : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Crew -> Co e a -> Co e (Thread a)
+started crew c = op (th (Running (Spawn (\r use -> use a (MkSpawning crew c (\t -> t)))))) val
+
+spawnedBy : {e : HFunctor}
+          -> {x a : Type}
+          -> {{th : thread <: e}}
+          -> (hd : Handler e)
+          -> Spawning (Co e) x a
+          -> hd.M x
+spawnedBy hd (MkSpawning crew c k) = hd.bind (handle hd (started crew c)) (\t -> hd.ret (k t))
+
+spawning : {e : HFunctor}
+         -> {x : Type}
+         -> {{th : thread <: e}}
+         -> (hd : Handler e)
+         -> ScopedF e hd.M x
+         -> hd.M x
+spawning hd (SpawnIn sp) = sp (hd.M x) (\b p -> spawnedBy hd p)
+
 heldScope : {e : HFunctor}
           -> {r : Type}
           -> {{th : thread <: e}}
-          -> (Scope Unit -> Co e (r, Scope Unit))
+          -> (Scope Unit e -> Co (scoped e <+> e) (r, Scope Unit e))
           -> Co e r
 heldScope body = do
   w <- shared (NewCrew (\w -> w))
-  ended <- tried (bind (body (MkScope w)) (\p -> pure (fst p)))
+  ended <- tried (within (scoped e) e spawning (bind (body (MkScope w)) (\p -> pure (fst p))))
   scopeEnded w ended
 
 -- | A `with` of a scope: its name the scope, and the `with` comes to what
 -- | the body came to.
 instance instanceBinderScope : Binder Scoping
-instanceBinderScope = { Contents = \w s -> Scope s, Result = \r -> r }
+instanceBinderScope =
+  { Contents = \w s -> Scope s w, World = \w -> scoped w <+> w, Result = \r -> r }
 
 -- | A scope held by a `with`: made, the body run with it, and every
 -- | thread spawned in it waited for at the body's end.
@@ -402,7 +519,7 @@ instance instanceHolderScope : {e : HFunctor}
                              -> Holder
                                e
                                Scoping
-                               (\s -> Scope s)
-                               (\w -> w)
+                               (\s -> Scope s e)
+                               (\w -> scoped w <+> w)
                                (\r -> r)
 instanceHolderScope = { held = \c written body -> heldScope (\sc -> body (s := Unit) sc) }
