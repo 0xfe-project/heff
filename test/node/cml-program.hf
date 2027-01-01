@@ -1,0 +1,364 @@
+module test.node.cml-program
+
+import cml as CML
+import co
+import exception
+import std.duration as Duration
+import string as String
+import std.thread as Thread
+
+ponger : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Chan Int -> CML.Chan Int -> Co e Unit
+ponger a b = do
+  x <- CML.recv a
+  CML.send b (x + 1)
+  ponger a b
+
+pinged : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+pinged = do
+  a <- CML.newChan
+  b <- CML.newChan
+  CML.spawn (ponger a b)
+  CML.send a 0
+  CML.recv b
+
+senders : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Chan Int -> Int -> Co e Unit
+senders ch 0 = pure ()
+senders ch k = do
+  CML.spawn (CML.send ch k)
+  senders ch (k - 1)
+
+received : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Chan Int -> Int -> Co e (List Int)
+received ch 0 = pure []
+received ch k = do
+  v <- CML.recv ch
+  vs <- received ch (k - 1)
+  pure (v :: vs)
+
+summed : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+summed = do
+  ch <- CML.newChan
+  senders ch 100
+  xs <- received ch 100
+  pure (List.sum xs)
+
+said : {e : HFunctor} -> String -> Int -> Co e String
+said from v = pure (from ^ " " ^ show v)
+
+nackTold : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Nack -> CML.IVar Bool -> Co e Unit
+nackTold nack seen = do
+  CML.sync (CML.nackEvent nack)
+  CML.putIVar seen True
+
+watched : {e w : HFunctor}
+        -> {{cm : CML.cml w <: e}}
+        -> CML.IVar Bool
+        -> CML.Event e String
+        -> CML.Event e String
+watched seen ev =
+  CML.withNack (\nack -> do
+    CML.spawn (nackTold nack seen)
+    pure ev)
+
+chosen : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e (String, Bool)
+chosen = do
+  a <- CML.newChan
+  b <- CML.newChan
+  seen <- CML.newIVar
+  CML.spawn (CML.send a 1)
+  x <-
+    CML.select
+      [ CML.wrap (CML.recvEvent a) (said "a")
+      , watched seen (CML.wrap (CML.recvEvent b) (said "b"))
+      ]
+  told <- CML.readIVar seen
+  pure (x, told)
+
+nested : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e (String, Bool)
+nested = do
+  a <- CML.newChan
+  b <- CML.newChan
+  c <- CML.newChan
+  seen <- CML.newIVar
+  CML.spawn (CML.send b 2)
+  x <-
+    CML.select
+      [ CML.wrap (CML.recvEvent c) (said "c")
+      , CML.choose
+        [ watched seen (CML.wrap (CML.recvEvent a) (said "a"))
+        , CML.wrap (CML.recvEvent b) (said "b")
+        ]
+      ]
+  told <- CML.readIVar seen
+  pure (x, told)
+
+counted : {e w : HFunctor}
+        -> {{cm : CML.cml w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Atomic Int
+        -> CML.Event e Unit
+counted runs = CML.guard do
+  _ <- Thread.fetchAdd runs 1
+  pure (CML.always MkUnit)
+
+guarded : {e w : HFunctor}
+        -> {{cm : CML.cml w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Co e (List Int)
+guarded = do
+  runs <- Thread.newAtomic 0
+  let ev : CML.Event e Unit = CML.choose [counted runs, CML.never]
+  before <- Thread.get runs
+  CML.sync ev
+  after <- Thread.get runs
+  CML.sync ev
+  twice <- Thread.get runs
+  pure [before, after, twice]
+
+data Odd = MkOdd Int
+
+wrapped : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e (Either Odd Int)
+wrapped = do
+  a <- CML.newChan
+  told <- CML.newChan
+  CML.spawn (CML.send a 20)
+  Either.run Odd do
+    CML.select
+        [ CML.wrap (CML.recvEvent a) (\v -> do
+            CML.spawn (CML.send told (v + 1))
+            w <- CML.recv told
+            if w % 2 == 1 then throw (MkOdd w) else pure w)
+        , CML.never
+        ]
+
+reader : {e w : HFunctor}
+       -> {{cm : CML.cml w <: e}}
+       -> CML.IVar Int
+       -> CML.Chan Int
+       -> Int
+       -> Co e Unit
+reader iv out k = do
+  v <- CML.readIVar iv
+  CML.send out (v * k)
+
+shared : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e (List Int)
+shared = do
+  iv <- CML.newIVar
+  out <- CML.newChan
+  for k in ([1, 2, 3] : List Int) do
+    CML.spawn (reader iv out k)
+  CML.putIVar iv 7
+  xs <- received out 3
+  pure (List.sort xs)
+
+firstChosen : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Int -> Co e Int
+firstChosen 0 = pure 0
+firstChosen k = do
+  x <- CML.select [CML.always 1, CML.always 0]
+  rest <- firstChosen (k - 1)
+  pure (x + rest)
+
+bothChosen : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Bool
+bothChosen = do
+  n <- firstChosen 64
+  pure (0 < n && n < 64)
+
+goneOn : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.IVar Unit -> Int -> Co e Bool
+goneOn stop 0 = pure False
+goneOn stop k = do
+  stopped <-
+    CML.select
+      [CML.wrap (CML.readEvent stop) (\u -> pure (True : Bool)), CML.always False]
+  if stopped then pure True else goneOn stop (k - 1)
+
+toldThenGoneOn : {e w : HFunctor}
+               -> {{cm : CML.cml w <: e}}
+               -> CML.IVar Unit
+               -> CML.Chan Unit
+               -> CML.Chan Bool
+               -> Co e Unit
+toldThenGoneOn stop told answer = do
+  CML.spawn (CML.send told MkUnit)
+  stopped <- goneOn stop 100000
+  CML.send answer stopped
+
+fueled : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Bool
+fueled = do
+  stop <- CML.newIVar
+  told <- CML.newChan
+  answer <- CML.newChan
+  CML.spawn (toldThenGoneOn stop told answer)
+  CML.recv told
+  CML.putIVar stop MkUnit
+  CML.recv answer
+
+late : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e (List String)
+late = do
+  nobody <- CML.newChan
+  slow <-
+    CML.select
+      [ CML.wrap (CML.recvEvent nobody) (said "got")
+      , CML.wrap (CML.after (Duration.milliseconds 20)) (\u -> pure "20 ms")
+      , CML.wrap (CML.after (Duration.milliseconds 5000)) (\u -> pure "5 s")
+      ]
+  CML.spawn (CML.send nobody 4)
+  quick <-
+    CML.select
+      [ CML.wrap (CML.recvEvent nobody) (said "got")
+      , CML.wrap (CML.after (Duration.milliseconds 5000)) (\u -> pure "5 s")
+      ]
+  pure [slow, quick]
+
+swapped : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Chan Int -> Int -> Int -> Co e Int
+swapped ch 0 total = pure total
+swapped ch k total = do
+  got <-
+    CML.select
+      [ CML.wrap (CML.sendEvent ch 1) (\u -> pure 0)
+      , CML.wrap (CML.recvEvent ch) (\v -> pure v)
+      ]
+  swapped ch (k - 1) (total + got)
+
+swapping : {e w : HFunctor}
+         -> {{cm : CML.cml w <: e}}
+         -> CML.Chan Int
+         -> CML.Chan Int
+         -> Int
+         -> Co e Unit
+swapping ch out k = do
+  total <- swapped ch k 0
+  CML.send out total
+
+leftAlone : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e String
+leftAlone = do
+  ch <- CML.newChan
+  CML.select
+      [ CML.wrap (CML.sendEvent ch 1) (\u -> pure "sent to itself")
+      , CML.wrap (CML.recvEvent ch) (said "took from itself")
+      , CML.wrap (CML.after (Duration.milliseconds 5)) (\u -> pure "alone")
+      ]
+
+swaps : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+swaps = do
+  ch <- CML.newChan
+  out <- CML.newChan
+  for i in List.range 1 2 do
+    CML.spawn (swapping ch out 2000)
+  xs <- received out 2
+  pure (List.sum xs)
+
+blocked : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+blocked = do
+  a <- CML.newChan
+  b <- CML.newChan
+  CML.spawn (CML.send a 1)
+  CML.recv b
+
+sentAndLeft : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+sentAndLeft = do
+  a <- CML.newChan
+  b <- CML.newChan
+  CML.spawn (CML.send a 0)
+  CML.spawn (CML.send b 3)
+  CML.recv b
+
+twice : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Unit
+twice = do
+  iv <- CML.newIVar
+  CML.putIVar iv 1
+  CML.putIVar iv 2
+
+childFails : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+childFails = do
+  done <- CML.newChan
+  CML.spawn twice
+  CML.spawn (CML.send done 5)
+  CML.recv done
+
+answer : Maybe Int -> String
+answer (Just n) = "Just " ^ show n
+answer Nothing = "Nothing"
+
+posted : {e w : HFunctor}
+       -> {{cm : CML.cml w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Co e (List Int)
+posted = do
+  ch <- CML.newChan
+  _ <- Thread.tried (CML.post ch 1)
+  CML.post ch 2
+  received ch 2
+
+heldWait : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> {{th : Thread.thread <: e}} -> Co e String
+heldWait = do
+  ch <- CML.newChan
+  r <- Thread.tried (CML.recv ch)
+  pure (Either.fold (\why -> why) show (r : Either String Int))
+
+yesNo : Bool -> String
+yesNo b = if b then "yes" else "no"
+
+ends : Either String (Maybe Int) -> String
+ends (Left why) = why
+ends (Right r) = answer r
+
+oddOr : Either Odd Int -> String
+oddOr (Left (MkOdd n)) = "thrown " ^ show n
+oddOr (Right n) = show n
+
+within : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Maybe (List String))
+within = do
+  with _ := CML.threads do
+    p <- pinged
+    s <- summed
+    c <- chosen
+    n <- nested
+    g <- guarded
+    wr <- wrapped
+    xs <- shared
+    both <- bothChosen
+    f <- fueled
+    ls <- late
+    sw <- swaps
+    al <- leftAlone
+    held <- heldWait
+    ps <- posted
+    pure
+        [ "pinged: " ^ show p
+        , "summed from 100 senders: " ^ show s
+        , "chosen: " ^ fst c ^ ", b told: " ^ yesNo (snd c)
+        , "nested: " ^ fst n ^ ", a told: " ^ yesNo (snd n)
+        , "guard ran: " ^ String.join " " (List.map show g)
+        , "wrapped: " ^ oddOr wr
+        , "ivar read by 3: " ^ String.join " " (List.map show xs)
+        , "two always: " ^ (if both then "both chosen" else "one alone")
+        , "going on, the one readied ran meanwhile: " ^ yesNo f
+        , "in time: " ^ String.join ", " ls
+        , "4000 swaps of two choices: " ^ show sw
+        , "a choice and itself: " ^ al
+        , "a wait another effect holds: " ^ held
+        , "posted: " ^ String.join " " (List.map show ps)
+        ]
+
+lines : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (List String)
+lines = do
+  first <- within
+  waiting <-
+    with _ := CML.threads do
+      blocked
+  scope <-
+    with _ := CML.threads do
+      sentAndLeft
+  listened <-
+    with _ := CML.listening do
+      sentAndLeft
+  failed <- Thread.tried do
+    with _ := CML.threads do
+      childFails
+  pure
+      (List.append
+         (maybe ["every thread waiting"] (\ls -> ls) first)
+         [ "all waiting: " ^ answer waiting
+         , "a scope of threads: " ^ answer scope
+         , "the same, listening: " ^ show listened
+         , "a thread failed: " ^ ends failed
+         ])

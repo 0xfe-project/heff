@@ -3,7 +3,7 @@
 -- place by the primitive the provider would call (`BocWhen`, `BocNew`,
 -- `BocTaken`, `BocGiven`), what comes after it given the answer at once:
 -- the provider too answers these at once and calls what comes after once,
--- last.  Not under fuel, where every operation is a tick.
+-- last.  std.thread's cells and mutexes the same.  Not under fuel, where every operation is a tick.
 
 module heff.compile.direct
 
@@ -59,10 +59,61 @@ directBoc known u (ETag t fs _) k =
   else Nothing
 directBoc known u p k = Nothing
 
+sameAs : List String -> IR.Expr -> Bool
+sameAs us (EVar v) = List.elem v us
+sameAs us (ELet v a b) = sameAs us a && sameAs (v :: us) b
+sameAs us e = False
+
+handedTo : List String -> IR.Expr -> Maybe IR.Expr
+handedTo us (EApp (EVar k) [a]) =
+  if sameAs us a && not (List.elem k us) then Just (EVar k) else Nothing
+handedTo us (ELet v a b) = if sameAs us a then handedTo (v :: us) b else Nothing
+handedTo us e = Nothing
+
+-- | `\u -> k u` is `k`: a computation going on by performing another
+-- | leaves nothing behind
+handedOn : String -> IR.Expr -> IR.Expr
+handedOn u e = fromMaybe (ELam [u] e) (handedTo [u] e)
+
+directSharing : Known -> String -> String -> List IR.Expr -> IR.Expr -> Maybe IR.Expr
+directSharing known u "NewAtomic" [s] k = case heldBy known "MkMaking" s of
+  Just [v, g] -> Just (applied k (applied g (EPrimCall ThreadCell [v])))
+  _ -> Nothing
+directSharing known u "GetAtomic" [s] k = case heldBy known "MkReading" s of
+  Just [at, g] -> Just (applied k (applied g (EPrimCall ThreadGet [at])))
+  _ -> Nothing
+directSharing known u "SetAtomic" [s] k = case heldBy known "MkWriting" s of
+  Just [at, v, x] -> Just (ELet u (EPrimCall ThreadSet [at, v]) (applied k x))
+  _ -> Nothing
+directSharing known u "CasAtomic" [s] k = case heldBy known "MkComparing" s of
+  Just [at, seen, v, g] -> Just (applied k (applied g (EPrimCall ThreadCas [at, seen, v])))
+  _ -> Nothing
+directSharing known u "FetchAdd" [at, n, g] k =
+  Just (applied k (applied g (EPrimCall ThreadAdd [at, n])))
+directSharing known u "Lock" [mu, x] k = Just (ELet u (EPrimCall ThreadLock [mu]) (applied k x))
+directSharing known u "Unlock" [mu, x] k = Just (ELet u (EPrimCall ThreadUnlock [mu]) (applied k x))
+directSharing known u "Signal" [cd, x] k = Just (ELet u (EPrimCall ThreadSignal [cd]) (applied k x))
+directSharing known u "Perform" [s] k = case heldBy known "MkPerforming" s of
+  Just [w, i, g] -> Just (EApp w [i, handedOn u (applied k (applied g (EVar u)))])
+  _ -> Nothing
+directSharing known u t fs k = Nothing
+
+directThread : Known -> String -> IR.Expr -> IR.Expr -> Maybe IR.Expr
+directThread known u (ETag "Sharing" [q] _) k = case valueOf known q of
+  ETag t fs _ -> directSharing known u t fs k
+  _ -> Nothing
+directThread known u (ETag "Running" [q] _) k = case valueOf known q of
+  ETag "Prepare" [s] _ -> case heldBy known "MkPreparing" s of
+    Just [f, g] -> Just (applied k (applied g (EPrimCall ThreadPrepare [f])))
+    _ -> Nothing
+  _ -> Nothing
+directThread known u p k = Nothing
+
 -- the name drawn by `IR.fresh`, so renaming a definition afresh renames it
 directAt : Known -> String -> IR.Expr -> IR.Expr -> Int -> Maybe IR.Expr
 directAt known m p k n =
   if m == "boc" then directBoc known (fst (IR.fresh "direct#u" n)) p k
+  else if m == "std.thread" then directThread known (fst (IR.fresh "direct#u" n)) p k
   else Nothing
 
 mutual

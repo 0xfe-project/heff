@@ -286,7 +286,15 @@ static pthread_mutex_t *th_mutex(void) {
 
 static pthread_cond_t *th_condition(void) {
   pthread_cond_t *c = heff_alloc(sizeof(pthread_cond_t));
+#if defined(__APPLE__) || defined(_WIN32)
   pthread_cond_init(c, NULL);
+#else
+  pthread_condattr_t at;
+  pthread_condattr_init(&at);
+  pthread_condattr_setclock(&at, CLOCK_MONOTONIC);
+  pthread_cond_init(c, &at);
+  pthread_condattr_destroy(&at);
+#endif
   return c;
 }
 static void th_mutex_let_go(void *x) {
@@ -329,7 +337,91 @@ static void th_wait(pthread_cond_t *c, pthread_mutex_t *m) {
   if (pthread_cond_wait(c, m) != 0) heff_fail("std.thread: a wait on a mutex the thread does not hold");
 }
 
+static struct timespec th_timespec(int64_t ns) {
+  struct timespec t = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+  return t;
+}
+
+static int64_t th_clock(clockid_t clock) {
+  struct timespec t;
+  clock_gettime(clock, &t);
+  return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+#define TH_LONGEST_WAIT ((int64_t)1000000000 * 3600 * 24 * 365)
+
+static void th_wait_for(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) {
+  if (ns < 0) ns = 0;
+  if (ns > TH_LONGEST_WAIT) ns = TH_LONGEST_WAIT;
+#if defined(__APPLE__)
+  struct timespec t = th_timespec(ns);
+  int r = pthread_cond_timedwait_relative_np(c, m, &t);
+#else
+#if defined(_WIN32)
+  struct timespec t = th_timespec(th_clock(CLOCK_REALTIME) + ns);
+#else
+  struct timespec t = th_timespec(th_clock(CLOCK_MONOTONIC) + ns);
+#endif
+  int r = pthread_cond_timedwait(c, m, &t);
+#endif
+  if (r != 0 && r != ETIMEDOUT) heff_fail("std.thread: a wait on a mutex the thread does not hold");
+}
+
 #define TH_ATOMIC(v) ((ThAtomic *)heff_foreign_ptr(v))
+
+V heff_threadCell(V v) { return heff_foreign(th_atomic(v), th_atomic_let_go); }
+
+V heff_threadGet(V at) {
+  V v = th_get(TH_ATOMIC(at));
+  heff_drop(at);
+  return v;
+}
+
+V heff_threadSet(V at, V v) {
+  th_set(TH_ATOMIC(at), v);
+  heff_drop(at);
+  return NTAG(TAG_MkUnit);
+}
+
+V heff_threadCas(V at, V seen, V v) {
+  int ok = th_cas(TH_ATOMIC(at), seen, v);
+  heff_drop(at);
+  return heff_bool(ok);
+}
+
+V heff_threadAdd(V at, V n) {
+  V was = th_fetch_add(TH_ATOMIC(at), n);
+  heff_drop(at);
+  return was;
+}
+
+V heff_threadLock(V mu) {
+  th_lock(TH_MUTEX(mu));
+  heff_drop(mu);
+  return NTAG(TAG_MkUnit);
+}
+
+V heff_threadUnlock(V mu) {
+  th_unlock(TH_MUTEX(mu));
+  heff_drop(mu);
+  return NTAG(TAG_MkUnit);
+}
+
+V heff_threadSignal(V cd) {
+  pthread_cond_signal(TH_CONDITION(cd));
+  heff_drop(cd);
+  return NTAG(TAG_MkUnit);
+}
+
+V heff_threadPrepare(V f) { return heff_carried_fn(f); }
+
+static V th_performed(V self, V *a) {
+  V *e = heff_env(self);
+  V g = heff_dup(e[0]), k = heff_dup(e[1]);
+  heff_drop(self);
+  V x = heff_answer(g, a[0]);
+  return heff_tail(k, 1, &x);
+}
 
 static V heff_provider_thread(V p, V k) {
   V x;
@@ -351,6 +443,21 @@ static V heff_provider_thread(V p, V k) {
     heff_drop(o);
     x = heff_answer(g, th_tried(body));
     break;
+  }
+  case TAG_Prepare: {
+    V o = th_open_field(p);
+    V f = heff_dup(heff_field(o, 0)), g = heff_dup(heff_field(o, 1));
+    heff_drop(o);
+    x = heff_answer(g, heff_threadPrepare(f));
+    break;
+  }
+  case TAG_Perform: {
+    V o = th_open_field(p);
+    V f = heff_dup(heff_field(o, 0)), i = heff_tget_v(o, 1);
+    V e[2] = { heff_dup(heff_field(o, 2)), k };
+    heff_drop(o);
+    V then = heff_clo(th_performed, 1, 2, e);
+    return heff_tail(heff_answer(f, i), 1, &then);
   }
   case TAG_Join: {
     V o = th_open_field(p);
@@ -468,6 +575,20 @@ static V heff_provider_thread(V p, V k) {
     th_wait(TH_CONDITION(heff_field(p, 0)), TH_MUTEX(heff_field(p, 1)));
     x = heff_dup(heff_field(p, 2));
     heff_drop(p);
+    break;
+  }
+  case TAG_WaitFor: {
+    V ns = heff_field(p, 2);
+    int64_t most = IS_INT(ns) ? INT_OF(ns) : TH_LONGEST_WAIT;
+    th_wait_for(TH_CONDITION(heff_field(p, 0)), TH_MUTEX(heff_field(p, 1)), most);
+    x = heff_dup(heff_field(p, 3));
+    heff_drop(p);
+    break;
+  }
+  case TAG_Elapsed: {
+    V g = heff_dup(heff_field(p, 0));
+    heff_drop(p);
+    x = heff_answer(g, heff_int(th_clock(CLOCK_MONOTONIC)));
     break;
   }
   default:
