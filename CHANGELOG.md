@@ -7,6 +7,7 @@
 - The C files of a program need no header of the system's but its `main`'s, and each takes a little less time to compile, most of all for Windows.
 - A `build.hf` at a project's root is a program (std.build) that describes steps, programs and commands, so that `heff build` also builds what is not written in heff; `heff build NAME` builds one part and what it needs, or runs a command (#212).
 - Two functions that call each other last, one of them given a record, no longer read past the end of a value in C (#216).
+- `cpu = "baseline"` in a `build.hf` builds a program that runs on other machines; `heff build` and `heff install` compile for this machine's CPU otherwise, as before (#213).
 
 ## 0.9.3
 

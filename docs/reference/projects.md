@@ -109,6 +109,7 @@ defining `build`, of type `Build`:
 | `fuel`        | `True` to build it with fuel: every loop ticked, so that std.fuel's `limited` stops a loop with no operation in it, at a cost to every loop (see [Fuel](304ecefd-795a-4e09-8930-62ef3b79db3e#fuel)); default `False` |
 | `includeDirs` | directories where the C compiler also looks for headers, from the project's root when relative; default `[]`                                                                                                         |
 | `libDirs`     | directories where the C compiler also looks for libraries, from the project's root when relative; default `[]`                                                                                                       |
+| `cpu`         | the CPU its C is compiled for, by zig's name for it: `"native"`, this machine's, or `"baseline"`, any of its kind; default `"native"`                                                                                |
 
 `includeDirs` and `libDirs` matter only where a module the program
 imports links a library that pkg-config does not know (see
@@ -116,6 +117,10 @@ imports links a library that pkg-config does not know (see
 
 `heff build` builds every program into `.heff/bin/`. `heff install`
 builds them to run fastest, into `~/.heff/bin/`, with what they ship.
+
+Both compile for the CPU of the machine they run on, so a program may
+stop with an illegal instruction on an older one. For a program that
+others will run, write `cpu = "baseline"`.
 
 A project can have programs of both backends, such as a server through
 `C` and a page it serves, sharing an effect from `src/`: see
