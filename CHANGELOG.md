@@ -13,6 +13,7 @@
 ### Library
 
 - std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
+- cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
 
 ## 0.9.3
 

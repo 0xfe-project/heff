@@ -3,8 +3,8 @@ uuid: 16f9e551-7cb7-478b-8d75-1f6ad4a7e8f4
 title: Concurrency
 ---
 
-heff's concurrency is a few libraries over one effect of the runtime's,
-boc. Which to reach for:
+heff's concurrency is libraries over the runtime's two effects, boc and
+std.thread, the threads of the system. Which to reach for:
 
 | What the program wants                                              | What it uses                                                            |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------- |
@@ -19,11 +19,12 @@ boc. Which to reach for:
 | values made one at a time, as they are asked for                    | stream: `Stream.yield`, `Stream.source`                                 |
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
+| threads that hand values to each other, and wait for one of several | cml: `CML.spawn`, `CML.send`, `CML.select [...]`                        |
+| threads of the system, to write a scheduler on                      | std.thread                                                              |
 | a handler of its own for "these two in parallel"                    | parallel                                                                |
 | an HTTP server                                                      | std.http.server's `served`, its requests routed by std.http.router   |
 
-boc is the runtime's: the others are libraries, and a program picks what
-it needs.
+A program picks what it needs.
 
 ## boc
 
@@ -93,6 +94,44 @@ import std.io
 main : Co (BOC.boc <+> stdio) Unit
 main = BOC.parMap (\n -> n * n) (List.range 1 10) (\squares -> print (debug squares))
 ```
+
+## Threads that meet
+
+In cml a thread waits for another: a `send` for the thread that takes
+the value, a `recv` for one that sends. Its threads are the library's,
+run by as many of the system's as the machine has cores.
+
+```haskell
+import cml as CML
+import co
+import std.duration as Duration
+import std.io
+import std.thread as Thread
+
+squares : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> CML.Chan Int -> CML.Chan Int -> Co e Unit
+squares asked answers = do
+  n <- CML.recv asked
+  CML.send answers (n * n)
+  squares asked answers
+
+main : Co (Thread.thread <+> stdio) Unit
+main = do
+  r <-
+    with _ := CML.threads do
+      asked <- CML.newChan
+      answers <- CML.newChan
+      CML.spawn (squares asked answers)
+      CML.send asked 12
+      CML.select
+        [ CML.wrap (CML.recvEvent answers) (\n -> pure ("squared: " ^ show n))
+        , CML.wrap (CML.after (Duration.seconds 1)) (\u -> pure "too late")
+        ]
+  print (debug r)
+```
+
+`select` waits for the first of several events; a choice may be put in
+another, or wait to send as well as to receive. The `with` comes to
+`Nothing` where every thread waits for another.
 
 ## Custodians
 

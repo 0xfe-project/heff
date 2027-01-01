@@ -11,7 +11,7 @@
 //                                      slept, clocked, gathered, painted,
 //                                      texts, names, greet, two
 //                                      (counter's and clock's), vecadd,
-//                                      pixels, cowns, threads, fuel, fuel-async
+//                                      pixels, cowns, threads, cml, fuel, fuel-async
 //   node test/page.mjs notes URL       the notes' page, of its server at
 //                                      URL; it says `lose the server`
 //                                      and waits for a line before the
@@ -178,6 +178,13 @@ const apps = {
   fuel: () => apps.cowns(),
   "fuel-async": () => apps.cowns(),
   threads: () => apps.cowns(),
+  cml: async () => {
+    const page = loaded(files[0], withOut, { performance, setTimeout, clearTimeout });
+    if (!page) return;
+    const out = page.children[0];
+    await until("cml", () => out.text !== "");
+    said("out", out.text);
+  },
   slept: () => {
     const page = loaded(files[0], withOut);
     if (!page) return;

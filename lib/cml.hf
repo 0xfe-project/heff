@@ -1,0 +1,1638 @@
+-- Concurrent ML (Reppy): threads that meet at channels, and events,
+-- what a thread can wait for, chosen among before one of them happens.
+-- Its threads run on those of the system (std.thread), as many as the
+-- machine has cores.  Import it by a name, `import cml as CML`.
+--
+-- ```haskell
+-- import cml as CML
+-- import co
+-- import std.duration as Duration
+-- import std.io
+-- import std.thread as Thread
+--
+-- -- | what comes on `a`, one more, sent on `b`, for ever
+-- ponger : {e w : HFunctor}
+--        -> {{cm : CML.cml w <: e}}
+--        -> CML.Chan Int
+--        -> CML.Chan Int
+--        -> Co e Unit
+-- ponger a b = do
+--   x <- CML.recv a
+--   CML.send b (x + 1)
+--   ponger a b
+--
+-- -- | the answer, or -1 where none comes within a second
+-- pinged : {e w : HFunctor} -> {{cm : CML.cml w <: e}} -> Co e Int
+-- pinged = do
+--   a <- CML.newChan
+--   b <- CML.newChan
+--   CML.spawn (ponger a b)
+--   CML.send a 0
+--   CML.select
+--     [ CML.recvEvent b
+--     , CML.wrap (CML.after (Duration.seconds 1)) (\u -> pure (0 - 1))
+--     ]
+--
+-- -- | Just (1)
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = do
+--   r <-
+--     with _ := CML.threads do
+--       pinged
+--   print (debug r)
+-- ```
+--
+-- Operation | What it does
+-- --- | ---
+-- `with _ := threads do ss` | `ss` and the threads spawned in it run; `Just` what `ss` came to, or `Nothing` where every thread waits for another
+-- `with _ := listening do ss` | the same where more may come from outside: all waiting is no end, and the `with` comes to what `ss` came to
+-- `scheduled c` | as `threads`, of a computation `c`
+-- `spawn c` | `c` is a thread of its own; this one goes on
+-- `yield` | the other threads' turns, then this one's again
+-- `newChan` | a channel
+-- `send ch v` / `recv ch` | `v` given to a thread that takes it, each waiting for the other
+-- `post ch v` | `v` left on the channel for the thread that takes it; never waits
+-- `newIVar` | a variable written once
+-- `putIVar iv v` / `readIVar iv` | it holds `v`; ... what it holds, once it does
+-- `sync ev` | the event waited for: what it gives
+-- `select evs` | `sync (choose evs)`
+--
+-- Event | When it is ready, and what it gives
+-- --- | ---
+-- `sendEvent ch v` / `recvEvent ch` | as `send`, as `recv`
+-- `readEvent iv` | as `readIVar`
+-- `after d` | `d` after it is waited for
+-- `always v` / `never` | at once, `v`; ... never
+-- `choose evs` | as the first of them that is; of several ready, any
+-- `wrap ev f` | as `ev`; then `f` of what it gave is run
+-- `guard c` | as the event `c` comes to, `c` run each time it is waited for
+-- `withNack f` | as the event `f nack` comes to, `nack` told where another is chosen
+-- `nackEvent nack` | once `nack` is told
+--
+-- An event is a value: waiting for it is `sync`'s, and may be done again.
+-- Of a choice exactly one event happens, and what its `wrap`s say is run
+-- after that, by the thread that waited, with the handlers around its
+-- `sync`: it may throw, change a state, or wait for more.  So a request
+-- and its answer are one event, which goes into a `choose` as any other.
+--
+-- A thread spawned is a computation of the world around the `with`, and
+-- cml's: none of the handlers between the two is around it, so it opens
+-- what it needs itself.  Once the block is done the run is over, the
+-- threads still waiting dropped; the `with` ends when those running have
+-- come to where they next wait.  A thread that abandons does not stop
+-- the others: the `with` abandons at the end, as the first to do so did.
+-- Where the block itself abandons, the run is over.
+--
+-- A thread waiting for another holds no thread of the system.  One that
+-- waits on the world (a read, a sleep) does, until it is done: for a
+-- time limit it is `after` that costs nothing.
+--
+-- A computation that an operation of another effect holds
+-- (`Thread.tried c`, a page's `on`) cannot wait for a thread of cml's:
+-- it abandons where it would.  It can `post`, so a callback hands over
+-- what it was given, in a `listening` block, whose threads may all be
+-- waiting for that.
+
+module cml
+  ( cml
+  , Chan
+  , IVar
+  , Event
+  , Nack
+  , spawn
+  , yield
+  , newChan
+  , send
+  , recv
+  , post
+  , newIVar
+  , putIVar
+  , readIVar
+  , sync
+  , select
+  , choose
+  , sendEvent
+  , recvEvent
+  , readEvent
+  , always
+  , never
+  , after
+  , wrap
+  , guard
+  , withNack
+  , nackEvent
+  , Threads
+  , threads
+  , Listening
+  , listening
+  , scheduled
+  , instanceBinderThreads
+  , instanceHolderThreads
+  , instanceBinderListening
+  , instanceHolderListening
+  )
+
+import co
+import std.duration as Duration
+import std.ordmap as OrdMap
+import std.thread as Thread
+
+-- Who waits
+--------------------------------------------------------------------------------
+
+data Line a = MkLine (List a) (List a) Int Int
+
+data Phase = Waiting | Claimed | Done
+
+data Offer = Lone | Among Int (Thread.Atomic Phase)
+
+type Shared turn iv =
+  { mutex : Thread.Mutex
+  , awake : Thread.Condition
+  , ready : Thread.Atomic (Line turn)
+  , idle : Thread.Atomic Int
+  , called : Thread.Atomic Bool
+  , over : Thread.Atomic Bool
+  , drawn : Thread.Atomic Int
+  , alarms : Thread.Atomic (OrdMap.OrdMap Int (List iv))
+  , watched : Thread.Atomic Bool
+  , slots : List (Thread.Atomic (Maybe turn))
+  , listens : Bool
+  }
+
+data Here
+  = Apart (Shared (Thread.Work (Here, Int)) (Thread.Work Here))
+  | Worker (Shared (Thread.Work (Here, Int)) (Thread.Work Here)) (Thread.Atomic
+                                                                    (Maybe
+                                                                       (Thread.Work
+                                                                          ( Here
+                                                                          , Int
+                                                                          )))) (Thread.Atomic Bool)
+
+type Turn = Thread.Work (Here, Int)
+
+type Alarm = Thread.Work Here
+
+type Pool = Shared Turn Alarm
+
+type Go (n : Type -> Type) = Here -> Int -> n Unit
+
+data Party gives takes = MkParty Offer gives (Thread.Work (takes, Here))
+
+data Meeting a = MkMeeting (Line (Party a Unit)) (Line (Party Unit a))
+
+-- | A channel of `a`s: a sender and a receiver each wait for the other.
+data Chan a = MkChan (Thread.Atomic (Meeting a))
+
+data Holding a = Written a | Awaited (Line (Party Unit a))
+
+-- | A variable written once; each reader waits until it is.
+data IVar a = MkIVar (Thread.Atomic (Holding a))
+
+shortest : Int
+shortest = 16
+
+emptyLine : {a : Type} -> Line a
+emptyLine = MkLine [] [] 0 shortest
+
+unconsed : {a : Type} -> Line a -> Maybe (a, Line a)
+unconsed (MkLine (x :: front) back n limit) = Just (x, MkLine front back (n - 1) limit)
+unconsed (MkLine [] [] n limit) = Nothing
+unconsed (MkLine [] back n limit) = case List.reverse back of
+  x :: front -> Just (x, MkLine front [] (n - 1) limit)
+  [] -> Nothing
+
+consed : {a : Type} -> a -> Line a -> Line a
+consed x (MkLine front back n limit) = MkLine (x :: front) back (n + 1) limit
+
+snoced : {a : Type} -> Line a -> a -> Line a
+snoced (MkLine front back n limit) x = MkLine front (x :: back) (n + 1) limit
+
+isBlank : {a : Type} -> Line a -> Bool
+isBlank (MkLine front back n limit) = n == 0
+
+type Some (f : Type -> Type) = (r : Type) -> ((a : Type) -> f a -> r) -> r
+
+someThen : {f g : Type -> Type} -> ({a : Type} -> f a -> g a) -> Some f -> Some g
+someThen h s = \r use -> s r (\a v -> use a (h v))
+
+data Sending x a = MkSending (Chan a) a x
+
+data Receiving x a = MkReceiving (Chan a) (a -> x)
+
+data Opening x a = MkOpening (Chan a -> x)
+
+data Writing x a = MkWriting (IVar a) a x
+
+data Reading x a = MkReading (IVar a) (a -> x)
+
+data Making x a = MkMaking (IVar a -> x)
+
+data Arm x
+  = Sends (Some (Sending x))
+  | Receives (Some (Receiving x))
+  | Reads (Some (Reading x))
+  | Goes x
+
+sendingThen : {x y a : Type} -> (x -> y) -> Sending x a -> Sending y a
+sendingThen g (MkSending ch v x) = MkSending ch v (g x)
+
+receivingThen : {x y a : Type} -> (x -> y) -> Receiving x a -> Receiving y a
+receivingThen g (MkReceiving ch k) = MkReceiving ch (\v -> g (k v))
+
+openingThen : {x y a : Type} -> (x -> y) -> Opening x a -> Opening y a
+openingThen g (MkOpening k) = MkOpening (\ch -> g (k ch))
+
+writingThen : {x y a : Type} -> (x -> y) -> Writing x a -> Writing y a
+writingThen g (MkWriting iv v x) = MkWriting iv v (g x)
+
+readingThen : {x y a : Type} -> (x -> y) -> Reading x a -> Reading y a
+readingThen g (MkReading iv k) = MkReading iv (\v -> g (k v))
+
+makingThen : {x y a : Type} -> (x -> y) -> Making x a -> Making y a
+makingThen g (MkMaking k) = MkMaking (\iv -> g (k iv))
+
+armThen : {x y : Type} -> (x -> y) -> Arm x -> Arm y
+armThen g (Sends s) = Sends (someThen (sendingThen g) s)
+armThen g (Receives s) = Receives (someThen (receivingThen g) s)
+armThen g (Reads s) = Reads (someThen (readingThen g) s)
+armThen g (Goes x) = Goes (g x)
+
+data Host (w : HFunctor) = MkHost (Thread.thread <: w)
+
+data CmlF (w : HFunctor) (m : Type -> Type) x
+  = Hosted (Host w -> x)
+  | Spawn (Co w Turn) x
+  | Yield x
+  | Send (Some (Sending x))
+  | Post (Some (Sending x))
+  | Recv (Some (Receiving x))
+  | NewChan (Some (Opening x))
+  | NewIVar (Some (Making x))
+  | PutIVar (Some (Writing x))
+  | ReadIVar (Some (Reading x))
+  | Alarmed Int (IVar Unit) x
+  | Select (List (Arm x))
+
+taskThen : {w : HFunctor}
+         -> {m n : Type -> Type}
+         -> {x y : Type}
+         -> (x -> y)
+         -> CmlF w m x
+         -> CmlF w n y
+taskThen g (Hosted k) = Hosted (\th -> g (k th))
+taskThen g (Spawn c x) = Spawn c (g x)
+taskThen g (Yield x) = Yield (g x)
+taskThen g (Send s) = Send (someThen (sendingThen g) s)
+taskThen g (Post s) = Post (someThen (sendingThen g) s)
+taskThen g (Recv s) = Recv (someThen (receivingThen g) s)
+taskThen g (NewChan s) = NewChan (someThen (openingThen g) s)
+taskThen g (NewIVar s) = NewIVar (someThen (makingThen g) s)
+taskThen g (PutIVar s) = PutIVar (someThen (writingThen g) s)
+taskThen g (ReadIVar s) = ReadIVar (someThen (readingThen g) s)
+taskThen g (Alarmed ns iv x) = Alarmed ns iv (g x)
+taskThen g (Select arms) = Select (List.map (armThen g) arms)
+
+-- | Threads that meet at channels and ivars, run in the world `w`.
+cml : HFunctor -> HFunctor
+cml w = { f = CmlF w, hfmap = \m g p -> taskThen g p, hmap = \m n nt p -> taskThen (\x -> x) p }
+
+-- The scheduler
+--------------------------------------------------------------------------------
+
+fuelEach : Int
+fuelEach = 256
+
+data Found = Turned Turn | Rung (List Alarm) | Retried | Stopped
+
+poolOf : Here -> Pool
+poolOf (Apart pool) = pool
+poolOf (Worker pool slot main) = pool
+
+nudged : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+nudged pool = do
+  n <- Thread.get pool.idle
+  already <- Thread.get pool.called
+  if n > 0 && not already
+  then do
+    Thread.set pool.called True
+    Thread.signal pool.awake
+  else pure ()
+
+queued : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Turn -> Co w Unit
+queued pool turn = do
+  Thread.lock pool.mutex
+  line <- Thread.get pool.ready
+  Thread.set pool.ready (snoced line turn)
+  nudged pool
+  Thread.unlock pool.mutex
+
+readied : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Turn -> Co w Unit
+readied (Apart pool) turn = queued pool turn
+readied (Worker pool slot main) turn = do
+  held <- Thread.get slot
+  case held of
+    Nothing -> Thread.set slot (Just turn)
+    Just other -> queued pool turn
+
+slotTaken : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Thread.Atomic (Maybe Turn)
+          -> Co w (Maybe Turn)
+slotTaken slot = do
+  held <- Thread.get slot
+  case held of
+    Nothing -> pure Nothing
+    Just turn -> do
+      ok <- Thread.cas slot held Nothing
+      pure (if ok then held else Nothing)
+
+spilled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+spilled (Apart pool) = pure ()
+spilled (Worker pool slot main) = do
+  held <- slotTaken slot
+  case held of
+    Nothing -> pure ()
+    Just turn -> queued pool turn
+
+stolen : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> List (Thread.Atomic (Maybe Turn))
+       -> Co w (Maybe Turn)
+stolen [] = pure Nothing
+stolen (slot :: slots) = do
+  held <- slotTaken slot
+  case held of
+    Nothing -> stolen slots
+    Just turn -> pure held
+
+ended : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+ended pool = do
+  Thread.lock pool.mutex
+  Thread.set pool.over True
+  Thread.broadcast pool.awake
+  Thread.unlock pool.mutex
+
+nanoseconds : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w Int
+nanoseconds = do
+  t <- Thread.elapsed
+  pure (Duration.totalNanoseconds t)
+
+untilRung : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w (Maybe Int)
+untilRung pool = do
+  alarms <- Thread.get pool.alarms
+  case OrdMap.findMin alarms of
+    Nothing -> pure Nothing
+    Just (at, rung) -> do
+      now <- nanoseconds
+      pure (Just (at - now))
+
+rungNow : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w (List Alarm)
+rungNow pool = do
+  left <- untilRung pool
+  case left of
+    Nothing -> pure []
+    Just ns ->
+      if ns > 0 then pure []
+      else do
+        alarms <- Thread.get pool.alarms
+        Thread.set pool.alarms (OrdMap.deleteMin alarms)
+        pure (maybe [] snd (OrdMap.findMin alarms))
+
+alarmed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Int -> Alarm -> Co w Unit
+alarmed pool ns alarm = do
+  now <- nanoseconds
+  let at = now + ns
+  Thread.lock pool.mutex
+  alarms <- Thread.get pool.alarms
+  Thread.set pool.alarms (OrdMap.update at [alarm] List.append alarms)
+  let first = maybe True (\p -> at < fst p) (OrdMap.findMin alarms)
+  watched <- Thread.get pool.watched
+  if first then if watched then Thread.broadcast pool.awake else nudged pool
+  else pure ()
+  Thread.unlock pool.mutex
+
+slept : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+slept pool = do
+  left <- untilRung pool
+  watched <- Thread.get pool.watched
+  case left of
+    Just ns ->
+      if watched then Thread.wait pool.awake pool.mutex
+      else do
+        Thread.set pool.watched True
+        Thread.waitFor pool.awake pool.mutex (Duration.nanoseconds ns)
+        Thread.set pool.watched False
+    Nothing -> Thread.wait pool.awake pool.mutex
+  Thread.set pool.called False
+
+idled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+idled pool = do
+  n <- Thread.fetchAdd pool.idle 1
+  alarms <- Thread.get pool.alarms
+  if n + 1 == List.length pool.slots && not pool.listens && OrdMap.null alarms
+  then do
+    Thread.set pool.over True
+    Thread.broadcast pool.awake
+  else slept pool
+  _ <- Thread.fetchAdd pool.idle (0 - 1)
+  pure ()
+
+lineTaken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Found
+lineTaken pool = do
+  line <- Thread.get pool.ready
+  case unconsed line of
+    Just (turn, rest) -> do
+      Thread.set pool.ready rest
+      if isBlank rest then pure () else nudged pool
+      pure (Turned turn)
+    Nothing -> do
+      held <- stolen pool.slots
+      case held of
+        Just turn -> pure (Turned turn)
+        Nothing -> do
+          idled pool
+          pure Retried
+
+waitedFor : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Found
+waitedFor pool = do
+  Thread.lock pool.mutex
+  stop <- Thread.get pool.over
+  found <-
+    if stop then pure Stopped
+    else do
+      rung <- rungNow pool
+      if List.null rung then lineTaken pool else pure (Rung rung)
+  Thread.unlock pool.mutex
+  pure found
+
+did : {w : HFunctor} -> {a b : Type} -> (hd : Handler w) -> Co w a -> (a -> hd.M b) -> hd.M b
+did hd c f = hd.bind (handle hd c) f
+
+performing : {w : HFunctor} -> {{th : Thread.thread <: w}} -> (hd : Handler w) -> Turn -> Go hd.M
+performing hd turn here fuel = handle hd (Thread.perform turn (here, fuel))
+
+kept : {w : HFunctor}
+     -> {i : Type}
+     -> {{th : Thread.thread <: w}}
+     -> (hd : Handler w)
+     -> (i -> hd.M Unit)
+     -> hd.M (Thread.Work i)
+kept hd f = hd.malg (th (Thread.preparing f))
+
+rang : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> List Alarm -> Co w Unit
+rang here [] = pure ()
+rang here (alarm :: alarms) = do
+  Thread.perform alarm here
+  rang here alarms
+
+sharedTaken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> (hd : Handler w) -> Here -> hd.M Unit
+sharedTaken hd here =
+  did hd (waitedFor (poolOf here)) (\found -> case found of
+    Turned turn -> performing hd turn here fuelEach
+    Rung alarms -> did hd (rang here alarms) (\u -> sharedTaken hd here)
+    Retried -> sharedTaken hd here
+    Stopped -> hd.ret MkUnit)
+
+next : {w : HFunctor} -> {{th : Thread.thread <: w}} -> (hd : Handler w) -> Go hd.M
+next hd (Apart pool) fuel = hd.ret MkUnit
+next hd (Worker pool slot main) fuel =
+  if fuel <= 0
+  then did hd (spilled (Worker pool slot main)) (\u -> sharedTaken hd (Worker pool slot main))
+  else did hd (slotTaken slot) (\held -> case held of
+    Just turn -> performing hd turn (Worker pool slot main) fuel
+    Nothing -> sharedTaken hd (Worker pool slot main))
+
+busy : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
+busy (Apart pool) = pure False
+busy (Worker pool slot main) = do
+  stop <- Thread.get pool.over
+  held <- Thread.get slot
+  line <- Thread.get pool.ready
+  left <- untilRung pool
+  pure
+      (stop
+       || maybe False (\turn -> True) held
+       || not (isBlank line)
+       || maybe False (\ns -> ns <= 0) left)
+
+marked : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Bool -> Here -> Bool -> Co w Unit
+marked mine (Apart pool) on = pure ()
+marked mine (Worker pool slot main) on = if mine then Thread.set main on else pure ()
+
+resumed : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> Go hd.M
+        -> Go hd.M
+resumed hd mine go here fuel =
+  if mine then did hd (marked mine here True) (\u -> go here fuel) else go here fuel
+
+goingOn : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> Go hd.M
+        -> Go hd.M
+goingOn hd mine go here fuel =
+  if fuel > 0 then go here (fuel - 1)
+  else did
+      hd
+      (busy here)
+      (\others ->
+         if others
+         then did
+             hd
+             (spilled here)
+             (\u ->
+                did
+                  hd
+                  (marked mine here False)
+                  (\u ->
+                     hd.bind
+                       (kept hd (\at -> resumed hd mine go (fst at) (snd at)))
+                       (\turn -> did hd (queued (poolOf here) turn) (\u -> sharedTaken hd here))))
+         else go here fuelEach)
+
+-- Meeting
+--------------------------------------------------------------------------------
+
+data Side a gives takes
+  = MkSide (Meeting a -> Line (Party gives takes)) (Meeting a -> Line (Party takes gives)) (Line
+                                                                                              (Party
+                                                                                                 gives
+                                                                                                 takes)
+                                                                                            -> Line
+                                                                                              (Party
+                                                                                                 takes
+                                                                                                 gives)
+                                                                                            -> Meeting
+                                                                                              a)
+
+sendSide : {a : Type} -> Side a a Unit
+sendSide =
+  MkSide
+    (\m -> case m of
+     MkMeeting ss rs -> ss)
+    (\m -> case m of
+     MkMeeting ss rs -> rs)
+    (\ours theirs -> MkMeeting ours theirs)
+
+recvSide : {a : Type} -> Side a Unit a
+recvSide =
+  MkSide
+    (\m -> case m of
+     MkMeeting ss rs -> rs)
+    (\m -> case m of
+     MkMeeting ss rs -> ss)
+    (\ours theirs -> MkMeeting theirs ours)
+
+untilSettled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Thread.Atomic Phase -> Co w Phase
+untilSettled phase = do
+  p <- Thread.get phase
+  case p of
+    Claimed -> untilSettled phase
+    _ -> pure p
+
+settled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Thread.Atomic Phase -> Co w Bool
+settled phase = do
+  ok <- Thread.cas phase Waiting Done
+  if ok then pure True
+  else do
+    p <- untilSettled phase
+    case p of
+      Waiting -> settled phase
+      _ -> pure False
+
+takenUp : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Offer -> Co w Bool
+takenUp Lone = pure True
+takenUp (Among n phase) = settled phase
+
+open : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Offer -> Co w Bool
+open Lone = pure True
+open (Among n phase) = do
+  p <- Thread.get phase
+  case p of
+    Done -> pure False
+    _ -> pure True
+
+openOnes : {w : HFunctor}
+         -> {gives takes : Type}
+         -> {{th : Thread.thread <: w}}
+         -> List (Party gives takes)
+         -> List (Party gives takes)
+         -> Co w (List (Party gives takes))
+openOnes [] kept = pure (List.reverse kept)
+openOnes (MkParty offer v woken :: ps) kept = do
+  stands <- open offer
+  openOnes ps (if stands then MkParty offer v woken :: kept else kept)
+
+added : {w : HFunctor}
+      -> {gives takes : Type}
+      -> {{th : Thread.thread <: w}}
+      -> Line (Party gives takes)
+      -> Party gives takes
+      -> Co w (Line (Party gives takes))
+added line (MkParty Lone v woken) = pure (snoced line (MkParty Lone v woken))
+added (MkLine front back n limit) party =
+  if n < limit then pure (snoced (MkLine front back n limit) party)
+  else do
+    left <- openOnes (List.append front (List.reverse back)) []
+    let k = List.length left
+    pure (MkLine left [party] (k + 1) (max shortest (2 * k)))
+
+isOwn : Int -> Offer -> Bool
+isOwn n Lone = False
+isOwn n (Among k phase) = n == k
+
+restored : {a : Type} -> List a -> Line a -> Line a
+restored [] line = line
+restored (x :: xs) line = restored xs (consed x line)
+
+otherIn : {gives takes : Type}
+        -> Int
+        -> List (Party gives takes)
+        -> Line (Party gives takes)
+        -> Maybe (Party gives takes, Line (Party gives takes))
+otherIn n own line = case unconsed line of
+  Nothing -> Nothing
+  Just (MkParty offer v woken, rest) ->
+    if isOwn n offer then otherIn n (MkParty offer v woken :: own) rest
+    else Just (MkParty offer v woken, restored own rest)
+
+met : {w : HFunctor}
+    -> {a gives takes : Type}
+    -> {{th : Thread.thread <: w}}
+    -> Side a gives takes
+    -> Thread.Atomic (Meeting a)
+    -> gives
+    -> Maybe (Thread.Work (takes, Here))
+    -> Here
+    -> Co w (Maybe takes)
+met (MkSide ours theirs made) cell v wake here = do
+  m <- Thread.get cell
+  case unconsed (theirs m) of
+    Nothing -> case wake of
+      Nothing -> pure Nothing
+      Just woken -> do
+        line <- added (ours m) (MkParty Lone v woken)
+        ok <- Thread.cas cell m (made line (theirs m))
+        if ok then pure Nothing else met (MkSide ours theirs made) cell v wake here
+    Just (MkParty offer given woken, rest) -> do
+      ok <- Thread.cas cell m (made (ours m) rest)
+      up <- if ok then takenUp offer else pure False
+      if up
+      then do
+        Thread.perform woken (v, here)
+        pure (Just given)
+      else met (MkSide ours theirs made) cell v wake here
+
+data Tried x = Lodged | Gone | Got x
+
+triedThen : {x y : Type} -> (x -> y) -> Tried x -> Tried y
+triedThen g Lodged = Lodged
+triedThen g Gone = Gone
+triedThen g (Got x) = Got (g x)
+
+data Pairing = Paired | Stale | Stood
+
+-- | A choice that has claimed itself, and a partner that is one too.  Of
+-- | two that claimed themselves for each other the later lets go, and
+-- | waits for the other to settle.
+paired : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Int
+       -> Thread.Atomic Phase
+       -> Int
+       -> Thread.Atomic Phase
+       -> Co w Pairing
+paired n phase k other = do
+  ok <- Thread.cas other Waiting Done
+  if ok then pure Paired
+  else do
+    p <- Thread.get other
+    case p of
+      Done -> pure Stale
+      Waiting -> paired n phase k other
+      Claimed ->
+        if n < k then paired n phase k other
+        else do
+          Thread.set phase Waiting
+          _ <- untilSettled other
+          pure Stood
+
+pairedOut : {w : HFunctor}
+          -> {m : Type}
+          -> {{th : Thread.thread <: w}}
+          -> Int
+          -> Thread.Atomic Phase
+          -> Offer
+          -> Thread.Atomic m
+          -> m
+          -> m
+          -> Co w Pairing
+pairedOut n phase Lone cell seen without = do
+  ok <- Thread.cas cell seen without
+  pure (if ok then Paired else Stale)
+pairedOut n phase (Among k other) cell seen without = do
+  how <- paired n phase k other
+  case how of
+    Stood -> pure Stood
+    _ -> do
+      _ <- Thread.cas cell seen without
+      pure how
+
+offered : {w : HFunctor}
+        -> {a gives takes : Type}
+        -> {{th : Thread.thread <: w}}
+        -> Side a gives takes
+        -> Thread.Atomic (Meeting a)
+        -> gives
+        -> Thread.Work (takes, Here)
+        -> Int
+        -> Thread.Atomic Phase
+        -> Here
+        -> Co w (Tried takes)
+offered (MkSide ours theirs made) cell v wake n phase here = do
+  m <- Thread.get cell
+  case otherIn n [] (theirs m) of
+    Nothing -> do
+      line <- added (ours m) (MkParty (Among n phase) v wake)
+      ok <- Thread.cas cell m (made line (theirs m))
+      if ok then pure Lodged else offered (MkSide ours theirs made) cell v wake n phase here
+    Just (MkParty offer given woken, rest) -> do
+      claimed <- Thread.cas phase Waiting Claimed
+      if not claimed then pure Gone
+      else do
+        how <- pairedOut n phase offer cell m (made (ours m) rest)
+        case how of
+          Paired -> do
+            Thread.set phase Done
+            Thread.perform woken (v, here)
+            pure (Got given)
+          Stale -> do
+            Thread.set phase Waiting
+            offered (MkSide ours theirs made) cell v wake n phase here
+          Stood -> offered (MkSide ours theirs made) cell v wake n phase here
+
+readNow : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> Thread.Atomic (Holding a)
+        -> Co w (Maybe a)
+readNow cell = do
+  h <- Thread.get cell
+  case h of
+    Written v -> pure (Just v)
+    Awaited line -> pure Nothing
+
+readOr : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Thread.Atomic (Holding a)
+       -> Party Unit a
+       -> Co w (Maybe a)
+readOr cell party = do
+  h <- Thread.get cell
+  case h of
+    Written v -> pure (Just v)
+    Awaited line -> do
+      longer <- added line party
+      ok <- Thread.cas cell h (Awaited longer)
+      if ok then pure Nothing else readOr cell party
+
+readOffered : {w : HFunctor}
+            -> {a : Type}
+            -> {{th : Thread.thread <: w}}
+            -> Thread.Atomic (Holding a)
+            -> Thread.Work (a, Here)
+            -> Int
+            -> Thread.Atomic Phase
+            -> Co w (Tried a)
+readOffered cell wake n phase = do
+  r <- readOr cell (MkParty (Among n phase) MkUnit wake)
+  case r of
+    Nothing -> pure Lodged
+    Just v -> do
+      ok <- Thread.cas phase Waiting Done
+      pure (if ok then Got v else Gone)
+
+readersWoken : {w : HFunctor}
+             -> {a : Type}
+             -> {{th : Thread.thread <: w}}
+             -> a
+             -> List (Party Unit a)
+             -> Here
+             -> Co w Unit
+readersWoken v [] here = pure ()
+readersWoken v (MkParty offer u woken :: ps) here = do
+  up <- takenUp offer
+  if up then Thread.perform woken (v, here) else pure ()
+  readersWoken v ps here
+
+written : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> IVar a
+        -> a
+        -> Here
+        -> Co w Bool
+written (MkIVar cell) v here = do
+  h <- Thread.get cell
+  case h of
+    Written u -> pure False
+    Awaited (MkLine front back n limit) -> do
+      ok <- Thread.cas cell h (Written v)
+      if ok
+      then do
+        readersWoken v (List.append front (List.reverse back)) here
+        pure True
+      else written (MkIVar cell) v here
+
+firstArm : Int -> Int -> Int
+firstArm drawn arms = (drawn * 40503 / 256) % arms
+
+turned : {a : Type} -> Int -> List a -> List a
+turned k xs = List.append (List.drop k xs) (List.take k xs)
+
+armNow : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Arm x
+       -> Here
+       -> Co w (Maybe x)
+armNow (Goes x) here = pure (Just x)
+armNow (Sends s) here =
+  s (Co w (Maybe x)) (\a o -> case o of
+    MkSending (MkChan cell) v x -> do
+      r <- met sendSide cell v Nothing here
+      pure (maybe Nothing (\u -> Just x) r))
+armNow (Receives s) here =
+  s (Co w (Maybe x)) (\a o -> case o of
+    MkReceiving (MkChan cell) g -> do
+      r <- met recvSide cell MkUnit Nothing here
+      pure (maybe Nothing (\v -> Just (g v)) r))
+armNow (Reads s) here =
+  s (Co w (Maybe x)) (\a o -> case o of
+    MkReading (MkIVar cell) g -> do
+      r <- readNow cell
+      pure (maybe Nothing (\v -> Just (g v)) r))
+
+anyNow : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> List (Arm x)
+       -> Here
+       -> Co w (Maybe x)
+anyNow [] here = pure Nothing
+anyNow (arm :: arms) here = do
+  r <- armNow arm here
+  case r of
+    Just x -> pure (Just x)
+    Nothing -> anyNow arms here
+
+turnedFor : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> List (Arm x)
+          -> Here
+          -> Co w (List (Arm x))
+turnedFor arms here =
+  let pool = poolOf here in
+  let n = List.length arms in
+  if n < 2 then pure arms
+  else do
+    drawn <- Thread.fetchAdd pool.drawn 1
+    pure (turned (firstArm drawn n) arms)
+
+waking : {w : HFunctor}
+       -> {a x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> Bool
+       -> (x -> Go hd.M)
+       -> (a -> x)
+       -> hd.M (Thread.Work (a, Here))
+waking hd mine k g =
+  kept
+    hd
+    (\at ->
+       hd.bind
+         (kept hd (\at2 -> resumed hd mine (k (g (fst at))) (fst at2) (snd at2)))
+         (\turn -> handle hd (readied (snd at) turn)))
+
+goneOnWith : {w : HFunctor}
+           -> {a x : Type}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Bool
+           -> (x -> Go hd.M)
+           -> (a -> x)
+           -> Maybe a
+           -> Go hd.M
+goneOnWith hd mine k g (Just v) here fuel = goingOn hd mine (k (g v)) here fuel
+goneOnWith hd mine k g Nothing here fuel = did hd (marked mine here False) (\u -> next hd here fuel)
+
+-- The handler
+--------------------------------------------------------------------------------
+
+Tasked : (Type -> Type) -> Type -> Type
+Tasked n a = (a -> Go n) -> Go n
+
+sentBy : {w : HFunctor}
+       -> {x a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> Bool
+       -> (x -> Go hd.M)
+       -> Sending x a
+       -> Go hd.M
+sentBy hd mine k (MkSending (MkChan cell) v x) here fuel =
+  hd.bind
+    (waking hd mine k (\u -> x))
+    (\wake ->
+       did
+         hd
+         (met sendSide cell v (Just wake) here)
+         (\r -> goneOnWith hd mine k (\u -> x) r here fuel))
+
+postedBy : {w : HFunctor}
+         -> {x a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Bool
+         -> (x -> Go hd.M)
+         -> Sending x a
+         -> Go hd.M
+postedBy hd mine k (MkSending (MkChan cell) v x) here fuel =
+  hd.bind
+    (kept hd (\u -> hd.ret MkUnit))
+    (\nobody ->
+       did hd (met sendSide cell v (Just nobody) here) (\r -> goingOn hd mine (k x) here fuel))
+
+receivedBy : {w : HFunctor}
+           -> {x a : Type}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Bool
+           -> (x -> Go hd.M)
+           -> Receiving x a
+           -> Go hd.M
+receivedBy hd mine k (MkReceiving (MkChan cell) g) here fuel =
+  hd.bind
+    (waking hd mine k g)
+    (\wake ->
+       did
+         hd
+         (met recvSide cell MkUnit (Just wake) here)
+         (\r -> goneOnWith hd mine k g r here fuel))
+
+readBy : {w : HFunctor}
+       -> {x a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> Bool
+       -> (x -> Go hd.M)
+       -> Reading x a
+       -> Go hd.M
+readBy hd mine k (MkReading (MkIVar cell) g) here fuel =
+  hd.bind
+    (waking hd mine k g)
+    (\wake ->
+       did hd (readOr cell (MkParty Lone MkUnit wake)) (\r -> goneOnWith hd mine k g r here fuel))
+
+writtenBy : {w : HFunctor}
+          -> {x a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> Writing x a
+          -> Go hd.M
+writtenBy hd mine k (MkWriting iv v x) here fuel =
+  did
+    hd
+    (written iv v here)
+    (\first ->
+       if first then goingOn hd mine (k x) here fuel
+       else handle hd (later (\u -> abandonWith "cml: an ivar written twice")))
+
+madeBy : {w : HFunctor}
+       -> {x a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> (x -> Go hd.M)
+       -> Making x a
+       -> Go hd.M
+madeBy hd k (MkMaking g) here fuel =
+  did hd (Thread.newAtomic (Awaited emptyLine)) (\cell -> k (g (MkIVar cell)) here fuel)
+
+alarmedBy : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> (x -> Go hd.M)
+          -> Int
+          -> IVar Unit
+          -> x
+          -> Go hd.M
+alarmedBy hd k ns iv x here fuel =
+  hd.bind
+    (kept hd (\at -> did hd (written iv MkUnit at) (\first -> hd.ret MkUnit)))
+    (\alarm -> did hd (alarmed (poolOf here) ns alarm) (\u -> k x here fuel))
+
+lodged : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> Bool
+       -> (x -> Go hd.M)
+       -> Arm x
+       -> Int
+       -> Thread.Atomic Phase
+       -> Here
+       -> hd.M (Tried x)
+lodged hd mine k (Goes x) n phase here =
+  did hd (Thread.cas phase Waiting Done) (\ok -> hd.ret (if ok then Got x else Gone))
+lodged hd mine k (Sends s) n phase here =
+  s (hd.M (Tried x)) (\a o -> case o of
+    MkSending (MkChan cell) v x ->
+      hd.bind
+        (waking hd mine k (\u -> x))
+        (\wake ->
+           did
+             hd
+             (offered sendSide cell v wake n phase here)
+             (\r -> hd.ret (triedThen (\u -> x) r))))
+lodged hd mine k (Receives s) n phase here =
+  s (hd.M (Tried x)) (\a o -> case o of
+    MkReceiving (MkChan cell) g ->
+      hd.bind
+        (waking hd mine k g)
+        (\wake ->
+           did hd (offered recvSide cell MkUnit wake n phase here) (\r -> hd.ret (triedThen g r))))
+lodged hd mine k (Reads s) n phase here =
+  s (hd.M (Tried x)) (\a o -> case o of
+    MkReading (MkIVar cell) g ->
+      hd.bind
+        (waking hd mine k g)
+        (\wake -> did hd (readOffered cell wake n phase) (\r -> hd.ret (triedThen g r))))
+
+lodgedAll : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> List (Arm x)
+          -> Int
+          -> Thread.Atomic Phase
+          -> Here
+          -> hd.M (Maybe x)
+lodgedAll hd mine k [] n phase here = hd.ret Nothing
+lodgedAll hd mine k (arm :: arms) n phase here =
+  hd.bind (lodged hd mine k arm n phase here) (\r -> case r of
+    Lodged -> lodgedAll hd mine k arms n phase here
+    Gone -> hd.ret Nothing
+    Got x -> hd.ret (Just x))
+
+waitedAt : {w : HFunctor}
+         -> {x : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Bool
+         -> (x -> Go hd.M)
+         -> List (Arm x)
+         -> Here
+         -> hd.M (Maybe x)
+waitedAt hd mine k arms here =
+  did
+    hd
+    (Thread.newAtomic Waiting)
+    (\phase ->
+       did hd (Thread.fetchAdd (poolOf here).drawn 1) (\n -> lodgedAll hd mine k arms n phase here))
+
+selectedBy : {w : HFunctor}
+           -> {x : Type}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Bool
+           -> (x -> Go hd.M)
+           -> List (Arm x)
+           -> Go hd.M
+selectedBy hd mine k arms here fuel =
+  did
+    hd
+    (turnedFor arms here)
+    (\arms2 ->
+       did hd (anyNow arms2 here) (\now -> case now of
+         Just x -> goingOn hd mine (k x) here fuel
+         Nothing ->
+           hd.bind
+             (waitedAt hd mine k arms2 here)
+             (\r -> goneOnWith hd mine k (\x -> x) r here fuel)))
+
+openedBy : {w : HFunctor}
+         -> {x a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> (x -> Go hd.M)
+         -> Opening x a
+         -> Go hd.M
+openedBy hd k (MkOpening g) here fuel =
+  did hd (Thread.newAtomic (MkMeeting emptyLine emptyLine)) (\cell -> k (g (MkChan cell)) here fuel)
+
+aloneEnded : {w : HFunctor} -> {a : Type} -> Maybe a -> Co w a
+aloneEnded (Just x) = pure x
+aloneEnded Nothing =
+  later
+    (\u ->
+       abandonWith
+         "cml: a wait in a computation another effect's operation holds, which no thread of cml runs")
+
+alone : {w : HFunctor}
+      -> {a : Type}
+      -> {{th : Thread.thread <: w}}
+      -> (hd : Handler w)
+      -> Here
+      -> Tasked hd.M a
+      -> hd.M a
+alone hd here m =
+  did
+    hd
+    (Thread.newAtomic (Nothing : Maybe a))
+    (\cell ->
+       hd.bind
+         (m (\x h f -> handle hd (Thread.set cell (Just x))) (Apart (poolOf here)) fuelEach)
+         (\u -> did hd (Thread.get cell) (\r -> handle hd (aloneEnded r))))
+
+taskedFunctor : (Type -> Type) -> RawFunctor
+taskedFunctor n = { f = Tasked n, fmap = \g m k -> m (\x -> k (g x)) }
+
+answerFunctor : {w : HFunctor} -> Handler w -> RawFunctor
+answerFunctor hd = { f = hd.M, fmap = \g m -> hd.bind m (\x -> hd.ret (g x)) }
+
+spawned : {w : HFunctor}
+        -> {x : Type}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> (x -> Go hd.M)
+        -> Turn
+        -> x
+        -> Go hd.M
+spawned hd mine k turn x here fuel =
+  did hd (readied here turn) (\u -> goingOn hd mine (k x) here fuel)
+
+passed : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> (x -> Go hd.M)
+       -> w.f (Tasked hd.M) x
+       -> Go hd.M
+passed hd k q here fuel =
+  did
+    hd
+    (spilled here)
+    (\u ->
+       hd.bind
+         (hd.malg (w.hmap (taskedFunctor hd.M) (answerFunctor hd) (\m -> alone hd here m) q))
+         (\x -> k x here fuel))
+
+tasks : {w : HFunctor}
+      -> {{th : Thread.thread <: w}}
+      -> (hd : Handler w)
+      -> Bool
+      -> Handler (cml w <+> w)
+tasks hd mine =
+  { M = Tasked hd.M
+  , ret = \x k -> k x
+  , bind = \m f k -> m (\x -> f x k)
+  , malg = \p k -> case p of
+      InL q -> case q of
+        Hosted g -> k (g (MkHost th))
+        Spawn c x -> \here fuel -> did hd c (\turn -> spawned hd mine k turn x here fuel)
+        Yield x -> \here fuel -> goingOn hd mine (k x) here 0
+        Send s -> s (Go hd.M) (\a o -> sentBy hd mine k o)
+        Post s -> s (Go hd.M) (\a o -> postedBy hd mine k o)
+        Recv s -> s (Go hd.M) (\a o -> receivedBy hd mine k o)
+        NewChan s -> s (Go hd.M) (\a o -> openedBy hd k o)
+        NewIVar s -> s (Go hd.M) (\a o -> madeBy hd k o)
+        PutIVar s -> s (Go hd.M) (\a o -> writtenBy hd mine k o)
+        ReadIVar s -> s (Go hd.M) (\a o -> readBy hd mine k o)
+        Alarmed ns iv x -> alarmedBy hd k ns iv x
+        Select arms -> selectedBy hd mine k arms
+      InR q -> passed hd k q
+  }
+
+-- What a program does
+--------------------------------------------------------------------------------
+
+startedBy : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Tasked hd.M Unit
+          -> hd.M Turn
+startedBy hd m = kept hd (\at -> m (\u here fuel -> next hd here fuel) (fst at) (snd at))
+
+turnOf : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co (cml w <+> w) Unit -> Co w Turn
+turnOf c = \hd r k -> hd.bind (startedBy hd (handle (tasks hd False) c)) k
+
+-- | `c` is a thread of its own; this one goes on.
+spawn : {e w : HFunctor} -> {{cm : cml w <: e}} -> Co (cml w <+> w) Unit -> Co e Unit
+spawn c =
+  op
+    (cm (Hosted (\h -> h))) (\h -> case h of
+      MkHost th -> op (cm (Spawn (turnOf (th := th) c) MkUnit)) val)
+
+-- | The other threads' turns, then this one's again.
+yield : {e w : HFunctor} -> {{cm : cml w <: e}} -> Co e Unit
+yield = op (cm (Yield MkUnit)) val
+
+-- | A channel.
+newChan : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Co e (Chan a)
+newChan = op (cm (NewChan (\r use -> use a (MkOpening (\ch -> ch))))) val
+
+-- | `v` on the channel, once a thread takes it.
+send : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Chan a -> a -> Co e Unit
+send ch v = op (cm (Send (\r use -> use a (MkSending ch v MkUnit)))) val
+
+-- | What a thread sends on the channel, once one does.
+recv : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Chan a -> Co e a
+recv ch = op (cm (Recv (\r use -> use a (MkReceiving ch (\v -> v))))) val
+
+-- | `v` left on the channel, for the thread that takes it: this one does
+-- | not wait.
+post : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Chan a -> a -> Co e Unit
+post ch v = op (cm (Post (\r use -> use a (MkSending ch v MkUnit)))) val
+
+-- | A variable, not written yet.
+newIVar : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Co e (IVar a)
+newIVar = op (cm (NewIVar (\r use -> use a (MkMaking (\iv -> iv))))) val
+
+-- | It holds `v` from now on, and those waiting to read it go on; where
+-- | it was written before, this abandons.
+putIVar : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> IVar a -> a -> Co e Unit
+putIVar iv v = op (cm (PutIVar (\r use -> use a (MkWriting iv v MkUnit)))) val
+
+-- | What it holds, once it is written.
+readIVar : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> IVar a -> Co e a
+readIVar iv = op (cm (ReadIVar (\r use -> use a (MkReading iv (\v -> v))))) val
+
+-- Events
+--------------------------------------------------------------------------------
+
+-- | Told once the choice it was made for went another way (`withNack`).
+data Nack = MkNack (IVar Unit)
+
+data Told = MkTold Int Int (IVar Unit)
+
+data Offers x = MkOffers Int (List (Arm x)) (List Told)
+
+-- | What a thread can wait for, and then has an `a`.
+data Event (e : HFunctor) a = MkEvent (Co e (Offers (Co e a)))
+
+noOffers : {x : Type} -> Offers x
+noOffers = MkOffers 0 [] []
+
+oneArm : {e : HFunctor} -> {a : Type} -> Arm (Co e a) -> Event e a
+oneArm arm = MkEvent (pure (MkOffers 1 [arm] []))
+
+offersOf : {e : HFunctor} -> {a : Type} -> Event e a -> Co e (Offers (Co e a))
+offersOf (MkEvent c) = c
+
+toldFrom : Int -> Told -> Told
+toldFrom k (MkTold lo hi iv) = MkTold (lo + k) (hi + k) iv
+
+offersAll : {e : HFunctor} -> {a : Type} -> List (Event e a) -> Co e (Offers (Co e a))
+offersAll [] = pure noOffers
+offersAll (ev :: evs) = do
+  one <- offersOf ev
+  others <- offersAll evs
+  case one of
+    MkOffers n arms told -> case others of
+      MkOffers m arms2 told2 ->
+        pure
+          (MkOffers
+             (n + m)
+             (List.append arms arms2)
+             (List.append told (List.map (toldFrom n) told2)))
+
+numbered : {x : Type} -> Int -> List (Arm x) -> List (Arm (Int, x))
+numbered i [] = []
+numbered i (arm :: arms) = armThen (\x -> (i, x)) arm :: numbered (i + 1) arms
+
+tellOthers : {e w : HFunctor} -> {{cm : cml w <: e}} -> Int -> List Told -> Co e Unit
+tellOthers i [] = pure ()
+tellOthers i (MkTold lo hi iv :: told) = do
+  if lo <= i && i < hi then pure () else putIVar iv MkUnit
+  tellOthers i told
+
+-- | `v` sent on the channel.
+sendEvent : {e : HFunctor} -> {a : Type} -> Chan a -> a -> Event e Unit
+sendEvent ch v = oneArm (Sends (\r use -> use a (MkSending ch v (pure MkUnit))))
+
+-- | What a thread sends on the channel.
+recvEvent : {e : HFunctor} -> {a : Type} -> Chan a -> Event e a
+recvEvent ch = oneArm (Receives (\r use -> use a (MkReceiving ch (\v -> pure v))))
+
+-- | What the variable holds.
+readEvent : {e : HFunctor} -> {a : Type} -> IVar a -> Event e a
+readEvent iv = oneArm (Reads (\r use -> use a (MkReading iv (\v -> pure v))))
+
+-- | The nack told.
+nackEvent : {e : HFunctor} -> Nack -> Event e Unit
+nackEvent (MkNack iv) = readEvent iv
+
+-- | Ready at once, with `v`.
+always : {e : HFunctor} -> {a : Type} -> a -> Event e a
+always v = oneArm (Goes (pure v))
+
+-- | Never ready.
+never : {e : HFunctor} -> {a : Type} -> Event e a
+never = MkEvent (pure noOffers)
+
+-- | The event `c` comes to, `c` run each time it is waited for.
+guard : {e : HFunctor} -> {a : Type} -> Co e (Event e a) -> Event e a
+guard c = MkEvent do
+  ev <- c
+  offersOf ev
+
+-- | Ready `d` after it is waited for.
+after : {e w : HFunctor} -> {{cm : cml w <: e}} -> Duration.Duration -> Event e Unit
+after d = guard do
+  iv <- newIVar
+  op (cm (Alarmed (Duration.totalNanoseconds d) iv (MkUnit : Unit))) val
+  pure (readEvent iv)
+
+-- | The event, then `f` of what it gave, run once it is the one chosen.
+wrap : {e : HFunctor} -> {a b : Type} -> Event e a -> (a -> Co e b) -> Event e b
+wrap ev f = MkEvent do
+  offers <- offersOf ev
+  case offers of
+    MkOffers n arms told -> pure (MkOffers n (List.map (armThen (\c -> bind c f)) arms) told)
+
+-- | The event `f` comes to, `f` given what is told if the event is not
+-- | the one chosen.
+withNack : {e w : HFunctor}
+         -> {a : Type}
+         -> {{cm : cml w <: e}}
+         -> (Nack -> Co e (Event e a))
+         -> Event e a
+withNack f = MkEvent do
+  iv <- newIVar
+  ev <- f (MkNack iv)
+  offers <- offersOf ev
+  case offers of
+    MkOffers n arms told -> pure (MkOffers n arms (MkTold 0 n iv :: told))
+
+-- | Whichever of them is ready first; of several ready, any.
+choose : {e : HFunctor} -> {a : Type} -> List (Event e a) -> Event e a
+choose evs = MkEvent (offersAll evs)
+
+-- | The event waited for.
+sync : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> Event e a -> Co e a
+sync ev = do
+  offers <- offersOf ev
+  case offers of
+    MkOffers n arms told -> do
+      (i, go) <- op (cm (Select (numbered 0 arms))) val
+      tellOthers i told
+      go
+
+-- | `sync (choose evs)`.
+select : {e w : HFunctor} -> {a : Type} -> {{cm : cml w <: e}} -> List (Event e a) -> Co e a
+select evs = sync (choose evs)
+
+-- Running them
+--------------------------------------------------------------------------------
+
+data Outcome a = Unanswered | Answered a | Failed String
+
+isMain : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
+isMain (Apart pool) = pure False
+isMain (Worker pool slot main) = Thread.get main
+
+failedFirst : {w : HFunctor}
+            -> {a : Type}
+            -> {{th : Thread.thread <: w}}
+            -> Thread.Atomic (Outcome a)
+            -> String
+            -> Co w Unit
+failedFirst out why = do
+  was <- Thread.get out
+  case was of
+    Failed first -> pure ()
+    _ -> do
+      ok <- Thread.cas out was (Failed why)
+      if ok then pure () else failedFirst out why
+
+worked : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Thread.Atomic (Outcome a)
+       -> Thread.Work Here
+       -> Thread.Work Here
+       -> Here
+       -> Co w Unit
+worked out again work here = do
+  r <- Thread.tried (Thread.perform work here)
+  case r of
+    Right u -> pure ()
+    Left why -> do
+      main <- isMain here
+      failedFirst out why
+      if main then ended (poolOf here) else worked out again again here
+
+answeredWith : {w : HFunctor}
+             -> {a : Type}
+             -> {{th : Thread.thread <: w}}
+             -> Thread.Atomic (Outcome a)
+             -> Pool
+             -> a
+             -> Co w Unit
+answeredWith out pool v = do
+  _ <- Thread.cas out Unanswered (Answered v)
+  ended pool
+
+workersSpawned : {e w : HFunctor}
+               -> {s a : Type}
+               -> {{sc : Thread.scoped w <: e}}
+               -> {{th : Thread.thread <: w}}
+               -> Thread.Scope s w
+               -> Thread.Atomic (Outcome a)
+               -> Thread.Work Here
+               -> List Here
+               -> Co e Unit
+workersSpawned s out going [] = pure ()
+workersSpawned s out going (here :: hs) = do
+  _ <- Thread.spawn s (worked out going going here)
+  workersSpawned s out going hs
+
+slotsMade : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Int
+          -> Co w (List (Thread.Atomic (Maybe Turn)))
+slotsMade 0 = pure []
+slotsMade n = do
+  slot <- Thread.newAtomic (Nothing : Maybe Turn)
+  rest <- slotsMade (n - 1)
+  pure (slot :: rest)
+
+workerAt : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> Pool
+         -> Thread.Atomic (Maybe Turn)
+         -> Co w (Here)
+workerAt pool slot = do
+  main <- Thread.newAtomic False
+  pure (Worker pool slot main)
+
+poolMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Bool -> Co w Pool
+poolMade listens = do
+  n <- Thread.cores
+  mutex <- Thread.newMutex
+  awake <- Thread.newCondition
+  ready <- Thread.newAtomic (emptyLine : Line Turn)
+  idle <- Thread.newAtomic 0
+  called <- Thread.newAtomic False
+  over <- Thread.newAtomic False
+  drawn <- Thread.newAtomic 0
+  alarms <- Thread.newAtomic (OrdMap.empty : OrdMap.OrdMap Int (List Alarm))
+  watched <- Thread.newAtomic False
+  slots <- slotsMade n
+  pure
+      { mutex = mutex
+      , awake = awake
+      , ready = ready
+      , idle = idle
+      , called = called
+      , over = over
+      , drawn = drawn
+      , alarms = alarms
+      , watched = watched
+      , slots = slots
+      , listens = listens
+      }
+
+outcome : {w : HFunctor} -> {a : Type} -> Outcome a -> Co w (Maybe a)
+outcome (Answered v) = pure (Just v)
+outcome Unanswered = pure Nothing
+outcome (Failed why) = later (\u -> abandonWith why)
+
+worksRun : {w : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> Bool
+         -> Thread.Work (Thread.Atomic (Outcome a), Here)
+         -> Thread.Work Here
+         -> Co w (Maybe a)
+worksRun listens main going = do
+  pool <- poolMade listens
+  out <- Thread.newAtomic (Unanswered : Outcome a)
+  first <- Thread.prepare (\here -> Thread.perform main (out, here))
+  hs <- traverse (m := Co w) (workerAt pool) pool.slots
+  with s := Thread.scope do
+    workersSpawned s out going (List.drop 1 hs)
+    for here in List.take 1 hs do
+      worked out going first here
+  r <- Thread.get out
+  outcome r
+
+mainDone : {w : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Outcome a)
+         -> a
+         -> Go hd.M
+mainDone hd out v here fuel = handle hd (answeredWith out (poolOf here) v)
+
+run : {w : HFunctor}
+    -> {a : Type}
+    -> {{th : Thread.thread <: w}}
+    -> (hd : Handler w)
+    -> Bool
+    -> ((a -> Go hd.M) -> Go hd.M)
+    -> hd.M (Maybe a)
+run hd listens m =
+  hd.bind
+    (kept hd (\at -> resumed hd True (m (mainDone hd (fst at))) (snd at) fuelEach))
+    (\main ->
+       hd.bind
+         (kept hd (\here -> sharedTaken hd here))
+         (\going -> handle hd (worksRun listens main going)))
+
+-- | `c` and its threads run: `Just` what `c` comes to, or `Nothing`
+-- | where every thread waits.
+scheduled : {w : HFunctor}
+          -> {a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> Co (cml w <+> w) a
+          -> Co w (Maybe a)
+scheduled c = \hd r k -> hd.bind (run hd False (handle (tasks hd True) c)) k
+
+scheduledListening : {w : HFunctor}
+                   -> {a : Type}
+                   -> {{th : Thread.thread <: w}}
+                   -> Co (cml w <+> w) a
+                   -> Co w (Maybe a)
+scheduledListening c = \hd r k -> hd.bind (run hd True (handle (tasks hd True) c)) k
+
+-- | What `with _ := CML.threads do` opens.
+data Threads = OpenThreads
+
+-- | `with _ := CML.threads do ss`: `ss` and the threads spawned in it
+-- | run, and the `with` comes to `Just` what `ss` came to, or to `Nothing`
+-- | where every thread waits for another.
+threads : Threads
+threads = OpenThreads
+
+-- | A `with` of cml's threads: no name, its body in a world with cml.
+instance instanceBinderThreads : Binder Threads
+instanceBinderThreads =
+  { Contents = \w s -> Unit, World = \w -> cml w <+> w, Result = \r -> Maybe r }
+
+-- | cml's threads held by a `with`: the body scheduled, its value main's.
+instance instanceHolderThreads : {e : HFunctor}
+                               -> {{th : Thread.thread <: e}}
+                               -> Holder
+                                 e
+                                 Threads
+                                 (\s -> Unit)
+                                 (\w -> cml w <+> w)
+                                 (\r -> Maybe r)
+instanceHolderThreads =
+  { held = \c written body -> scheduled (bind (body (s := Unit) MkUnit) (\p -> pure (fst p))) }
+
+-- | What `with _ := CML.listening do` opens.
+data Listening = OpenListening
+
+-- | `with _ := CML.listening do ss`: as `CML.threads`, where more may
+-- | come from outside, by a callback's `post`.  That every thread waits is
+-- | no end of it, so the `with` comes to what `ss` came to.
+listening : Listening
+listening = OpenListening
+
+-- | A `with` of cml's threads, fed from outside.
+instance instanceBinderListening : Binder Listening
+instanceBinderListening = { Contents = \w s -> Unit, World = \w -> cml w <+> w, Result = \r -> r }
+
+-- | ... held: the body scheduled, its value main's.
+instance instanceHolderListening : {e : HFunctor}
+                                 -> {{th : Thread.thread <: e}}
+                                 -> Holder
+                                   e
+                                   Listening
+                                   (\s -> Unit)
+                                   (\w -> cml w <+> w)
+                                   (\r -> r)
+instanceHolderListening =
+  { held = \c written body -> do
+      r <- scheduledListening (bind (body (s := Unit) MkUnit) (\p -> pure (fst p)))
+      case r of
+        Just v -> pure v
+        Nothing -> later (\u -> abandonWith "cml: a run fed from outside, ended by no one")
+  }
