@@ -290,6 +290,26 @@ struct BcPark {
 
 #define BC_LINE 128
 
+// (room on lines of its own, given back by `bc_lines_free` alone: the
+// room Windows aligns is not `free`'s)
+static void *bc_lines_alloc(size_t size) {
+#ifdef _WIN32
+  void *p = _aligned_malloc(size, BC_LINE);
+#else
+  void *p = aligned_alloc(BC_LINE, size);
+#endif
+  if (!p) heff_fail("out of memory");
+  return p;
+}
+
+static void bc_lines_free(void *p) {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  free(p);
+#endif
+}
+
 struct BcCown {
   _Atomic(BcRequest *) last;
   // (what the holder reads and writes on a line apart from `last`: each
@@ -399,8 +419,7 @@ static void bc_ctx_free(BcCtx *h);
 // (a cown on cache lines of its own: each spawn on it swaps `last`, and
 // a line two cowns shared would be written by the spawns on both)
 static BcCown *bc_cown(V v) {
-  BcCown *c = aligned_alloc(BC_LINE, sizeof(BcCown));
-  if (!c) heff_fail("out of memory");
+  BcCown *c = bc_lines_alloc(sizeof(BcCown));
   atomic_init(&c->last, NULL);
   c->v = heff_share(v);
   c->waiting = NULL;
@@ -424,7 +443,7 @@ static void bc_cown_let_go(void *x) {
   }
   bc_ctx_free(&c->co);
   heff_drop(c->v);
-  free(c);
+  bc_lines_free(c);
 }
 
 static int bc_is_cown(V v) {
@@ -1088,8 +1107,7 @@ static HEFF_TLS BcEpoch *bc_mine;
 
 static BcEpoch *bc_epoch_mine(void) {
   if (bc_mine) return bc_mine;
-  BcEpoch *m = aligned_alloc(BC_LINE, sizeof(BcEpoch));
-  if (!m) heff_fail("out of memory");
+  BcEpoch *m = bc_lines_alloc(sizeof(BcEpoch));
   memset(m, 0, sizeof *m);
   atomic_init(&m->local, 0);
   pthread_mutex_lock(&bc_epochs_mu);
@@ -1764,8 +1782,7 @@ static BcBehaviour *bc_behaviour_room(BcPool *pl) {
     // than its own two: freed only now, by the one reusing the room)
     if (b->req && b->req != b->few) free(b->req);
   } else {
-    b = aligned_alloc(BC_LINE, sizeof(BcBehaviour));
-    if (!b) heff_fail("out of memory");
+    b = bc_lines_alloc(sizeof(BcBehaviour));
   }
   b->req = NULL;
   b->home = home;
@@ -3228,8 +3245,7 @@ static BcPool *bc_pool(void) {
   pl->started = 0;
   pl->ready = 0;
   atomic_init(&pl->looking, 0);
-  pl->own = aligned_alloc(BC_LINE, (size_t)pl->room * sizeof(BcOwn));
-  if (!pl->own) heff_fail("out of memory");
+  pl->own = bc_lines_alloc((size_t)pl->room * sizeof(BcOwn));
   memset(pl->own, 0, (size_t)pl->room * sizeof(BcOwn));
   pl->wanted = 0;
   atomic_init(&pl->waking, 0);
@@ -3309,7 +3325,7 @@ static void bc_drain(BcPool *pl) {
       for (int i = 0; i < blk->n; i++) {
         BcBehaviour *b = blk->b[i];
         if (b->req && b->req != b->few) free(b->req);
-        free(b);
+        bc_lines_free(b);
       }
       free(blk);
     }
@@ -3317,7 +3333,7 @@ static void bc_drain(BcPool *pl) {
   for (BcBehaviour *b = bc_orphans, *next; b; b = next) {
     next = b->after;
     if (b->req && b->req != b->few) free(b->req);
-    free(b);
+    bc_lines_free(b);
   }
   bc_orphans = NULL;
   pthread_mutex_unlock(&bc_epochs_mu);
@@ -3328,7 +3344,7 @@ static void bc_drain(BcPool *pl) {
     for (int i = 0; i < blk->n; i++) {
       BcBehaviour *b = blk->b[i];
       if (b->req && b->req != b->few) free(b->req);
-      free(b);
+      bc_lines_free(b);
     }
     free(blk);
   }
@@ -3337,16 +3353,16 @@ static void bc_drain(BcPool *pl) {
   while (bc_spares.n) {
     BcBehaviour *b = bc_spares.b[--bc_spares.n];
     if (b->req && b->req != b->few) free(b->req);
-    free(b);
+    bc_lines_free(b);
   }
   if (bc_mine)
     for (int k = 0; k < 3; k++)
       while (bc_mine->nretired[k]) {
         BcBehaviour *b = bc_mine->retired[k][--bc_mine->nretired[k]].b;
         if (b->req && b->req != b->few) free(b->req);
-        free(b);
+        bc_lines_free(b);
       }
-  free(pl->own);
+  bc_lines_free(pl->own);
   free(pl);
 }
 
