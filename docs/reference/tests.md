@@ -161,6 +161,44 @@ start, doing only the subtests on the way. So a test must do the same
 each time up to its subtests, and name them the same way, each name
 once, with no `/`.
 
+## Only what a change affects
+
+A test that passed is not run again until what it goes by changes. Its
+last result is shown, `(as before)`, and counted so in the summary:
+`66/66 tests hold (46 as before)`. A failure runs each time, and
+`heff test --all` runs every test.
+
+What a test goes by is
+
+- the definitions it reaches, in the project, in packages and in the
+  library: an edit to another definition of the same file does not count;
+- heff itself, and the seed of the properties;
+- for an integration test, the files, directories and variables it
+  reads, and the programs it runs, as they were seen while it ran.
+
+A test runs each time where not all it reads is seen: one that runs a
+program not written in heff, uses the network, or whose project has C
+code of its own. A test may say what the programs it runs read, by
+`reads`, and is then kept as the others are:
+
+```haskell
+import std.path as Path
+
+page : Test
+page = integration "the page's script" $ do
+  reads ["scripts/page.mjs"]
+  root <- getEnv "HEFF_TEST_ROOT"
+  r <-
+    run
+      { command = "node", args = [fromMaybe "." root ^ "/scripts/page.mjs"] }
+  assert "it ended well" (succeeded r)
+```
+
+The time and random numbers do not count, so a test that depends on them
+should be run with `--all`.
+
+What is kept is in `.heff/test/kept/`, which may be removed.
+
 ## Golden texts
 
 ```haskell

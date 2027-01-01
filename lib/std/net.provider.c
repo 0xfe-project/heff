@@ -724,6 +724,7 @@ static V heff_provider_net(V p, V k) {
     V host = heff_dup(heff_field(p, 0));
     int64_t port = net_int(heff_field(p, 1));
     heff_drop(p);
+    heff_note('u', "a connection");
     NetOp *o = net_op(NET_CONNECT);
     V r = net_made(o, host, port, 0, net_connect_step, f, k);
     heff_drop(host);
@@ -735,6 +736,7 @@ static V heff_provider_net(V p, V k) {
     int64_t port = net_int(heff_field(p, 1));
     int64_t backlog = net_int(heff_field(p, 2));
     heff_drop(p);
+    heff_note('u', "a server");
     NetOp *o = net_op(NET_LISTEN);
     o->backlog = backlog < 1 ? 1 : backlog > 65535 ? 65535 : (int)backlog;
     V r = net_made(o, host, port, 1, net_listen_step, f, k);

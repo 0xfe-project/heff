@@ -1,0 +1,397 @@
+-- A test's pass, kept until what the test goes by changes: the
+-- definitions it reaches, and the files, directories, variables and
+-- programs it was seen to go by as it ran (the C runtime's notes,
+-- `HEFF_READS`).
+
+module heff.build.kept
+
+import co
+import heff.build.serial as Serial
+import heff.elab.globals as Globals
+import heff.elab.rename as Rename
+import heff.util.files as Files
+import heff.util.hash as Hash
+import heff.util.hostpath as HostPath
+import std.file as File
+import std.filesystem
+import std.ordmap as OrdMap
+import std.path as Path
+import std.port as Port
+import std.process
+import string as String
+
+-- What a definition is made of
+--------------------------------------------------------------------------------
+
+type Fact = { hash : String, uses : List String }
+
+type Facts = OrdMap.OrdMap String Fact
+
+noFacts : Facts
+noFacts = OrdMap.empty
+
+factOf : Globals.Globals -> String -> Fact
+factOf g k = case Globals.lookupEntry g k of
+  Just e -> { hash = Hash.strHash (Serial.encodeEl e.syntax), uses = Rename.globalsInEl e.syntax }
+  Nothing -> { hash = "", uses = Nil }
+
+type Reached = { facts : Facts, hashes : OrdMap.OrdMap String String }
+
+reached : Globals.Globals -> Reached -> List String -> Reached
+reached g r [] = r
+reached g r (k :: rest) =
+  if OrdMap.member k r.hashes then reached g r rest
+  else case OrdMap.lookup k r.facts of
+    Just f -> reached g { r | hashes = OrdMap.insert k f.hash r.hashes } (List.append f.uses rest)
+    Nothing -> reached g { r | facts = OrdMap.insert k (factOf g k) r.facts } (k :: rest)
+
+-- | a hash of the definitions `k` reaches, itself one
+versionOf : Globals.Globals -> Facts -> String -> (Facts, String)
+versionOf g facts k =
+  let r = reached g { facts = facts, hashes = OrdMap.empty } [k] in
+  ( r.facts
+  , Hash.strHash
+    (String.join "\n" (List.map (\(n, h) -> n ^ " " ^ h) (OrdMap.toList r.hashes)))
+  )
+
+versionsOf : Globals.Globals -> Facts -> List String -> List String
+versionsOf g facts [] = Nil
+versionsOf g facts (k :: rest) = case versionOf g facts k of
+  (facts2, v) -> v :: versionsOf g facts2 rest
+
+-- What a test went by
+--------------------------------------------------------------------------------
+
+data Input
+  = Tree String
+  | Contents String
+  | KindAt String
+  | Listing String
+  | Variable String
+  | Program String
+
+readInput : String -> Maybe Input
+readInput s = case String.slice 0 2 s of
+  "f " -> Just (Contents (String.slice 2 (String.length s) s))
+  "d " -> Just (Tree (String.slice 2 (String.length s) s))
+  "k " -> Just (KindAt (String.slice 2 (String.length s) s))
+  "l " -> Just (Listing (String.slice 2 (String.length s) s))
+  "e " -> Just (Variable (String.slice 2 (String.length s) s))
+  "p " -> Just (Program (String.slice 2 (String.length s) s))
+  _ -> Nothing
+
+type Started = { pid : String, by : String, name : String }
+
+-- | the notes of a run: `own`, the programs that noted what they went by,
+-- | each its pid and its file
+type Notes =
+  { own : List (String, String)
+  , started : List Started
+  , inputs : List String
+  , unseen : Bool
+  , told : Bool
+  }
+
+noNotes : Notes
+noNotes = { own = Nil, started = Nil, inputs = Nil, unseen = False, told = False }
+
+startedOf : String -> List Started
+startedOf s = case String.split " " s of
+  pid :: by :: name -> [{ pid = pid, by = by, name = String.join " " name }]
+  _ -> Nil
+
+ownOf : String -> List (String, String)
+ownOf s = case String.indexOf " " 0 s of
+  Just i -> [(String.slice 0 i s, String.slice (i + 1) (String.length s) s)]
+  Nothing -> Nil
+
+noted : Notes -> String -> Notes
+noted n "" = n
+noted n line =
+  let said = String.slice 2 (String.length line) line in
+  case String.slice 0 1 line of
+  "s" -> { n | own = List.append (ownOf said) n.own }
+  "r" -> { n | started = List.append (startedOf said) n.started }
+  "u" -> { n | unseen = True }
+  "d" -> { n | told = True, inputs = if said == "" then n.inputs else line :: n.inputs }
+  _ -> { n | inputs = line :: n.inputs }
+
+distinct : List String -> List String
+distinct xs = OrdMap.keys (List.foldl (\m x -> OrdMap.insert x () m) OrdMap.empty xs)
+
+notesOf : String -> Notes
+notesOf text = List.foldl noted noNotes (distinct (String.split "\n" text))
+
+lastName : String -> String
+lastName p = fromMaybe p (List.last (String.split "/" p))
+
+fileOf : Notes -> String -> Maybe String
+fileOf n pid = List.lookup pid n.own
+
+notedItself : Notes -> Started -> Bool
+notedItself n s = List.any (\(pid, file) -> pid == s.pid && lastName file == lastName s.name) n.own
+
+-- | the C compiler heff runs goes by what heff wrote for it, which heff
+-- | noted what it made of
+compiling : String -> Notes -> Started -> Bool
+compiling heff n s = lastName s.name == "zig" && fileOf n s.by == Just heff
+
+-- | what a run went by; `Nothing` where not all of it was seen, nor told
+-- | by the test (`d`, check's `reads`).  `heff`: the heff that tests
+-- | >>> inputsSeen "/heff" "s 1 /t\nf /a\nr 2 1 /heff\ns 2 /heff\nr 3 2 zig\nf /a\n"
+-- | Just (["f /a", "p /heff", "p /t", "p zig"])
+-- | >>> inputsSeen "/heff" "s 1 /t\nr 2 1 node\n"
+-- | Nothing
+-- | >>> inputsSeen "/heff" "s 1 /t\nr 2 1 node\nd\nd /a\n"
+-- | Just (["d /a", "p /t", "p node"])
+-- | >>> inputsSeen "/heff" "s 1 /t\nr 2 1 sh\ns 2 /heff\n"
+-- | Nothing
+-- | >>> inputsSeen "/heff" "s 1 /t\nu a request\n"
+-- | Nothing
+-- | >>> inputsSeen "/heff" ""
+-- | Nothing
+inputsSeen : String -> String -> Maybe (List String)
+inputsSeen heff text =
+  let n = notesOf text in
+  if n.unseen
+     || List.null n.own
+     || not n.told
+        && List.any (\s -> not (notedItself n s || compiling heff n s)) n.started
+  then Nothing
+  else Just
+      (distinct
+         (List.append
+            n.inputs
+            (List.append
+               (List.map (\(pid, file) -> "p " ^ file) n.own)
+               (List.map
+                  (\(s : Started) -> "p " ^ s.name)
+                  (List.keepIf (\s -> not (notedItself n s)) n.started)))))
+
+-- How it is now
+--------------------------------------------------------------------------------
+
+-- | `was` tells one state from another; `modified`, when it became so, 0
+-- | where that is not known
+type State = { was : String, modified : Int }
+
+absent : State
+absent = { was = "none", modified = 0 }
+
+type Known = OrdMap.OrdMap String State
+
+noKnown : Known
+noKnown = OrdMap.empty
+
+ofFile : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e State
+ofFile p = do
+  st <- Files.pathStatus p
+  case st of
+    Left why -> pure absent
+    Right s -> case s.kind of
+      Regular -> do
+        text <- Files.readFile p
+        pure
+            { was = maybe "unreadable" Hash.strHash text ^ " " ^ debug s.mode
+            , modified = s.modified
+            }
+      Directory -> pure { was = "directory", modified = 0 }
+      _ -> pure { was = "other", modified = 0 }
+
+ofListing : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e State
+ofListing p = do
+  names <- Files.readDirectory p
+  st <- Files.pathStatus p
+  pure (case names of
+    Nothing -> absent
+    Just ns ->
+      { was = Hash.strHash (String.join "\n" (List.keepIf (\n -> not (n == ".heff")) ns))
+      , modified = Either.fold (\why -> 0) (\(s : Status) -> s.modified) st
+      })
+
+ofProgram : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e State
+ofProgram p = do
+  st <- Files.pathStatus p
+  pure (case st of
+    Left why -> absent
+    Right s -> { was = debug s.size ^ " " ^ debug s.modified, modified = s.modified })
+
+withState : State -> State -> State
+withState a b =
+  { was = a.was ^ " " ^ b.was
+  , modified = if a.modified > b.modified then a.modified else b.modified
+  }
+
+ofTree : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> Co e State
+ofTree p = do
+  names <- Files.readDirectory p
+  case names of
+    Nothing -> ofFile p
+    Just ns -> do
+      let inner = List.keepIf (\n -> not (n == ".heff")) ns
+      states <- traverse (m := Co e) (\n -> ofTree (p ^ "/" ^ n)) inner
+      let all = List.foldl withState absent states
+      pure { all | was = Hash.strHash (String.join "\n" inner ^ all.was) }
+
+-- | where the PATH has `name`
+found : {e : HFunctor} -> {{disk : filesystem <: e}} -> String -> List String -> Co e String
+found name [] = pure name
+found name (d :: rest) = do
+  st <- Files.pathStatus (d ^ "/" ^ name)
+  case st of
+    Right _ -> pure (d ^ "/" ^ name)
+    Left _ -> found name rest
+
+stateOf : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{sys : process <: e}}
+        -> Input
+        -> Co e State
+stateOf (Contents p) = ofFile p
+stateOf (Tree p) = ofTree p
+stateOf (KindAt p) = do
+  k <- kindAt p
+  pure
+      { was = case k of
+          Just Regular -> "file"
+          Just Directory -> "directory"
+          Just _ -> "other"
+          Nothing -> absent.was
+      , modified = 0
+      }
+stateOf (Listing p) = ofListing p
+stateOf (Variable n) = do
+  v <- getEnv n
+  pure { was = maybe "unset" (\s -> "set " ^ Hash.strHash s) v, modified = 0 }
+stateOf (Program p) =
+  if String.contains "/" p then ofProgram p
+  else do
+    path <- getEnv "PATH"
+    at <- found p (String.split ":" (fromMaybe "" path))
+    ofProgram at
+
+stateIn : {e : HFunctor}
+        -> {{disk : filesystem <: e}}
+        -> {{sys : process <: e}}
+        -> Known
+        -> String
+        -> Co e (Known, State)
+stateIn known said = case OrdMap.lookup said known of
+  Just s -> pure (known, s)
+  Nothing -> case readInput said of
+    Nothing -> pure (known, absent)
+    Just i -> do
+      s <- stateOf i
+      pure (OrdMap.insert said s known, s)
+
+-- A pass, kept
+--------------------------------------------------------------------------------
+
+-- | `inputs`: each, and how it was
+type Pass = { key : String, inputs : List (String, String), said : String }
+
+passText : Pass -> String
+passText p =
+  String.join
+    "\n"
+    (p.key :: List.append (List.map (\(i, was) -> was ^ "\t" ^ i) p.inputs) ["", p.said])
+
+inputRead : String -> Maybe (String, String)
+inputRead line = case String.indexOf "\t" 0 line of
+  Just i -> Just (String.slice (i + 1) (String.length line) line, String.slice 0 i line)
+  Nothing -> Nothing
+
+-- | >>> maybe ([] : List String) (\(p : Pass) -> [p.key, p.said, debug p.inputs]) (passRead (passText { key = "k", inputs = [("f /a b", "1 2")], said = "x\n\ny" }))
+-- | ["k", "x\n\ny", "[MkPair (\"f /a b\") (\"1 2\")]"]
+-- | >>> maybe ([] : List String) (\(p : Pass) -> [p.key]) (passRead "")
+-- | []
+passRead : String -> Maybe Pass
+passRead text = case String.indexOf "\n\n" 0 text of
+  Nothing -> Nothing
+  Just i -> case String.split "\n" (String.slice 0 i text) of
+    key :: lines ->
+      Just
+        { key = key
+        , inputs = List.mapMaybe inputRead lines
+        , said = String.slice (i + 2) (String.length text) text
+        }
+    _ -> Nothing
+
+same : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> {{sys : process <: e}}
+     -> Known
+     -> List (String, String)
+     -> Co e (Known, Bool)
+same known [] = pure (known, True)
+same known ((i, was) :: rest) = do
+  (known2, s) <- stateIn known i
+  if s.was == was then same known2 rest else pure (known2, False)
+
+-- | what a test said as it passed, kept at `at` under `key`, where
+-- | nothing it went by has changed
+stillHolds : {e : HFunctor}
+           -> {{disk : filesystem <: e}}
+           -> {{sys : process <: e}}
+           -> Known
+           -> String
+           -> String
+           -> Co e (Known, Maybe String)
+stillHolds known at key = do
+  text <- Files.readFile at
+  case maybe Nothing passRead text of
+    Nothing -> pure (known, Nothing)
+    Just p ->
+      if not (p.key == key) then pure (known, Nothing)
+      else do
+        (known2, ok) <- same known p.inputs
+        pure (known2, if ok then Just p.said else Nothing)
+
+-- | what is heff's own to make again, of what was noted as it was made
+-- | >>> List.map (madeByHeff "/r/.heff/lib") ["f /p/.heff/cache/x", "f /r/.heff/lib/co.hf", "f /p/a.hf"]
+-- | [True, False, False]
+madeByHeff : String -> String -> Bool
+madeByHeff lib said = String.contains "/.heff/" said && not (String.contains lib said)
+
+type Went = { lib : String, temporary : String, begun : Int }
+
+-- | `Nothing`: one changed since the run began, which may have gone by
+-- | what it was before
+states : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> {{sys : process <: e}}
+       -> Went
+       -> Known
+       -> List String
+       -> List (String, String)
+       -> Co e (Known, Maybe (List (String, String)))
+states w known [] acc = pure (known, Just (List.reverse acc))
+states w known (i :: rest) acc =
+  if madeByHeff w.lib i then states w known rest acc
+  else do
+    (known2, s) <- stateIn known i
+    if s.modified >= w.begun then pure (known2, Nothing)
+    else if s.was == absent.was && String.contains w.temporary i
+    then states w known2 rest acc
+    else states w known2 rest ((i, s.was) :: acc)
+
+keep : {e : HFunctor}
+     -> {{disk : filesystem <: e}}
+     -> {{sys : process <: e}}
+     -> Went
+     -> Known
+     -> String
+     -> String
+     -> List String
+     -> String
+     -> Co e Known
+keep w known at key inputs said = do
+  (known2, now) <- states w known inputs Nil
+  case now of
+    Nothing -> pure known2
+    Just is -> do
+      _ <- Files.tried do
+        f <- File.open (access := Write { exists = Truncate }) at
+        Port.write f (passText { key = key, inputs = is, said = said })
+        Port.close f
+      pure known2

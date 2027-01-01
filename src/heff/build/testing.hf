@@ -6,9 +6,11 @@ import exception
 import heff.build.commands
 import heff.build.driver as Driver
 import heff.build.identity as Identity
+import heff.build.kept as Kept
 import heff.build.load as Load
 import heff.build.session as Session
 import heff.build.watch as Watch
+import heff.compile.glue as Glue
 import heff.lsp.report as Report
 import heff.syntax.import as Import
 import heff.util.files as Files
@@ -35,6 +37,7 @@ type TestRes =
   , tests : Int
   , testsFailed : Int
   , testsSkipped : Int
+  , testsKept : Int
   }
 
 noRes : TestRes
@@ -47,6 +50,7 @@ noRes =
   , tests = 0
   , testsFailed = 0
   , testsSkipped = 0
+  , testsKept = 0
   }
 
 addRes : TestRes -> TestRes -> TestRes
@@ -59,6 +63,7 @@ addRes a b =
   , tests = a.tests + b.tests
   , testsFailed = a.testsFailed + b.testsFailed
   , testsSkipped = a.testsSkipped + b.testsSkipped
+  , testsKept = a.testsKept + b.testsKept
   }
 
 uncheckedRes : String -> TestRes
@@ -67,14 +72,25 @@ uncheckedRes why = { noRes | files = 1, unchecked = [why] }
 expectedRes : TestRes
 expectedRes = { noRes | files = 1, expectErrors = 1 }
 
-type TestOpts = { seed : Int, pattern : String, jobs : Int, update : Bool, fuel : Bool }
+-- | `all`: none is taken as it passed before
+type TestOpts =
+  { seed : Int
+  , pattern : String
+  , jobs : Int
+  , update : Bool
+  , all : Bool
+  , fuel : Bool
+  }
+
+-- | `version`: a hash of what it is made of
+type Integration = { name : String, limit : Int, version : String }
 
 type Pending =
   { file : String
   , wrong : List String
   , reports : List Driver.TestReport
   , outcomes : List Driver.TestOutcome
-  , integrations : List (String, Int)
+  , integrations : List Integration
   , loaded : Load.Loaded
   , checked : Driver.Checked
   }
@@ -143,6 +159,7 @@ ranLine : Driver.TestOutcome -> String
 ranLine o =
   (if o.ok then "  ok    " else "  FAIL  ")
   ^ o.name
+  ^ (if o.kept then "  (as before)" else "")
   ^ (if not o.property then ""
      else if o.ok then "  (" ^ statistic o ^ ")"
      else "  (failed after "
@@ -202,6 +219,13 @@ skippedOutcomes os =
     (\(o : Driver.TestOutcome) -> maybe False (\why -> True) o.skipped)
     os
 
+keptOutcomes : List Driver.TestOutcome -> List Driver.TestOutcome
+keptOutcomes os = List.keepIf (\(o : Driver.TestOutcome) -> o.kept) os
+
+keptSaid : Int -> String
+keptSaid 0 = ""
+keptSaid n = " (" ^ debug n ^ " as before)"
+
 skippedSaid : Int -> String
 skippedSaid 0 = ""
 skippedSaid n = ", " ^ debug n ^ " skipped"
@@ -216,6 +240,7 @@ testsSaid os =
      - List.length (skippedOutcomes os))
   ^ "/"
   ^ debug (List.length os)
+  ^ keptSaid (List.length (keptOutcomes os))
   ^ skippedSaid (List.length (skippedOutcomes os))
 
 testReport : {e : HFunctor}
@@ -251,6 +276,224 @@ testReport f wrong ts os = do
       , tests = List.length os
       , testsFailed = List.length (badOutcomes os)
       , testsSkipped = List.length (skippedOutcomes os)
+      , testsKept = List.length (keptOutcomes os)
+      }
+
+testDir : Load.Paths -> String -> String
+testDir paths name = Load.under paths (Load.under paths paths.root ".heff/test") name
+
+brokenTest : String -> String -> Driver.TestOutcome
+brokenTest name why =
+  { name = name
+  , ok = False
+  , skipped = Nothing
+  , property = False
+  , runs = 0
+  , discarded = 0
+  , shrinks = 0
+  , labels = Nil
+  , notes = Nil
+  , failure = Just (FailBecause why)
+  , seed = 0
+  , goldens = Nil
+  , kept = False
+  }
+
+jsonOf : Maybe String -> Maybe JSON.Json
+jsonOf Nothing = Nothing
+jsonOf (Just t) = Either.fold (\why -> Nothing) Just (JSON.parse t)
+
+jsonText : JSON.Json -> String
+jsonText (JString t) = t
+jsonText _ = ""
+
+jsonGolden : JSON.Json -> (String, String)
+jsonGolden (JArray (n :: t :: _)) = (jsonText n, jsonText t)
+jsonGolden _ = ("", "")
+
+jsonFailure : JSON.Json -> Maybe Driver.TestFailure
+jsonFailure j = case JSON.str ["because"] j of
+  Just why -> Just (FailBecause why)
+  Nothing -> case JSON.arr ["differ"] j of
+    Just (expected :: got :: _) -> Just (FailDiffer (jsonText expected) (jsonText got))
+    _ -> Nothing
+
+outcomeOfJson : String -> JSON.Json -> Driver.TestOutcome
+outcomeOfJson name j =
+  { name = name
+  , ok = fromMaybe False (JSON.bool ["ok"] j)
+  , skipped = JSON.str ["skipped"] j
+  , property = False
+  , runs = 1
+  , discarded = 0
+  , shrinks = 0
+  , labels = Nil
+  , notes = List.map jsonText (fromMaybe Nil (JSON.arr ["notes"] j))
+  , failure = case JSON.at ["failure"] j of
+      Just f -> jsonFailure f
+      Nothing -> Nothing
+  , seed = 0
+  , goldens = List.map jsonGolden (fromMaybe Nil (JSON.arr ["goldens"] j))
+  , kept = False
+  }
+
+-- The tests that only compute
+--------------------------------------------------------------------------------
+
+type Computed = { outcomes : List Driver.TestOutcome, integrations : List Integration }
+
+noneComputed : Computed
+noneComputed = { outcomes = Nil, integrations = Nil }
+
+goldenJson : (String, String) -> JSON.Json
+goldenJson (n, t) = JArray [JSON.jstr n, JSON.jstr t]
+
+labelJson : (String, Int) -> JSON.Json
+labelJson (l, n) = JArray [JSON.jstr l, JSON.num n]
+
+passedJson : Driver.TestOutcome -> JSON.Json
+passedJson o =
+  JSON.obj
+    [ JSON.kv "name" (JSON.jstr o.name)
+    , JSON.kv "property" (JBool o.property)
+    , JSON.kv "runs" (JSON.num o.runs)
+    , JSON.kv "discarded" (JSON.num o.discarded)
+    , JSON.kv "labels" (JArray (List.map labelJson o.labels))
+    , JSON.kv "notes" (JArray (List.map JSON.jstr o.notes))
+    , JSON.kv "seed" (JSON.num o.seed)
+    , JSON.kv "goldens" (JArray (List.map goldenJson o.goldens))
+    ]
+
+jsonLabel : JSON.Json -> (String, Int)
+jsonLabel (JArray (l :: n :: _)) = (jsonText l, fromMaybe 0 (JSON.int [] n))
+jsonLabel _ = ("", 0)
+
+passedOfJson : JSON.Json -> Driver.TestOutcome
+passedOfJson j =
+  { name = fromMaybe "" (JSON.str ["name"] j)
+  , ok = True
+  , skipped = Nothing
+  , property = fromMaybe False (JSON.bool ["property"] j)
+  , runs = fromMaybe 0 (JSON.int ["runs"] j)
+  , discarded = fromMaybe 0 (JSON.int ["discarded"] j)
+  , shrinks = 0
+  , labels = List.map jsonLabel (fromMaybe Nil (JSON.arr ["labels"] j))
+  , notes = List.map jsonText (fromMaybe Nil (JSON.arr ["notes"] j))
+  , failure = Nothing
+  , seed = fromMaybe 0 (JSON.int ["seed"] j)
+  , goldens = List.map jsonGolden (fromMaybe Nil (JSON.arr ["goldens"] j))
+  , kept = True
+  }
+
+runJson : Driver.TestsRun -> JSON.Json
+runJson r =
+  JSON.obj
+    [ JSON.kv "outcomes" (JArray (List.map passedJson r.outcomes))
+    , JSON.kv "integrations" (JArray (List.map labelJson r.integrations))
+    ]
+
+runOfJson : JSON.Json -> Driver.TestsRun
+runOfJson j =
+  { outcomes = List.map passedOfJson (fromMaybe Nil (JSON.arr ["outcomes"] j))
+  , integrations = List.map jsonLabel (fromMaybe Nil (JSON.arr ["integrations"] j))
+  }
+
+-- | a test the file defines, a hash of what it is made of, and where what
+-- | it came to is kept
+type Defined = { own : Driver.Own, version : String, at : String }
+
+keptDir : Load.Paths -> String
+keptDir paths = testDir paths "kept"
+
+definedIn : String -> Load.Paths -> TestOpts -> Driver.Checked -> List Defined
+definedIn heff paths opts c =
+  let ts = Driver.testsOf c in
+  List.zipWith
+    (\(o : Driver.Own) v ->
+       { own = o
+       , version = Hash.strHash (heff ^ " " ^ debug opts.fuel ^ " " ^ v)
+       , at =
+           Load.under
+             paths
+             (keptDir paths)
+             (Hash.strHash (o.key ^ "\n" ^ opts.pattern ^ "\n" ^ debug opts.seed))
+       })
+    ts
+    (Kept.versionsOf
+       c.top.globals
+       Kept.noFacts
+       (List.map (\(o : Driver.Own) -> o.key) ts))
+
+runBefore : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> TestOpts
+          -> Defined
+          -> Co e (Maybe Driver.TestsRun)
+runBefore opts d =
+  if opts.all then pure Nothing
+  else do
+    (known, said) <- Kept.stillHolds Kept.noKnown d.at d.version
+    pure (maybe Nothing (\j -> Just (runOfJson j)) (jsonOf said))
+
+runKept : {e : HFunctor}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> Defined
+        -> Driver.TestsRun
+        -> Co e Unit
+runKept d r =
+  if List.all (\(o : Driver.TestOutcome) -> o.ok && o.skipped == Nothing) r.outcomes
+  then do
+    _ <-
+      Kept.keep
+        { lib = "", temporary = "", begun = 1 }
+        Kept.noKnown
+        d.at
+        d.version
+        Nil
+        (JSON.stringify (runJson r))
+    pure ()
+  else pure ()
+
+withVersion : Defined -> Driver.TestsRun -> Computed
+withVersion d r =
+  { outcomes = r.outcomes
+  , integrations =
+      List.map
+        (\(i : (String, Int)) -> { name = fst i, limit = snd i, version = d.version })
+        r.integrations
+  }
+
+-- | each test's, those kept as they were and the others run now
+runsOf : List (Defined, Maybe Driver.TestsRun) -> List Driver.TestsRun -> List Computed
+runsOf ((d, Just r) :: rest) now = withVersion d r :: runsOf rest now
+runsOf ((d, Nothing) :: rest) (r :: now) = withVersion d r :: runsOf rest now
+runsOf _ _ = Nil
+
+computedTests : {e : HFunctor}
+              -> {{self : Identity.identity <: e}}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> TestOpts
+              -> Load.Loaded
+              -> Driver.Checked
+              -> Co e Computed
+computedTests opts l c = do
+  heff <- Identity.compilerIdentity
+  before <-
+    traverse
+      (m := Co e)
+      (\d -> bind (runBefore opts d) (\r -> pure (d, r)))
+      (definedIn heff l.paths opts c)
+  let left = List.mapMaybe (\(d, r) -> maybe (Just d) (\_ -> Nothing) r) before
+  let now = Driver.runTests opts.pattern opts.seed c (List.map (\(d : Defined) -> d.own) left)
+  _ <- Files.makeDirectory (keptDir l.paths)
+  _ <- traverse (m := Co e) (\(d, r) -> runKept d r) (List.zip left now)
+  let each = runsOf before now
+  pure
+      { outcomes = List.concatMap (\(r : Computed) -> r.outcomes) each
+      , integrations = List.concatMap (\(r : Computed) -> r.integrations) each
       }
 
 firstWrong : String -> List String -> List Driver.Checked -> String
@@ -261,7 +504,7 @@ pendingOf : String
           -> List String
           -> Load.Loaded
           -> Driver.Checked
-          -> Driver.TestsRun
+          -> Computed
           -> Pending
 pendingOf f wrong l c run =
   { file = f
@@ -282,7 +525,10 @@ selectedOf opts p =
   else Pend p
 
 testCheckedFile : {e : HFunctor}
+                -> {{self : Identity.identity <: e}}
                 -> {{io : stdio <: e}}
+                -> {{sys : process <: e}}
+                -> {{disk : filesystem <: e}}
                 -> {{rep : Report.report <: e}}
                 -> TestOpts
                 -> String
@@ -296,23 +542,11 @@ testCheckedFile opts f l cs = do
       print ("FAIL  " ^ f ^ "  0/0")
       pure (Settled (uncheckedRes (firstWrong f l.errors cs)))
     Just c ->
-      pure
-        (if List.null l.errors && bad == 0
-         then selectedOf
-             opts
-             (pendingOf
-                f
-                Nil
-                l
-                c
-                (Driver.runTests opts.pattern opts.seed c))
-         else Pend
-             (pendingOf
-                f
-                [firstWrong f l.errors cs]
-                l
-                c
-                { outcomes = Nil, integrations = Nil }))
+      if List.null l.errors && bad == 0
+      then do
+        run <- computedTests opts l c
+        pure (selectedOf opts (pendingOf f Nil l c run))
+      else pure (Pend (pendingOf f [firstWrong f l.errors cs] l c noneComputed))
 
 expectErrorsLine : String
 expectErrorsLine = "-- test: expect errors"
@@ -486,6 +720,7 @@ outcomeFailed : Driver.TestOutcome
 outcomeFailed o note why =
   { o
   | ok = False
+  , kept = False
   , skipped = Nothing
   , notes = o.notes ++ [note]
   , failure = Just why
@@ -678,55 +913,6 @@ programLoaded p l =
         [programSource p.suites]
   }
 
-brokenTest : String -> String -> Driver.TestOutcome
-brokenTest name why =
-  { name = name
-  , ok = False
-  , skipped = Nothing
-  , property = False
-  , runs = 0
-  , discarded = 0
-  , shrinks = 0
-  , labels = Nil
-  , notes = Nil
-  , failure = Just (FailBecause why)
-  , seed = 0
-  , goldens = Nil
-  }
-
-jsonText : JSON.Json -> String
-jsonText (JString t) = t
-jsonText _ = ""
-
-jsonGolden : JSON.Json -> (String, String)
-jsonGolden (JArray (n :: t :: _)) = (jsonText n, jsonText t)
-jsonGolden _ = ("", "")
-
-jsonFailure : JSON.Json -> Maybe Driver.TestFailure
-jsonFailure j = case JSON.str ["because"] j of
-  Just why -> Just (FailBecause why)
-  Nothing -> case JSON.arr ["differ"] j of
-    Just (expected :: got :: _) -> Just (FailDiffer (jsonText expected) (jsonText got))
-    _ -> Nothing
-
-outcomeOfJson : String -> JSON.Json -> Driver.TestOutcome
-outcomeOfJson name j =
-  { name = name
-  , ok = fromMaybe False (JSON.bool ["ok"] j)
-  , skipped = JSON.str ["skipped"] j
-  , property = False
-  , runs = 1
-  , discarded = 0
-  , shrinks = 0
-  , labels = Nil
-  , notes = List.map jsonText (fromMaybe Nil (JSON.arr ["notes"] j))
-  , failure = case JSON.at ["failure"] j of
-      Just f -> jsonFailure f
-      Nothing -> Nothing
-  , seed = 0
-  , goldens = List.map jsonGolden (fromMaybe Nil (JSON.arr ["goldens"] j))
-  }
-
 outcomeVariable : String
 outcomeVariable = "HEFF_TEST_OUTCOME"
 
@@ -775,11 +961,27 @@ ranSubtests (Just text) = subtestsOfJson (JSON.parse text)
 -- | `env` sets `HEFF` and `HEFF_TEST_ROOT`, so that a test of heff runs
 -- | the heff tested, on the project's files; and `HEFF_TEST_JOBS`, 1, so
 -- | that a `heff test` it runs takes no more than its own slot
-type Launch = { program : String, module : String, env : List (String, String) }
+type Launch = { program : String, env : List (String, String) }
+
+-- | of a suite none of whose tests is run
+noLaunch : Launch
+noLaunch = { program = "", env = Nil }
+
+-- | `also`: what the suite's program goes by besides its definitions;
+-- | `Nothing` where it runs C of the project's own, whose reads are not
+-- | noted
+type Origin =
+  { suite : Int
+  , module : String
+  , also : Maybe (List String)
+  , dir : String
+  , lib : String
+  }
 
 type Job =
   { owner : Int
-  , launch : Launch
+  , origin : Origin
+  , version : String
   , place : List Int
   , top : String
   , path : List String
@@ -805,11 +1007,15 @@ subtestJobs sel j k (n :: rest) =
     :: subtestJobs sel j (k + 1) rest
   else subtestJobs sel j (k + 1) rest
 
+-- | a run that passed, all it went by seen
+type Passed = { job : Job, begun : Int, temporary : String, inputs : List String, said : String }
+
 type Finished =
   { owner : Int
   , place : List Int
   , outcome : Driver.TestOutcome
   , next : List Job
+  , passed : Maybe Passed
   }
 
 brokenJob : Job -> String -> Finished
@@ -818,24 +1024,72 @@ brokenJob j why =
   , place = j.place
   , outcome = brokenTest (jobName j) why
   , next = Nil
+  , passed = Nothing
   }
+
+readsVariable : String
+readsVariable = "HEFF_READS"
+
+-- | beside `dir`, as `outcomeFile` is
+readsFile : String -> String
+readsFile dir = dir ^ ".reads"
+
+-- | what `heff test` itself sets for each test
+givenVariables : List String
+givenVariables =
+  List.map
+    (\n -> "e " ^ n)
+    [outcomeVariable, readsVariable, "HEFF", "HEFF_TEST_ROOT", "HEFF_TEST_JOBS"]
+
+passedOf : String
+         -> Job
+         -> String
+         -> Int
+         -> Maybe String
+         -> Maybe String
+         -> Driver.TestOutcome
+         -> Maybe Passed
+passedOf heff j dir begun reads said o =
+  if not o.ok || not (o.skipped == Nothing) then Nothing
+  else case j.origin.also of
+    Nothing -> Nothing
+    Just also -> case Kept.inputsSeen heff (fromMaybe "" reads) of
+      Nothing -> Nothing
+      Just seen ->
+        Just
+          { job = j
+          , begun = begun
+          , temporary = dir
+          , inputs =
+              List.append
+                also
+                (List.keepIf (\i -> not (List.elem i givenVariables)) seen)
+          , said = fromMaybe "" said
+          }
 
 endedJob : {e : HFunctor}
          -> {{disk : filesystem <: e}}
          -> List Regex.Regex
+         -> Launch
          -> Job
          -> String
+         -> Int
          -> Ran
          -> Co e Finished
-endedJob sel j dir ran = do
+endedJob sel launch j dir begun ran = do
   gone <- Files.remove dir
   said <- Files.readFile (outcomeFile dir)
   told <- Files.remove (outcomeFile dir)
+  reads <- Files.readFile (readsFile dir)
+  noted <- Files.remove (readsFile dir)
+  let outcome = ranOutcome (jobName j) j.limit ran said
+  let heff = fromMaybe "" (List.lookup "HEFF" launch.env)
   pure
       { owner = j.owner
       , place = j.place
-      , outcome = ranOutcome (jobName j) j.limit ran said
+      , outcome = outcome
       , next = subtestJobs sel j 0 (ranSubtests said)
+      , passed = passedOf heff j dir begun reads said outcome
       }
 
 -- in a process group of its own, so that what it starts is killed
@@ -846,22 +1100,28 @@ ranJob : {e : HFunctor}
        -> {{ex : exception ProcessError <: e}}
        -> {{cu : Custodian.custodian <: e}}
        -> List Regex.Regex
+       -> Launch
        -> Job
        -> String
        -> Co e Finished
-ranJob sel j dir = do
+ranJob sel launch j dir = do
+  st <- Files.pathStatus dir
+  let begun = Either.fold (\why -> 0) (\(s : Status) -> s.modified) st
   try
     ran <-
       withProcess
-        { command = j.launch.program
-        , args = j.launch.module :: j.top :: j.path
+        { command = launch.program
+        , args = j.origin.module :: j.top :: j.path
         , dir = dir
-        , env = (outcomeVariable, outcomeFile dir) :: j.launch.env
+        , env =
+            (outcomeVariable, outcomeFile dir)
+            :: (readsVariable, readsFile dir)
+            :: launch.env
         , timeout = j.limit
         , group = True
         }
         (\p -> wait p)
-    endedJob sel j dir ran
+    endedJob sel launch j dir begun ran
   catch (err : ProcessError) ->
     gone <- Files.remove dir
     pure (brokenJob j ("its program could not be run: " ^ show err))
@@ -872,69 +1132,18 @@ runJob : {e : HFunctor}
        -> {{ex : exception ProcessError <: e}}
        -> {{cu : Custodian.custodian <: e}}
        -> List Regex.Regex
+       -> Launch
        -> Job
        -> Co e Finished
-runJob sel j = do
+runJob sel launch j = do
   st <- styleNow
   made <- Files.temporaryDirectory "heff-test-"
   case made of
     Left err -> pure (brokenJob j ("no directory for it: " ^ show err))
-    Right dir -> ranJob sel j (Path.render (os := st) dir)
+    Right dir -> ranJob sel launch j (Path.render (os := st) dir)
 
 nextJobs : List Finished -> List Job
 nextJobs fs = List.concatMap (\(f : Finished) -> f.next) fs
-
-runJobs : {e : HFunctor}
-        -> {{sys : process <: e}}
-        -> {{disk : filesystem <: e}}
-        -> {{ex : exception ProcessError <: e}}
-        -> {{rx : Reactor.reactor <: e}}
-        -> {{cu : Custodian.custodian <: e}}
-        -> List Regex.Regex
-        -> Int
-        -> Reactor.Group Finished
-        -> List Job
-        -> Int
-        -> List Finished
-        -> Co e (List Finished)
-runJobs sel jobs g [] 0 done = pure done
-runJobs sel jobs g [] pending done = do
-  ended <- Reactor.finished g True
-  runJobs
-      sel
-      jobs
-      g
-      (nextJobs ended)
-      (pending - List.length ended)
-      (List.append ended done)
-runJobs sel jobs g (j :: rest) pending done =
-  if pending < jobs
-  then do
-    begun <- Reactor.start g (runJob sel j)
-    case begun of
-      Just f -> runJobs sel jobs g (List.append rest f.next) pending (f :: done)
-      Nothing -> runJobs sel jobs g rest (pending + 1) done
-  else do
-    ended <- Reactor.finished g True
-    runJobs
-        sel
-        jobs
-        g
-        (List.append (j :: rest) (nextJobs ended))
-        (pending - List.length ended)
-        (List.append ended done)
-
-jobsOf : Int -> Launch -> Int -> List (String, Int) -> List Job
-jobsOf owner launch i [] = Nil
-jobsOf owner launch i ((name, limit) :: rest) =
-  { owner = owner
-  , launch = launch
-  , place = [i]
-  , top = name
-  , path = Nil
-  , limit = limit
-  }
-  :: jobsOf owner launch (i + 1) rest
 
 patternLevels : String -> List Regex.Regex
 patternLevels p =
@@ -943,12 +1152,152 @@ patternLevels p =
     Left why -> Nil
     Right sel -> sel
 
+jobAt : Job -> String
+jobAt j =
+  HostPath.join
+    Posix
+    j.origin.dir
+    (Hash.strHash (String.join "\n" (j.origin.module :: j.top :: j.path)))
+
+jobKey : Job -> String
+jobKey j = j.version ^ " " ^ debug j.limit
+
+-- | the job as it passed before, where nothing it went by has changed
+doneBefore : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> TestOpts
+           -> Kept.Known
+           -> Job
+           -> Co e (Kept.Known, Maybe Finished)
+doneBefore opts known j =
+  if opts.all then pure (known, Nothing)
+  else do
+    (known2, said) <- Kept.stillHolds known (jobAt j) (jobKey j)
+    pure
+        ( known2
+        , case jsonOf said of
+            Nothing -> Nothing
+            Just o ->
+              Just
+                { owner = j.owner
+                , place = j.place
+                , outcome = { (outcomeOfJson (jobName j) o) | kept = True }
+                , next = subtestJobs (patternLevels opts.pattern) j 0 (ranSubtests said)
+                , passed = Nothing
+                }
+        )
+
+keptJobs : {e : HFunctor}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> Kept.Known
+         -> List Finished
+         -> Co e Kept.Known
+keptJobs known [] = pure known
+keptJobs known (f :: rest) = case f.passed of
+  Nothing -> keptJobs known rest
+  Just p -> do
+    known2 <-
+      Kept.keep
+        { lib = p.job.origin.lib, temporary = p.temporary, begun = p.begun }
+        known
+        (jobAt p.job)
+        (jobKey p.job)
+        p.inputs
+        p.said
+    keptJobs known2 rest
+
+-- | the jobs done before, and theirs, and those left to run
+type Sorted = { done : List Finished, left : List Job, known : Kept.Known }
+
+sortedJobs : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> TestOpts
+           -> List Job
+           -> Sorted
+           -> Co e Sorted
+sortedJobs opts [] acc = pure acc
+sortedJobs opts (j :: rest) acc = do
+  (known, before) <- doneBefore opts acc.known j
+  case before of
+    Just f ->
+      sortedJobs
+        opts
+        (List.append f.next rest)
+        { acc | done = f :: acc.done, known = known }
+    Nothing -> sortedJobs opts rest { acc | left = j :: acc.left, known = known }
+
+noneSorted : Sorted
+noneSorted = { done = Nil, left = Nil, known = Kept.noKnown }
+
+launchOf : List (Int, Launch) -> Job -> Launch
+launchOf ls j = fromMaybe noLaunch (List.lookup j.owner ls)
+
+runJobs : {e : HFunctor}
+        -> {{sys : process <: e}}
+        -> {{disk : filesystem <: e}}
+        -> {{ex : exception ProcessError <: e}}
+        -> {{rx : Reactor.reactor <: e}}
+        -> {{cu : Custodian.custodian <: e}}
+        -> TestOpts
+        -> List (Int, Launch)
+        -> Reactor.Group Finished
+        -> List Job
+        -> Int
+        -> Kept.Known
+        -> List Finished
+        -> Co e (List Finished)
+runJobs opts ls g [] 0 known done = pure done
+runJobs opts ls g queue pending known done =
+  if List.null queue || pending >= opts.jobs
+  then do
+    ended <- Reactor.finished g True
+    known2 <- keptJobs known ended
+    s <- sortedJobs opts (nextJobs ended) { done = Nil, left = Nil, known = known2 }
+    runJobs
+        opts
+        ls
+        g
+        (List.append queue (List.reverse s.left))
+        (pending - List.length ended)
+        s.known
+        (List.append s.done (List.append ended done))
+  else case queue of
+    [] -> pure done
+    j :: rest -> do
+      begun <- Reactor.start g (runJob (patternLevels opts.pattern) (launchOf ls j) j)
+      case begun of
+        Nothing -> runJobs opts ls g rest (pending + 1) known done
+        Just f -> do
+          known2 <- keptJobs known [f]
+          s <- sortedJobs opts f.next { done = Nil, left = Nil, known = known2 }
+          runJobs
+              opts
+              ls
+              g
+              (List.append rest (List.reverse s.left))
+              pending
+              s.known
+              (List.append s.done (f :: done))
+
+jobsOf : Origin -> Int -> List Integration -> List Job
+jobsOf origin i [] = Nil
+jobsOf origin i (t :: rest) =
+  { owner = origin.suite
+  , origin = origin
+  , version = t.version
+  , place = [i]
+  , top = t.name
+  , path = Nil
+  , limit = t.limit
+  }
+  :: jobsOf origin (i + 1) rest
+
 pathOr : Path.Style -> String -> Either FileError Path.Path -> String
 pathOr st given (Left err) = given
 pathOr st given (Right real) = Path.render (os := st) real
-
-testDir : Load.Paths -> String -> String
-testDir paths name = Load.under paths (Load.under paths paths.root ".heff/test") name
 
 -- | a directory for each set of files, so that runs of different files
 -- | at once do not write over each other
@@ -1032,7 +1381,7 @@ unbuilt opts why b s = do
       opts
       s.pending
       (List.map
-         (\(i : (String, Int)) -> brokenTest (fst i) ("its program could not be built: " ^ why))
+         (\(i : Integration) -> brokenTest i.name ("its program could not be built: " ^ why))
          s.pending.integrations)
   pure { b | res = addRes b.res r }
 
@@ -1054,7 +1403,6 @@ builtWith paths program b suites = do
       , pending = s.pending
       , launch =
           { program = pathOr paths.style "" real
-          , module = suiteModule s
           , env =
               [ ("HEFF", pathOr paths.style self heff)
               , ("HEFF_TEST_ROOT", pathOr paths.style paths.root root)
@@ -1156,12 +1504,6 @@ buildPrograms opts (p :: rest) b k = case p.suites of
         buildPrograms opts rest b2 k)
   _ -> buildAlone opts p.suites b (\b2 -> buildPrograms opts rest b2 k)
 
-readyJobs : List Ready -> List Job
-readyJobs rs =
-  List.concatMap
-    (\(r : Ready) -> jobsOf r.at r.launch 0 r.pending.integrations)
-    rs
-
 outcomesOf : Int -> List Finished -> List Driver.TestOutcome
 outcomesOf at fs =
   List.map
@@ -1196,26 +1538,81 @@ runReady : {e : HFunctor}
          -> {{cu : Custodian.custodian <: e}}
          -> TestOpts
          -> List Ready
+         -> Sorted
          -> TestRes
          -> Co e TestRes
-runReady opts [] acc = pure acc
-runReady opts ready acc = do
-  task <- Progress.start Progress.root "integration tests" 0
-  g <- Reactor.open
-  done <- runJobs (patternLevels opts.pattern) opts.jobs g (readyJobs ready) 0 Nil
-  Reactor.close g
-  Progress.end task
-  reportReady opts done ready acc
+runReady opts ready s acc =
+  if List.null s.left then reportReady opts s.done ready acc
+  else do
+    task <- Progress.start Progress.root "integration tests" 0
+    g <- Reactor.open
+    done <-
+      runJobs
+        opts
+        (List.map (\(r : Ready) -> (r.at, r.launch)) ready)
+        g
+        (List.reverse s.left)
+        0
+        s.known
+        s.done
+    Reactor.close g
+    Progress.end task
+    reportReady opts done ready acc
 
-testsHeld : Int -> Int -> Int -> String
-testsHeld tests failed skipped =
-  if tests == 0 then ""
+-- | its C runtime, and the providers of its modules
+alsoOf : {e : HFunctor}
+       -> {{disk : filesystem <: e}}
+       -> String
+       -> Driver.Checked
+       -> List Driver.Source
+       -> List String
+       -> Co e (Maybe (List String))
+alsoOf lib c [] acc = pure (Just acc)
+alsoOf lib c (s :: rest) acc = do
+  let provider = Load.dropHf s.path ^ ".provider.c"
+  st <- Files.pathStatus provider
+  let has = Either.fold (\why -> False) (\_ -> True) st
+  if not s.library && (has || not (List.null (Glue.ofType c.top.globals s.module "ffi.Described")))
+  then pure Nothing
+  else alsoOf lib c rest (if has then ("f " ^ provider) :: acc else acc)
+
+originOf : {e : HFunctor}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> Suite
+         -> Co e Origin
+originOf s = do
+  lib <- libDir
+  let runtime =
+    List.map
+      (\n -> "f " ^ lib ^ "/c/" ^ n)
+      ["runtime.c", "fdlibm.c", "fuel.c", "custody.c"]
+  also <- alsoOf lib s.pending.checked s.pending.loaded.sources runtime
+  pure
+      { suite = s.at
+      , module = suiteModule s
+      , also = also
+      , dir = keptDir s.pending.loaded.paths
+      , lib = lib
+      }
+
+suiteJobs : {e : HFunctor}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> Suite
+          -> Co e (List Job)
+suiteJobs s = bind (originOf s) (\o -> pure (jobsOf o 0 s.pending.integrations))
+
+testsHeld : TestRes -> String
+testsHeld r =
+  if r.tests == 0 then ""
   else ", "
-    ^ debug (tests - failed - skipped)
+    ^ debug (r.tests - r.testsFailed - r.testsSkipped)
     ^ "/"
-    ^ debug tests
+    ^ debug r.tests
     ^ " tests hold"
-    ^ skippedSaid skipped
+    ^ keptSaid r.testsKept
+    ^ skippedSaid r.testsSkipped
 
 filesSaid : TestRes -> String
 filesSaid r =
@@ -1304,7 +1701,7 @@ testSummary opts acc = do
        ^ "/"
        ^ debug acc.total
        ^ " expectations hold"
-       ^ testsHeld acc.tests acc.testsFailed acc.testsSkipped
+       ^ testsHeld acc
        ^ filesSaid acc)
   if acc.failed > 0 || acc.testsFailed > 0 || not (List.null acc.unchecked)
   then exit 1
@@ -1328,11 +1725,22 @@ testCmd : {e : HFunctor}
         -> Co e Unit
 testCmd tk opts [] acc suites = do
   Progress.end tk
+  jobs <- traverse (m := Co e) suiteJobs suites
+  s <- sortedJobs opts (List.concatMap (\js -> js) jobs) noneSorted
+  let (toRun, settled) =
+    List.partition
+      (\(x : Suite) -> List.any (\(j : Job) -> j.owner == x.at) s.left)
+      suites
   buildPrograms
       opts
-      (programsOf suites)
-      { ready = Nil, res = acc } (\b -> do
-        res <- runReady opts (List.sortOn (\(r : Ready) -> r.at) b.ready) b.res
+      (programsOf toRun)
+      { ready =
+          List.map
+            (\(x : Suite) -> { at = x.at, pending = x.pending, launch = noLaunch })
+            settled
+      , res = acc
+      } (\b -> do
+        res <- runReady opts (List.sortOn (\(r : Ready) -> r.at) b.ready) s b.res
         testSummary opts res)
 testCmd tk opts (f :: rest) acc suites = do
   ft <- Progress.start tk f 0
@@ -1403,8 +1811,9 @@ testOptions : {e : HFunctor}
             -> Maybe String
             -> Bool
             -> Bool
+            -> Bool
             -> Co e TestOpts
-testOptions seed pattern jobs update fuel = do
+testOptions seed pattern jobs update all fuel = do
   case Regex.compileLevels (fromMaybe "" pattern) of
     Left why -> do
       printErr ("heff test: --run " ^ fromMaybe "" pattern ^ ": " ^ why)
@@ -1417,6 +1826,7 @@ testOptions seed pattern jobs update fuel = do
       , pattern = fromMaybe "" pattern
       , jobs = countOf (countOf (defaultJobs cores) env) jobs
       , update = update
+      , all = all || update
       , fuel = fuel
       }
 
@@ -1432,17 +1842,18 @@ flagged : String -> Maybe String -> List String
 flagged name Nothing = Nil
 flagged name (Just v) = [name, v]
 
--- | >>> testArgs (Just "7") Nothing (Just "2") False ["a.hf"]
+-- | >>> testArgs (Just "7") Nothing (Just "2") False False ["a.hf"]
 -- | ["test", "--seed", "7", "--jobs", "2", "a.hf"]
--- | >>> testArgs Nothing Nothing Nothing True ["a.hf"]
--- | ["test", "--fuel", "a.hf"]
+-- | >>> testArgs Nothing Nothing Nothing True True ["a.hf"]
+-- | ["test", "--all", "--fuel", "a.hf"]
 testArgs : Maybe String
          -> Maybe String
          -> Maybe String
          -> Bool
+         -> Bool
          -> List String
          -> List String
-testArgs seed pattern jobs fuel given =
+testArgs seed pattern jobs all fuel given =
   "test"
   :: List.append
     (flagged "--seed" seed)
@@ -1450,7 +1861,9 @@ testArgs seed pattern jobs fuel given =
        (flagged "--run" pattern)
        (List.append
           (flagged "--jobs" jobs)
-          (List.append (if fuel then ["--fuel"] else Nil) given)))
+          (List.append
+             (if all then ["--all"] else Nil)
+             (List.append (if fuel then ["--fuel"] else Nil) given))))
 
 heldSaid : Ran -> String
 heldSaid r = if succeeded r then "all held" else "not all held"
@@ -1504,21 +1917,22 @@ testsWatched : {e : HFunctor}
              -> Maybe String
              -> Bool
              -> Bool
+             -> Bool
              -> List String
              -> Co e Unit
-testsWatched seed pattern jobs True fuel given = do
+testsWatched seed pattern jobs True all fuel given = do
   printErr "heff test: --watch is not given with --update"
   exit 2
-testsWatched seed pattern jobs False fuel given = do
-  _ <- testOptions seed pattern jobs False fuel
+testsWatched seed pattern jobs False all fuel given = do
+  _ <- testOptions seed pattern jobs False all fuel
   _ <- testFiles given
   st <- styleNow
   stamp <- Watch.stamped st (testWatched given)
-  first <- testedAgain (testArgs seed pattern jobs fuel given) 0
+  first <- testedAgain (testArgs seed pattern jobs all fuel given) 0
   Watch.watchOver
       st
       (testWatched given)
       (\n -> pure n)
-      (testedAgain (testArgs seed pattern jobs fuel given))
+      (testedAgain (testArgs seed pattern jobs False fuel given))
       stamp
       first

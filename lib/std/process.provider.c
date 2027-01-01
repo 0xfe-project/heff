@@ -7,9 +7,6 @@
 #include <time.h>
 #include <unistd.h>
 #endif
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
 #include <sys/event.h>
 #define HEFF_KQUEUE 1
@@ -19,22 +16,7 @@
 
 static V heff_program_path(void) {
   char buf[4096];
-#if defined(_WIN32)
-  DWORD n = GetModuleFileNameA(NULL, buf, sizeof buf);
-  if (n == 0 || n >= sizeof buf) return heff_str_text(heff_argv[0]);
-  return heff_str_text(buf);
-#elif defined(__APPLE__)
-  uint32_t n = sizeof buf;
-  if (_NSGetExecutablePath(buf, &n) != 0) return heff_str_text(heff_argv[0]);
-#else
-  ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-  if (n < 0) return heff_str_text(heff_argv[0]);
-  buf[n] = 0;
-#endif
-#ifndef _WIN32
-  char real[4096];
-  return heff_str_text(realpath(buf, real) ? real : buf);
-#endif
+  return heff_str_text(heff_program_file(buf));
 }
 
 static char **heff_argv_of(const char *first, V l) {
@@ -822,6 +804,7 @@ static HeffSub *heff_sub_spawn(HeffInvocation *v, int *err, int *at_dir) {
     heff_sub_free(s);
     return NULL;
   }
+  heff_note_started(pid, v->as[0]);
   s->pid = pid;
   s->group = v->group;
   s->out.fd = heff_nonblock(po[0]);
@@ -1427,6 +1410,7 @@ static V heff_provider_process(V p, V k) {
     V f = heff_dup(heff_field(p, 1));
     heff_drop(p);
     const char *v = name ? getenv(name) : NULL;
+    if (name) heff_note('e', name);
     free(name);
     V x = heff_answer(f, v ? heff_just(heff_str_text(v)) : heff_nothing);
     return heff_tail(k, 1, &x);
@@ -1667,6 +1651,7 @@ static V heff_provider_process(V p, V k) {
       HANDLE h = heff_spawn(as, GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE));
       if (h) heff_exit((int)heff_wait(h));
 #else
+      heff_note_started(getpid(), c);
       if (chdir(heff_working_dir()) == 0) execvp(c, as);
 #endif
     }

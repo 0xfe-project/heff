@@ -75,6 +75,9 @@ extern char **environ;
 #endif
 #endif
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -6724,6 +6727,68 @@ HEFF_FN int heff_working_dir_set(char *dir) {
   return 1;
 }
 
+// What a program goes by, noted (#217)
+// ---------------------------------------------------------------------
+//
+// `heff test` keeps a test's pass until what the test went by changes.
+// It names a file in HEFF_READS, and each heff program the test runs
+// adds to it, a line each: itself (`s`, its pid and its file), a program
+// it starts (`r`, that one's pid, its own, the name), a path it looks at
+// (`f`), a directory it lists (`l`), a variable it reads (`e`), and that
+// it goes by what cannot be noted (`u`).  A program started that does
+// not say `s` is one whose reads are not known.
+#ifdef _WIN32
+static inline void heff_note(char kind, const char *what) { (void)kind; (void)what; }
+#else
+HEFF_VAR(int heff_notes_at);
+
+HEFF_FN void heff_note_line(char kind, const char *what) {
+  size_t n = strlen(what);
+  if (strchr(what, '\n') || n > 4000) { kind = 'u'; n = 0; }
+  char line[4096];
+  line[0] = kind;
+  line[1] = ' ';
+  memcpy(line + 2, what, n);
+  line[n + 2] = '\n';
+  (void)!write(heff_notes_at - 1, line, n + 3);
+}
+
+static inline void heff_note(char kind, const char *what) {
+  if (heff_notes_at) heff_note_line(kind, what);
+}
+
+HEFF_FN void heff_note_started(pid_t pid, const char *name) {
+  if (!heff_notes_at) return;
+  char line[4096];
+  snprintf(line, sizeof line, "%ld %ld %s", (long)pid, (long)getpid(), name);
+  heff_note('r', line);
+}
+#endif
+
+HEFF_VAR(int heff_argc);
+HEFF_VAR(char **heff_argv);
+
+// (the program's own file, its links resolved, in `buf`; or its name as
+// it was called)
+HEFF_FN const char *heff_program_file(char buf[4096]) {
+#if defined(_WIN32)
+  DWORD n = GetModuleFileNameA(NULL, buf, 4096);
+  return n == 0 || n >= 4096 ? heff_argv[0] : buf;
+#else
+  char at[4096];
+#if defined(__APPLE__)
+  uint32_t n = sizeof at;
+  if (_NSGetExecutablePath(at, &n) != 0) return heff_argv[0];
+#else
+  ssize_t n = readlink("/proc/self/exe", at, sizeof at - 1);
+  if (n < 0) return heff_argv[0];
+  at[n] = 0;
+#endif
+  if (!realpath(at, buf)) memcpy(buf, at, sizeof at);
+  return buf;
+#endif
+}
+
 #ifndef _WIN32
 // (each descriptor the program makes is closed in a program it runs,
 // marked so as it is made: by the call making it, where the system has
@@ -6835,6 +6900,7 @@ HEFF_FN pid_t heff_exec_in_dir(char **as, char **env, int in, int out, int err, 
   } else e = errno;
   close(px[0]);
   if (pid < 0) errno = e;
+  else heff_note_started(pid, as[0]);
   return pid;
 }
 #endif
@@ -10267,8 +10333,6 @@ HEFF_FN void heff_check_one(Buf *out, const Global *g) {
   heff_catch = NULL;
 }
 
-HEFF_VAR(int heff_argc);
-HEFF_VAR(char **heff_argv);
 HEFF_VAR(int heff_status);
 
 #ifndef HEFF_PART
@@ -10369,6 +10433,18 @@ static int heff_first_serve(void) {
   return status;
 }
 
+#ifndef _WIN32
+static void heff_notes_begin(void) {
+  const char *to = getenv("HEFF_READS");
+  int fd = to && *to ? open(to, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600) : -1;
+  if (fd < 0) return;
+  heff_notes_at = fd + 1;
+  char file[4096], line[4200];
+  snprintf(line, sizeof line, "%ld %s", (long)getpid(), heff_program_file(file));
+  heff_note('s', line);
+}
+#endif
+
 static void heff_first_begin(void) {
   heff_first.first = pthread_self();
   heff_first.known = 1;
@@ -10407,6 +10483,7 @@ int main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
   heff_argc = argc; heff_argv = argv;
+  heff_notes_begin();
   if (getentropy(heff_hash_key, sizeof heff_hash_key) != 0) heff_fail("cannot start: the system gave no randomness");
   heff_tls_begin();
   pthread_attr_t attr;

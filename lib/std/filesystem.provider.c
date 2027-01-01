@@ -121,11 +121,14 @@ typedef struct {
 } FsPath;
 
 // (the path `s` as the system is to be given it: whether it is one)
-static int fs_path(FsPath *p, V s) {
+static int fs_path_noted(FsPath *p, V s, char note) {
   p->given = heff_cstr(s);
   p->full = p->given ? heff_path_in_dir(heff_strdup(p->given)) : NULL;
+  if (p->full) heff_note(note, p->full);
   return p->full != NULL;
 }
+
+static int fs_path(FsPath *p, V s) { return fs_path_noted(p, s, 'f'); }
 
 static void fs_path_free(FsPath *p) {
   free(p->given);
@@ -256,6 +259,7 @@ static int heff_mkdir_p(char *path, FsWhy *w) {
 
 // (the names in a directory, sorted, at `*out`)
 static int heff_read_dir(const char *path, V *out, FsWhy *w) {
+  heff_note('l', path);
   errno = 0;
   DIR *d = opendir(path);
   if (!d) return fs_fail(w, path);
@@ -435,6 +439,7 @@ static int heff_copy_file(const char *p, const char *q, mode_t mode, FsWhy *w) {
 // followed, modes kept -- a directory's once what it holds is in it)
 static int heff_copy_all(const char *p, const char *q, FsWhy *w) {
   struct stat st;
+  heff_note('f', p);
   if (stat(p, &st) != 0) return fs_fail(w, p);
   mode_t mode = st.st_mode & 07777;
   if (!S_ISDIR(st.st_mode)) return heff_copy_file(p, q, mode, w);
@@ -443,6 +448,7 @@ static int heff_copy_all(const char *p, const char *q, FsWhy *w) {
 #else
   if (mkdir(q, 0700) != 0) return fs_fail(w, q);
 #endif
+  heff_note('l', p);
   DIR *d = opendir(p);
   if (!d) return fs_fail(w, p);
   struct dirent *e;
@@ -626,12 +632,15 @@ static V heff_fs_whole(V p, V k) {
 
 static uint32_t fs_status_shape[4] = { LBL_kind, LBL_size, LBL_modified, LBL_mode };
 
+static int fs_kind(const struct stat *st) {
+  return S_ISREG(st->st_mode) ? TAG_Regular
+       : S_ISDIR(st->st_mode) ? TAG_Directory
+       : S_ISLNK(st->st_mode) ? TAG_Link
+       : TAG_Other;
+}
+
 // (`Right` what the system says of a file, stat's `st`)
 static V fs_status(const struct stat *st) {
-  int kind = S_ISREG(st->st_mode) ? TAG_Regular
-           : S_ISDIR(st->st_mode) ? TAG_Directory
-           : S_ISLNK(st->st_mode) ? TAG_Link
-           : TAG_Other;
 #if defined(__APPLE__)
   int64_t s = (int64_t)st->st_mtimespec.tv_sec, ns = (int64_t)st->st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
@@ -639,7 +648,7 @@ static V fs_status(const struct stat *st) {
 #else
   int64_t s = (int64_t)st->st_mtim.tv_sec, ns = (int64_t)st->st_mtim.tv_nsec;
 #endif
-  V f[4] = { NTAG(kind), heff_int((int64_t)st->st_size), heff_int(s * 1000000000 + ns),
+  V f[4] = { NTAG(fs_kind(st)), heff_int((int64_t)st->st_size), heff_int(s * 1000000000 + ns),
              heff_int((int64_t)(st->st_mode & 07777)) };
   return fs_right(heff_rec(4, fs_status_shape, f));
 }
@@ -1715,6 +1724,15 @@ static V heff_provider_filesystem(V p, V k) {
     }
     fs_path_free(&path);
     return fs_answered(p, 2, r, k);
+  }
+  case TAG_PathKind: {
+    FsPath path;
+    struct stat st;
+    V r = !fs_path_noted(&path, heff_field(p, 0), 'k') ? fs_invalid(heff_field(p, 0))
+        : stat(path.full, &st) == 0 ? fs_right(NTAG(fs_kind(&st)))
+        : fs_left_at(errno, path.given);
+    fs_path_free(&path);
+    return fs_answered(p, 1, r, k);
   }
   case TAG_SetMode: {
     FsPath path;
