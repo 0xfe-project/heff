@@ -1,0 +1,293 @@
+-- What the threads' tests run on every backend, the same lines said.
+
+module test.node.threads-program
+
+import co
+import exception
+import state
+import std.thread as Thread
+
+spawned : {e : HFunctor}
+        -> {s a : Type}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Scope s
+        -> Int
+        -> (Int -> Co e a)
+        -> Co e (List (Thread.Thread a))
+spawned s n c = traverse (m := Co e) (\i -> Thread.spawn s (c i)) (List.range 0 (n - 1))
+
+joined : {e : HFunctor} -> {a : Type} -> {{th : Thread.thread <: e}} -> List (Thread.Thread a) -> Co e (List a)
+joined ts = traverse (m := Co e) (\t -> Thread.join t) ts
+
+adding : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Int -> Int -> Co e Unit
+adding counter 0 = pure ()
+adding counter k = do
+  _ <- Thread.fetchAdd counter 1
+  adding counter (k - 1)
+
+-- | 4 threads adding 1 each, 100000 times, never joined
+counted : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+counted = do
+  counter <- Thread.newAtomic 0
+  with s := Thread.scope do
+    _ <- spawned s 4 (\i -> adding counter 100000)
+    pure ()
+  Thread.get counter
+
+-- | `fetchAdd` past what fits a word
+bigCounted : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+bigCounted = do
+  counter <- Thread.newAtomic 4611686018427387800
+  with s := Thread.scope do
+    _ <- spawned s 4 (\i -> adding counter 1000)
+    pure ()
+  Thread.get counter
+
+pushed : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic (List Int) -> Int -> Co e Unit
+pushed stack x = do
+  xs <- Thread.get stack
+  ok <- Thread.cas stack xs (x :: xs)
+  if ok then pure () else pushed stack x
+
+pushing : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic (List Int) -> Int -> Int -> Co e Unit
+pushing stack i 0 = pure ()
+pushing stack i k = do
+  pushed stack (i * 1000 + k)
+  pushing stack i (k - 1)
+
+-- | 4 threads pushing 1000 each by `cas`: how many, and their sum
+stacked : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e (Int, Int)
+stacked = do
+  stack <- Thread.newAtomic Nil
+  with s := Thread.scope do
+    _ <- spawned s 4 (\i -> pushing stack i 1000)
+    pure ()
+  xs <- Thread.get stack
+  pure (List.length xs, List.sum xs)
+
+-- | a `cas` of a value equal to the one held, but not it
+notTheSame : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Bool
+notTheSame = do
+  cell <- Thread.newAtomic [1, 2, 3]
+  Thread.cas cell (List.map (\x -> x + 0) [1, 2, 3]) [4]
+
+awaited : {e : HFunctor}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Mutex
+        -> Thread.Condition
+        -> Thread.Atomic (List Int)
+        -> Int
+        -> Co e (List Int)
+awaited mu cd box n = do
+  xs <- Thread.get box
+  if List.length xs >= n then pure xs
+  else do
+    Thread.wait cd mu
+    awaited mu cd box n
+
+given : {e : HFunctor}
+      -> {{th : Thread.thread <: e}}
+      -> Thread.Mutex
+      -> Thread.Condition
+      -> Thread.Atomic (List Int)
+      -> Int
+      -> Co e Unit
+given mu cd box x = do
+  Thread.lock mu
+  xs <- Thread.get box
+  Thread.set box (x :: xs)
+  Thread.signal cd
+  Thread.unlock mu
+
+-- | 6 threads each giving its square under a mutex; their sum
+handed : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+handed = do
+  mu <- Thread.newMutex
+  cd <- Thread.newCondition
+  box <- Thread.newAtomic Nil
+  with s := Thread.scope do
+    _ <- spawned s 6 (\i -> given mu cd box (i * i))
+    Thread.lock mu
+    xs <- awaited mu cd box 6
+    Thread.unlock mu
+    pure (List.sum xs)
+
+gate : {e : HFunctor}
+     -> {{th : Thread.thread <: e}}
+     -> Thread.Mutex
+     -> Thread.Condition
+     -> Thread.Atomic Bool
+     -> Co e Unit
+gate mu cd open = do
+  b <- Thread.get open
+  if b then pure ()
+  else do
+    Thread.wait cd mu
+    gate mu cd open
+
+passing : {e : HFunctor}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Mutex
+        -> Thread.Condition
+        -> Thread.Atomic Bool
+        -> Int
+        -> Co e Int
+passing mu cd open i = do
+  Thread.lock mu
+  gate mu cd open
+  Thread.unlock mu
+  pure (i * 10)
+
+-- | 4 threads waiting at a gate, opened by `broadcast`
+gated : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e (List Int)
+gated = do
+  mu <- Thread.newMutex
+  cd <- Thread.newCondition
+  open <- Thread.newAtomic False
+  with s := Thread.scope do
+    ts <- spawned s 4 (\i -> passing mu cd open i)
+    Thread.lock mu
+    Thread.set open True
+    Thread.broadcast cd
+    Thread.unlock mu
+    joined ts
+
+spun : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Bool -> Co e Unit
+spun flag = do
+  b <- Thread.get flag
+  if b then pure () else spun flag
+
+-- | a flag read again and again until another thread sets it
+spinning : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Bool
+spinning = do
+  flag <- Thread.newAtomic False
+  with s := Thread.scope do
+    _ <- Thread.spawn s (Thread.set flag True)
+    spun flag
+    Thread.get flag
+
+letGoOf : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Int -> Int -> Co e Int
+letGoOf 0 n = pure n
+letGoOf k n = do
+  cell <- Thread.newAtomic [k]
+  _ <- Thread.newMutex
+  _ <- Thread.newCondition
+  held <- Thread.get cell
+  letGoOf (k - 1) (n + List.length held)
+
+spawningMore : {e : HFunctor} -> {s : Type} -> {{th : Thread.thread <: e}} -> Thread.Scope s -> Thread.Atomic Int -> Int -> Co e Unit
+spawningMore s counter 0 = adding counter 1000
+spawningMore s counter n = do
+  _ <- Thread.spawn s (spawningMore s counter (n - 1))
+  _ <- Thread.spawn s (spawningMore s counter (n - 1))
+  pure ()
+
+-- | threads spawning in their own scope, all waited for
+grown : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+grown = do
+  counter <- Thread.newAtomic 0
+  with s := Thread.scope do
+    spawningMore s counter 3
+  Thread.get counter
+
+untilCancelled : {e : HFunctor} -> {s : Type} -> {{th : Thread.thread <: e}} -> Thread.Scope s -> Thread.Atomic Bool -> Co e Unit
+untilCancelled s wound = do
+  stop <- Thread.cancelled s
+  if stop then Thread.set wound True else untilCancelled s wound
+
+broken : {e : HFunctor} -> {a : Type} -> String -> Co e a
+broken why = later (\u -> abandonWith why)
+
+threadBroken : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Bool -> Co e Int
+threadBroken wound = do
+  with s := Thread.scope do
+    _ <- Thread.spawn s (untilCancelled s wound)
+    _ <- Thread.spawn s (broken (a := Int) "the thread broke")
+    pure 1
+
+bodyBroken : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Bool -> Co e Int
+bodyBroken wound = do
+  with s := Thread.scope do
+    _ <- Thread.spawn s (untilCancelled s wound)
+    broken "the body broke"
+
+wordsOf : {a : Type} -> Either String a -> String
+wordsOf (Left why) = why
+wordsOf (Right v) = "none"
+
+joinBroken : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Bool -> Co e Int
+joinBroken wound = do
+  with s := Thread.scope do
+    t <- Thread.spawn s (later (a := Int) (\u -> abandon))
+    r <- Thread.tried (Thread.join t)
+    Thread.set wound (wordsOf r == "abandoned")
+    pure 1
+
+cancelling : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Bool -> Co e Int
+cancelling wound = do
+  with s := Thread.scope do
+    _ <- Thread.spawn s (untilCancelled s wound)
+    Thread.cancel s
+    pure 7
+
+-- | how a scope ended, and whether its thread saw the mark first
+ending : {e : HFunctor} -> {{th : Thread.thread <: e}} -> (Thread.Atomic Bool -> Co e Int) -> Co e String
+ending c = do
+  wound <- Thread.newAtomic False
+  r <- Thread.tried (c wound)
+  w <- Thread.get wound
+  pure (debug r ^ " " ^ debug w)
+
+counting : {e : HFunctor} -> {{st : state Int <: e}} -> {{ex : exception String <: e}} -> Int -> Co e Int
+counting 0 = do
+  n <- get
+  if n > 5 then throw "over five" else pure n
+counting k = do
+  n <- get
+  put (n + k)
+  counting (k - 1)
+
+countedUp : {e : HFunctor} -> Int -> Co e (Either String Int)
+countedUp i = bind (handle (stateful Int e) (Either.run String (counting i)) 0) (\p -> pure (fst p))
+
+-- | a handler's `throw` in a thread, caught on the thread
+thrown : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e (List (Either String Int))
+thrown = do
+  with s := Thread.scope do
+    ts <- spawned s 4 (\i -> countedUp i)
+    joined ts
+
+said : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e (List String)
+said = do
+  n <- counted
+  big <- bigCounted
+  st <- stacked
+  same <- notTheSame
+  h <- handed
+  gs <- gated
+  sp <- spinning
+  lg <- letGoOf 100000 0
+  gr <- grown
+  tb <- ending threadBroken
+  bb <- ending bodyBroken
+  jb <- ending joinBroken
+  cc <- ending cancelling
+  ts <- thrown
+  k <- Thread.cores
+  pure
+      [ "fetchAdd by 4: " ^ debug n
+      , "past a word: " ^ debug big
+      , "pushed by 4: " ^ debug st
+      , "an equal list, not the same: " ^ debug same
+      , "handed over by 6: " ^ debug h
+      , "through the gate: " ^ debug gs
+      , "a flag read until set: " ^ debug sp
+      , "made and let go of: " ^ debug lg
+      , "spawned by threads: " ^ debug gr
+      , "a thread abandoning: " ^ tb
+      , "the body abandoning: " ^ bb
+      , "a join's abandon tried: " ^ jb
+      , "cancelled: " ^ cc
+      , "thrown on a thread: " ^ debug ts
+      , "cores: " ^ (if k >= 1 then "at least one" else "none")
+      ]

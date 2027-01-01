@@ -10,6 +10,10 @@
 - `cpu = "baseline"` in a `build.hf` builds a program that runs on other machines; `heff build` and `heff install` compile for this machine's CPU otherwise, as before (#213).
 - A computation under many handlers runs as fast as under one: a loop with `throw`, `recover` and state under eight handlers took 190 allocations a round, and now takes none (#215).
 
+### Library
+
+- std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
+
 ## 0.9.3
 
 Released 2026-12-31.

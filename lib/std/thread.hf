@@ -1,0 +1,408 @@
+-- Threads of the system, and what they wait on one another by: cells
+-- they all read and write (`Atomic`), mutexes and conditions.  It
+-- chooses no scheduler: it is what a concurrency library of another
+-- kind than boc's is written on.  Import it by a name, `import
+-- std.thread as Thread`.
+--
+-- ```haskell
+-- import co
+-- import std.io
+-- import std.thread as Thread
+--
+-- -- | 1 added to the counter, `n` times
+-- adding : {e : HFunctor}
+--        -> {{th : Thread.thread <: e}}
+--        -> Thread.Atomic Int
+--        -> Int
+--        -> Co e Unit
+-- adding counter 0 = pure ()
+-- adding counter n = do
+--   _ <- Thread.fetchAdd counter 1
+--   adding counter (n - 1)
+--
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = do
+--   counter <- Thread.newAtomic 0
+--   with s := Thread.scope do
+--     _ <- Thread.spawn s (adding counter 1000)
+--     _ <- Thread.spawn s (adding counter 1000)
+--     pure ()
+--   n <- Thread.get counter
+--   print (show n)
+-- ```
+--
+-- Operation | What it does
+-- --- | ---
+-- `with s := scope do ss` | `ss` run with `s` a scope: at its end, the `with` waits for every thread spawned in it
+-- `spawn s c` | `c` run on a thread of its own, one of the scope's; this one goes on
+-- `join t` | the thread's answer, once it has ended
+-- `cancel s` | the scope marked cancelled: no thread is stopped
+-- `cancelled s` | whether it is: by `cancel`, or as a thread of it or its body abandoned
+-- `tried c` | `c` run here: `Right` its answer, or `Left why` where it abandons
+-- `cores` | how many threads the machine runs at once
+-- `newAtomic v` | a cell holding `v`, for every thread
+-- `get a` / `set a v` | what it holds; ... and it holds `v` now
+-- `cas a seen v` | it holds `v` now, where it held `seen`: whether it did
+-- `fetchAdd a n` | `n` added to the number it holds: what it held
+-- `newMutex` / `lock m` / `unlock m` | a mutex, held by one thread at a time
+-- `newCondition` | a condition, for threads to wait on
+-- `wait c m` | `m` let go of until the condition is signalled, then held again
+-- `signal c` / `broadcast c` | one thread waiting on `c` woken; ... every one
+--
+-- A thread is spawned in a scope, by its body or by another thread of
+-- it, and none outlives it.  Every handler between the `spawn` and the
+-- program's world runs the thread's computation too, on its thread.
+--
+-- So is the scope's block: as with any operation that holds a
+-- computation, a `throw` not caught within one abandons it, and what it
+-- leaves of a `state` outside is not kept.
+--
+-- A thread that abandons cancels its scope, and the `with` abandons as
+-- the first to do so did, once all of them have ended; where the body
+-- abandons, as the body did.  `join` abandons as the thread joined did.
+-- `tried` catches any of these.  A panic ends the program.
+--
+-- Cancelling is a mark: each thread looks at it where it chooses
+-- (`cancelled`), and ends as it chooses.  A thread waiting on a mutex or
+-- a condition does not see it.
+--
+-- `cas` compares by identity: a number that fits a word, or a
+-- constructor without fields, is itself; of anything else, only the
+-- value that was read is the same, not an equal one built again.  A
+-- `wait` may end with no signal, so what it waits for is checked again,
+-- in a loop.
+--
+-- In C each is a thread of the system.  In JavaScript they take turns in
+-- the one thread, at each operation of this effect, and `cores` is 1.
+
+module std.thread
+  ( thread
+  , Thread
+  , Atomic
+  , Mutex
+  , Condition
+  , Scope
+  , Scoping
+  , scope
+  , spawn
+  , join
+  , cancel
+  , cancelled
+  , tried
+  , cores
+  , newAtomic
+  , get
+  , set
+  , cas
+  , fetchAdd
+  , newMutex
+  , lock
+  , unlock
+  , newCondition
+  , wait
+  , signal
+  , broadcast
+  , instanceBinderScope
+  , instanceHolderScope
+  )
+
+import co
+
+-- | A thread whose answer is an `a`.
+data Thread a
+
+-- | A cell holding an `a`, for every thread.
+data Atomic a
+
+-- | A mutex.
+data Mutex
+
+-- | A condition.
+data Condition
+
+data Crew
+
+type Some (f : Type -> Type) = (r : Type) -> ((a : Type) -> f a -> r) -> r
+
+someThen : {f g : Type -> Type} -> ({a : Type} -> f a -> g a) -> Some f -> Some g
+someThen h s = \r use -> s r (\a v -> use a (h v))
+
+data Spawning (m : Type -> Type) x a = MkSpawning Crew (m a) (Thread a -> x)
+
+data Trying (m : Type -> Type) x a = MkTrying (Unit -> m a) (Either String a -> x)
+
+data Joining x a = MkJoining (Thread a) (a -> x)
+
+data Making x a = MkMaking a (Atomic a -> x)
+
+data Reading x a = MkReading (Atomic a) (a -> x)
+
+data Writing x a = MkWriting (Atomic a) a x
+
+data Comparing x a = MkComparing (Atomic a) a a (Bool -> x)
+
+spawningThen : {m : Type -> Type} -> {x y a : Type} -> (x -> y) -> Spawning m x a -> Spawning m y a
+spawningThen g (MkSpawning w c k) = MkSpawning w c (\t -> g (k t))
+
+spawningBy : {m n : Type -> Type}
+           -> {x a : Type}
+           -> ({t : Type} -> m t -> n t)
+           -> Spawning m x a
+           -> Spawning n x a
+spawningBy nt (MkSpawning w c k) = MkSpawning w (nt c) k
+
+tryingThen : {m : Type -> Type} -> {x y a : Type} -> (x -> y) -> Trying m x a -> Trying m y a
+tryingThen g (MkTrying c k) = MkTrying c (\r -> g (k r))
+
+tryingBy : {m n : Type -> Type}
+         -> {x a : Type}
+         -> ({t : Type} -> m t -> n t)
+         -> Trying m x a
+         -> Trying n x a
+tryingBy nt (MkTrying c k) = MkTrying (\u -> nt (c u)) k
+
+joiningThen : {x y a : Type} -> (x -> y) -> Joining x a -> Joining y a
+joiningThen g (MkJoining t k) = MkJoining t (\v -> g (k v))
+
+makingThen : {x y a : Type} -> (x -> y) -> Making x a -> Making y a
+makingThen g (MkMaking v k) = MkMaking v (\at -> g (k at))
+
+readingThen : {x y a : Type} -> (x -> y) -> Reading x a -> Reading y a
+readingThen g (MkReading at k) = MkReading at (\v -> g (k v))
+
+writingThen : {x y a : Type} -> (x -> y) -> Writing x a -> Writing y a
+writingThen g (MkWriting at v x) = MkWriting at v (g x)
+
+comparingThen : {x y a : Type} -> (x -> y) -> Comparing x a -> Comparing y a
+comparingThen g (MkComparing at seen v k) = MkComparing at seen v (\b -> g (k b))
+
+data RunningF (m : Type -> Type) x = Spawn (Some (Spawning m x)) | Tried (Some (Trying m x))
+
+data SharingF x
+  = Join (Some (Joining x))
+  | Cores (Int -> x)
+  | NewCrew (Crew -> x)
+  | EndCrew Crew (Maybe String -> x)
+  | Cancel Crew x
+  | Cancelled Crew (Bool -> x)
+  | NewAtomic (Some (Making x))
+  | GetAtomic (Some (Reading x))
+  | SetAtomic (Some (Writing x))
+  | CasAtomic (Some (Comparing x))
+  | FetchAdd (Atomic Int) Int (Int -> x)
+  | NewMutex (Mutex -> x)
+  | Lock Mutex x
+  | Unlock Mutex x
+  | NewCondition (Condition -> x)
+  | Wait Condition Mutex x
+  | Signal Condition x
+  | Broadcast Condition x
+
+data ThreadF (m : Type -> Type) x = Running (RunningF m x) | Sharing (SharingF x)
+
+runningThen : {m : Type -> Type} -> {x y : Type} -> (x -> y) -> RunningF m x -> RunningF m y
+runningThen g (Spawn s) = Spawn (someThen (spawningThen g) s)
+runningThen g (Tried s) = Tried (someThen (tryingThen g) s)
+
+runningBy : {m n : Type -> Type}
+          -> {x : Type}
+          -> ({t : Type} -> m t -> n t)
+          -> RunningF m x
+          -> RunningF n x
+runningBy nt (Spawn s) = Spawn (someThen (spawningBy nt) s)
+runningBy nt (Tried s) = Tried (someThen (tryingBy nt) s)
+
+sharingThen : {x y : Type} -> (x -> y) -> SharingF x -> SharingF y
+sharingThen g (Join s) = Join (someThen (joiningThen g) s)
+sharingThen g (Cores k) = Cores (\n -> g (k n))
+sharingThen g (NewCrew k) = NewCrew (\w -> g (k w))
+sharingThen g (EndCrew w k) = EndCrew w (\why -> g (k why))
+sharingThen g (Cancel w x) = Cancel w (g x)
+sharingThen g (Cancelled w k) = Cancelled w (\b -> g (k b))
+sharingThen g (NewAtomic s) = NewAtomic (someThen (makingThen g) s)
+sharingThen g (GetAtomic s) = GetAtomic (someThen (readingThen g) s)
+sharingThen g (SetAtomic s) = SetAtomic (someThen (writingThen g) s)
+sharingThen g (CasAtomic s) = CasAtomic (someThen (comparingThen g) s)
+sharingThen g (FetchAdd at n k) = FetchAdd at n (\o -> g (k o))
+sharingThen g (NewMutex k) = NewMutex (\mu -> g (k mu))
+sharingThen g (Lock mu x) = Lock mu (g x)
+sharingThen g (Unlock mu x) = Unlock mu (g x)
+sharingThen g (NewCondition k) = NewCondition (\cd -> g (k cd))
+sharingThen g (Wait cd mu x) = Wait cd mu (g x)
+sharingThen g (Signal cd x) = Signal cd (g x)
+sharingThen g (Broadcast cd x) = Broadcast cd (g x)
+
+-- | Threads of the system: spawned and joined, an abandon caught, and
+-- | the cells, mutexes and conditions they share.
+thread : HFunctor
+thread =
+  { f = ThreadF
+  , hfmap = \m g p -> case p of
+      Running r -> Running (runningThen g r)
+      Sharing s -> Sharing (sharingThen g s)
+  , hmap = \m n nt p -> case p of
+      Running r -> Running (runningBy nt r)
+      Sharing s -> Sharing s
+  }
+
+shared : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> SharingF a -> Co e a
+shared q = op (th (Sharing q)) val
+
+-- Threads
+--------------------------------------------------------------------------------
+
+-- | The thread's answer, waiting for it to end; where it abandoned, this
+-- | one abandons as it did.
+join : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Thread a -> Co e a
+join t = shared (Join (\r use -> use a (MkJoining t (\v -> v))))
+
+-- | `c` run here, an abandon caught: `Right` its answer, or `Left why`
+-- | where it abandons, or joins a thread that did, the rest of `c` not
+-- | run.  `why` is `abandonWith`'s words, or `"abandoned"`.
+tried : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Co e a -> Co e (Either String a)
+tried c = op (th (Running (Tried (\r use -> use a (MkTrying (\u -> c) (\v -> v)))))) val
+
+-- | How many threads the machine runs at once: its cores.
+cores : {e : HFunctor} -> {{th : thread <: e}} -> Co e Int
+cores = shared (Cores (\n -> n))
+
+-- Cells
+--------------------------------------------------------------------------------
+
+-- | A cell holding `v`, for every thread.
+newAtomic : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> a -> Co e (Atomic a)
+newAtomic v = shared (NewAtomic (\r use -> use a (MkMaking v (\at -> at))))
+
+-- | What the cell holds.
+get : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Atomic a -> Co e a
+get at = shared (GetAtomic (\r use -> use a (MkReading at (\v -> v))))
+
+-- | ... and it holds `v` now.
+set : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Atomic a -> a -> Co e Unit
+set at v = shared (SetAtomic (\r use -> use a (MkWriting at v MkUnit)))
+
+-- | The cell holds `v` now, where it held `seen` (compared by identity):
+-- | whether it did.
+cas : {e : HFunctor} -> {a : Type} -> {{th : thread <: e}} -> Atomic a -> a -> a -> Co e Bool
+cas at seen v = shared (CasAtomic (\r use -> use a (MkComparing at seen v (\b -> b))))
+
+-- | `n` added to the number the cell holds: what it held.
+fetchAdd : {e : HFunctor} -> {{th : thread <: e}} -> Atomic Int -> Int -> Co e Int
+fetchAdd at n = shared (FetchAdd at n (\o -> o))
+
+-- Mutexes and conditions
+--------------------------------------------------------------------------------
+
+-- | A mutex, held by no thread.
+newMutex : {e : HFunctor} -> {{th : thread <: e}} -> Co e Mutex
+newMutex = shared (NewMutex (\mu -> mu))
+
+-- | The mutex held by this thread, waiting while another holds it.  Held
+-- | by this one already, the program ends, saying so.
+lock : {e : HFunctor} -> {{th : thread <: e}} -> Mutex -> Co e Unit
+lock mu = shared (Lock mu MkUnit)
+
+-- | ... let go of.  Not held by this thread, the program ends, saying so.
+unlock : {e : HFunctor} -> {{th : thread <: e}} -> Mutex -> Co e Unit
+unlock mu = shared (Unlock mu MkUnit)
+
+-- | A condition, for threads to wait on.
+newCondition : {e : HFunctor} -> {{th : thread <: e}} -> Co e Condition
+newCondition = shared (NewCondition (\cd -> cd))
+
+-- | The mutex, held by this thread, let go of until the condition is
+-- | signalled, and held again before it goes on.  It may end with no
+-- | signal: what it waits for is checked again.
+wait : {e : HFunctor} -> {{th : thread <: e}} -> Condition -> Mutex -> Co e Unit
+wait cd mu = shared (Wait cd mu MkUnit)
+
+-- | One thread waiting on the condition woken, if one is.
+signal : {e : HFunctor} -> {{th : thread <: e}} -> Condition -> Co e Unit
+signal cd = shared (Signal cd MkUnit)
+
+-- | Every thread waiting on the condition woken.
+broadcast : {e : HFunctor} -> {{th : thread <: e}} -> Condition -> Co e Unit
+broadcast cd = shared (Broadcast cd MkUnit)
+
+-- Scopes
+--------------------------------------------------------------------------------
+
+-- | A scope of threads, `with s := Thread.scope do`.  `s` is the region
+-- | of the `with` that made it, so the scope cannot leave the block.
+data Scope s = MkScope Crew
+
+-- | What a `with s := Thread.scope do` opens.
+data Scoping = OpenScope
+
+-- | `with s := Thread.scope do ss`: `ss` run here, `s` a scope its
+-- | threads are spawned in (`spawn s c`); at its end the `with` waits
+-- | for every thread of the scope, and comes to what `ss` came to.
+scope : Scoping
+scope = OpenScope
+
+-- | `c` run on a thread of its own, one of the scope's; this one goes on.
+-- | `join` gives its answer.  Every handler around the `spawn` runs `c`
+-- | too, on its thread.
+spawn : {e : HFunctor}
+      -> {s a : Type}
+      -> {{th : thread <: e}}
+      -> Scope s
+      -> Co e a
+      -> Co e (Thread a)
+spawn (MkScope w) c = op (th (Running (Spawn (\r use -> use a (MkSpawning w c (\t -> t)))))) val
+
+-- | The scope marked cancelled.  No thread of it is stopped: each looks
+-- | at the mark where it chooses (`cancelled`).
+cancel : {e : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s -> Co e Unit
+cancel (MkScope w) = shared (Cancel w MkUnit)
+
+-- | Whether the scope is cancelled: by `cancel`, or as one of its
+-- | threads abandoned, or its body did.
+cancelled : {e : HFunctor} -> {s : Type} -> {{th : thread <: e}} -> Scope s -> Co e Bool
+cancelled (MkScope w) = shared (Cancelled w (\b -> b))
+
+abandonedAs : {e : HFunctor} -> {a : Type} -> String -> Co e a
+abandonedAs why = later (\u -> abandonWith why)
+
+scopeEnded : {e : HFunctor}
+           -> {a : Type}
+           -> {{th : thread <: e}}
+           -> Crew
+           -> Either String a
+           -> Co e a
+scopeEnded w (Left why) = do
+  _ <- shared (Cancel w w)
+  _ <- shared (EndCrew w (\first -> first))
+  abandonedAs why
+scopeEnded w (Right v) = do
+  first <- shared (EndCrew w (\first -> first))
+  case first of
+    Nothing -> pure v
+    Just why -> abandonedAs why
+
+heldScope : {e : HFunctor}
+          -> {r : Type}
+          -> {{th : thread <: e}}
+          -> (Scope Unit -> Co e (r, Scope Unit))
+          -> Co e r
+heldScope body = do
+  w <- shared (NewCrew (\w -> w))
+  ended <- tried (bind (body (MkScope w)) (\p -> pure (fst p)))
+  scopeEnded w ended
+
+-- | A `with` of a scope: its name the scope, and the `with` comes to what
+-- | the body came to.
+instance instanceBinderScope : Binder Scoping
+instanceBinderScope = { Contents = \w s -> Scope s, Result = \r -> r }
+
+-- | A scope held by a `with`: made, the body run with it, and every
+-- | thread spawned in it waited for at the body's end.
+instance instanceHolderScope : {e : HFunctor}
+                             -> {{th : thread <: e}}
+                             -> Holder
+                               e
+                               Scoping
+                               (\s -> Scope s)
+                               (\w -> w)
+                               (\r -> r)
+instanceHolderScope = { held = \c written body -> heldScope (\sc -> body (s := Unit) sc) }
