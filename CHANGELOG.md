@@ -8,6 +8,7 @@
 - A `build.hf` at a project's root is a program (std.build) that describes steps, programs and commands, so that `heff build` also builds what is not written in heff; `heff build NAME` builds one part and what it needs, or runs a command (#212).
 - Two functions that call each other last, one of them given a record, no longer read past the end of a value in C (#216).
 - `cpu = "baseline"` in a `build.hf` builds a program that runs on other machines; `heff build` and `heff install` compile for this machine's CPU otherwise, as before (#213).
+- A computation under many handlers runs as fast as under one: a loop with `throw`, `recover` and state under eight handlers took 190 allocations a round, and now takes none (#215).
 
 ## 0.9.3
 

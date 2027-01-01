@@ -621,6 +621,9 @@ setGiven r x a b = case givenSet x a b of
 specArgSize : Int
 specArgSize = 60
 
+handlerSize : Int
+handlerSize = 600
+
 -- | a closed lambda or record, no bigger than a copy may be made for.
 -- | A record whose fields compute is not one: the copy would compute
 -- | them where they are used, and a copy made for `{ x = q.x % 1000 }`
@@ -666,7 +669,7 @@ handlerLike : IR.Expr -> Bool
 handlerLike (ERecord fs ts) =
   not (List.null fs)
   && List.all lamField fs
-  && not (IR.sizeAbove specArgSize (ERecord fs ts))
+  && not (IR.sizeAbove handlerSize (ERecord fs ts))
 handlerLike _ = False
 
 -- not one that builds itself again in them, a knot of judgments
@@ -1761,8 +1764,19 @@ handedPast kinds (ELam xs _) argv =
   && List.any (handlerArg kinds) (List.drop (List.length xs) argv)
 handedPast kinds b argv = False
 
-copyMax : OrdMap.OrdMap String Unit -> IR.Expr -> List IR.Expr -> Int
-copyMax kinds b argv = if handedPast kinds b argv then handedSize else inlineMax
+stackedInlineMax : Int
+stackedInlineMax = 120
+
+stackedDepth : Int
+stackedDepth = 4
+
+copyInlineMax : St -> String -> Int
+copyInlineMax s g =
+  if fromMaybe 0 (OrdMap.lookup g s.sp.depths) >= stackedDepth then stackedInlineMax
+  else inlineMax
+
+copyMax : St -> String -> IR.Expr -> List IR.Expr -> Int
+copyMax s g b argv = if handedPast s.sp.kinds b argv then handedSize else copyInlineMax s g
 
 -- given an operation, the clause it chooses is all that is left
 clauseBudget : List IR.Expr -> Int
@@ -1856,20 +1870,17 @@ prunedAbove lim b argv = True
 
 -- no bigger than the call and the budget, as `attemptBy` holds it: a copy
 -- of the arms chosen bigger than that seldom comes to less
-prunedMax : OrdMap.OrdMap String Unit
-          -> String
-          -> IR.Expr
-          -> List IR.Expr
-          -> Int
-prunedMax kinds g b argv =
+prunedMax : St -> String -> IR.Expr -> List IR.Expr -> Int
+prunedMax s g b argv =
   min
-    (copyMax kinds b argv)
-    (IR.size (EApp (EGlobal g) argv) + copyBudget kinds (Just b) argv)
+    (copyMax s g b argv)
+    (IR.size (EApp (EGlobal g) argv) + copyBudget s.sp.kinds (Just b) argv)
 
 -- | a copy (Specialisation, below), to inline: what it is known by --
 -- | simplified with what it was made for, a handler's `bind` and `malg`
 -- | known -- if it does not call itself and is no bigger than a
--- | definition inlined may be, as it is or where it is called
+-- | definition inlined may be (deep in copies of copies, a stack of
+-- | handlers, than `stackedInlineMax`), as it is or where it is called
 -- | (`prunedCopy`).  (`op`, made for a handler, comes to a match on the
 -- | operation, each arm a few lines of the handler's `malg`.)
 knownCopy : St -> String -> List IR.Expr -> Maybe IR.Expr
@@ -1877,8 +1888,8 @@ knownCopy s g argv =
   if OrdMap.member g s.sp.recipes
   then case OrdMap.lookup g s.sp.all of
     Just b ->
-      if (not (IR.sizeAbove (copyMax s.sp.kinds b argv) b)
-          || not (prunedAbove (prunedMax s.sp.kinds g b argv) b argv))
+      if (not (IR.sizeAbove (copyMax s g b argv) b)
+          || not (prunedAbove (prunedMax s g b argv) b argv))
          && not (List.elem g (IR.globalsIn b))
       then Just (prunedCopy b argv)
       else Nothing
@@ -2024,14 +2035,6 @@ copyInlined : SK -> Int -> IR.Expr -> List IR.Expr -> Maybe IR.Expr -> M IR.Expr
 copyInlined r more f argv (Just b) = attemptBy more (mkApp f argv) (r.applyTo b argv)
 copyInlined r more f argv Nothing = pure (mkApp f argv)
 
--- | a copy called, given something to compute with: inlined, if it
--- | may be (`knownCopy`) and that makes the code no bigger than a little
-copyCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
-copyCall r f g argv = do
-  s <- get
-  mb <- copyIfFueled (worthIt s.sp argv (knownCopy s g argv))
-  copyInlined r (copyBudget s.sp.kinds mb argv) f argv mb
-
 -- Unrolling: a definition calling itself is not inlined, but given a tag
 -- for a parameter it matches on, one round of it is: the arm the tag
 -- chooses (`prunedCopy`), its calls of itself left calls.  A stream's
@@ -2068,6 +2071,34 @@ unrollOf s g argv _ = Nothing
 
 unrolledOne : String -> M Unit
 unrolledOne g = \s -> (MkUnit, { s | unrolled = OrdMap.insert g (unrollsOf s g + 1) s.unrolled })
+
+copiesOf : String -> IR.Expr -> List String
+copiesOf g b = List.keepIf (\k -> Spec.rootOf k == Spec.rootOf g) (IR.globalsIn b)
+
+goesRound : OrdMap.OrdMap String IR.Expr -> String -> IR.Expr -> Bool
+goesRound all g b =
+  List.any
+    (\k -> not (List.null (copiesOf g (fromMaybe (EGlobal k) (OrdMap.lookup k all)))))
+    (copiesOf g b)
+
+roundOf : String -> Maybe IR.Expr -> M (Maybe IR.Expr)
+roundOf g (Just b) = do
+  s <- get
+  if not (goesRound s.sp.all g b) then pure (Just b)
+  else if unrollsOf s (Spec.rootOf g) >= unrollsEach then pure Nothing
+  else do
+    unrolledOne (Spec.rootOf g)
+    pure (Just b)
+roundOf g Nothing = pure Nothing
+
+-- | a copy called, given something to compute with: inlined, if it
+-- | may be (`knownCopy`) and that makes the code no bigger than a little
+copyCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
+copyCall r f g argv = do
+  s <- get
+  known <- roundOf g (worthIt s.sp argv (knownCopy s g argv))
+  mb <- copyIfFueled known
+  copyInlined r (copyBudget s.sp.kinds mb argv) f argv mb
 
 unrolled : SK -> IR.Expr -> String -> List IR.Expr -> Maybe IR.Expr -> M IR.Expr
 unrolled r f g argv (Just b) = do
@@ -2134,7 +2165,13 @@ specLimit : Int
 specLimit = 50000
 
 specDepth : Int
-specDepth = 16
+specDepth = 64
+
+copyBodySize : Int
+copyBodySize = 12000
+
+knownSize : St -> String -> Int
+knownSize s h = if OrdMap.member h s.sp.recipes then copyBodySize else specBodySize
 
 -- | an argument a copy may be made for
 knownArg : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
@@ -2160,10 +2197,7 @@ loops g b = List.elem g (IR.globalsIn b)
 
 callsBack : OrdMap.OrdMap String IR.Expr -> String -> String -> Bool
 callsBack all g h = case OrdMap.lookup h all of
-  Just b ->
-    List.any
-      (\k -> Spec.rootOf k == Spec.rootOf g)
-      (IR.globalsIn b)
+  Just b -> not (List.null (copiesOf g b))
   Nothing -> False
 
 -- | a continuation given to `g` that calls back into a loop calling `g`:
@@ -2326,7 +2360,7 @@ askedFor h b0 d = \s ->
     ( MkUnit
     , { s
       | sp.all =
-          if not (IR.sizeAbove specBodySize b0)
+          if not (IR.sizeAbove copyBodySize b0)
           then OrdMap.insert h (knownAs s b0) s.sp.all
           else s.sp.all
       , sp.kinds =
@@ -3617,7 +3651,7 @@ pushable a = atomic a || (IR.isValue a && (closedKnown a || handlerLike a))
 
 -- | how big the copies the arms of a match are given may be, all told
 pushBudget : Int
-pushBudget = 120
+pushBudget = 1200
 
 copiedSize : List IR.Expr -> Int
 copiedSize argv = List.foldl (\n a -> if atomic a then n else n + IR.size a) 0 argv
@@ -3741,6 +3775,9 @@ followersIn r k f (EApp (EVar y) argv) =
     pure (mkApp (EVar y) argv')
 followersIn r k f e = IR.traversePartsM (mo := instanceMonadM) (\_ q -> followersIn r k f q) e
 
+followedSize : Int
+followedSize = 1600
+
 followerCopied : SK
                -> St
                -> IR.Expr
@@ -3750,7 +3787,7 @@ followerCopied : SK
                -> M IR.Expr
 followerCopied r saved orig k f m = do
   e <- followersIn r k f m
-  if not (IR.sizeAbove (IR.size orig + handedSize) e) then pure e
+  if not (IR.sizeAbove (IR.size orig + followedSize) e) then pure e
   else do
     st <- get
     u <- put (restore saved st)
@@ -4108,7 +4145,7 @@ recordAll : String -> IR.Expr -> St -> St
 recordAll key b s =
   { s
   | sp.all =
-      if not (IR.sizeAbove specBodySize b)
+      if not (IR.sizeAbove (knownSize s key) b)
       then OrdMap.insert key (knownAs s b) s.sp.all
       else s.sp.all
   , sp.kinds =
@@ -4200,7 +4237,7 @@ knownMade h b = \s ->
     , (if (arityIn s.sp.all h < arityIn (OrdMap.singleton h b) h
            || List.elem h (IR.globalsIn b)
            || inGroup s h b)
-          && not (IR.sizeAbove specBodySize b)
+          && not (IR.sizeAbove copyBodySize b)
        then recordAll h b s
        else s)
     )
@@ -4472,7 +4509,7 @@ unmade h = \s ->
     , { s
       | sp.all = case OrdMap.lookup h s.sp.recipes of
           Just r ->
-            if IR.sizeAbove specBodySize r
+            if IR.sizeAbove copyBodySize r
             then OrdMap.delete h s.sp.all
             else OrdMap.insert h r s.sp.all
           Nothing -> s.sp.all
