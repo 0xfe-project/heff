@@ -11,7 +11,7 @@
 //                                      slept, clocked, gathered, painted,
 //                                      texts, names, greet, two
 //                                      (counter's and clock's), vecadd,
-//                                      pixels, cowns, fuel, fuel-async
+//                                      pixels, cowns, threads, fuel, fuel-async
 //   node test/page.mjs notes URL       the notes' page, of its server at
 //                                      URL; it says `lose the server`
 //                                      and waits for a line before the
@@ -177,6 +177,7 @@ const apps = {
   // (std.fuel's limits, and boc's turns across them: as `cowns`)
   fuel: () => apps.cowns(),
   "fuel-async": () => apps.cowns(),
+  threads: () => apps.cowns(),
   slept: () => {
     const page = loaded(files[0], withOut);
     if (!page) return;

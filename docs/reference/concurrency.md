@@ -194,5 +194,9 @@ main = do
 - remote: an effect shared by a client and a server, each a handler of
   it, its operations sent over a transport (std.remote's HTTP, or a
   page's `fetch`).
+- [[1712a450-5de0-5790-bf5e-9ee5ca5237d5]]: threads of the system,
+  cells they share, mutexes and conditions, with no scheduler. It is
+  for writing a concurrency library of another kind than boc's; a
+  program that only wants things done at once is better served by boc.
 - std.reactor: a thread's own waits, started in a group and asked for as
   they finish. boc waits through it; a program rarely needs it.

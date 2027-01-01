@@ -34,8 +34,9 @@ library declares them.
   OpenSSL's libcrypto (3.0 or later) linked into the program by
   pkg-config's `libcrypto`: a program importing it is built where
   libcrypto's headers and pkg-config are.
-- [[2eed8745-6c8c-5ae3-9ce9-276cd182d7b4]] and
-  [[9e9ada91-3e90-557a-968f-c5bc7a91882d]] have both a C and a
+- [[2eed8745-6c8c-5ae3-9ce9-276cd182d7b4]],
+  [[9e9ada91-3e90-557a-968f-c5bc7a91882d]] and
+  [[1712a450-5de0-5790-bf5e-9ee5ca5237d5]] have both a C and a
   JavaScript provider.
 - `lib/browser/`'s are the browser's, JavaScript only:
   [[91c41e01-5547-5895-8204-f07466466d43]],
