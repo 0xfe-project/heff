@@ -53,6 +53,8 @@ addition to what was typed, except for `heff` alone.
   install a project you trust.
 - `heff run` builds again only what changed, so a second run costs a
   check and a link.
+- The runtime's C is compiled once for all programs of the same needs;
+  it is kept in `~/.cache/heff/runtime` for zig to find again.
 - The backends are `page` and `esm` (JavaScript, for the browser) and
   `c` (everything else). A program imports the library for its backend,
   `lib/browser/` or `lib/std/`.

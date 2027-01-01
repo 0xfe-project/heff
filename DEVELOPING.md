@@ -47,8 +47,7 @@ made of (the zig and the machine it builds for, the flags, the headers
 and the part), so a part as it was is not built again, whichever stage
 it is of, and one no stage of the build is made of is let go; for many
 parts at once their header, `part.h` -- the runtime declared, with no
-header of the system's in it, where `heff.h` is all of it -- is
-precompiled, once for all of them.  (zig's
+header of the system's in it -- is precompiled, once for all of them.  (zig's
 own cache, `.zig-cache/`, holds `scripts/bootstrap.zig` built.)
 
 With Nix, `nix develop` gives a shell with zig 0.17, make and Node.js,

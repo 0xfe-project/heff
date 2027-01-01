@@ -72,19 +72,23 @@ libDir = do
       self <- selfPath
       pure (HostPath.join st (ownRoot st self) "lib")
 
-modDir : {e : HFunctor} -> {{sys : process <: e}} -> Co e String
-modDir = do
-  v <- getEnv "HEFF_MODCACHE"
+cacheDir : {e : HFunctor} -> {{sys : process <: e}} -> Co e String
+cacheDir = do
   home <- getEnv "HOME"
   profile <- getEnv "USERPROFILE"
   st <- styleNow
-  pure (case v of
-    Just d -> d
-    Nothing ->
-      HostPath.join
-        st
-        (HostPath.join st (fromMaybe (fromMaybe "." profile) home) ".cache")
-        (HostPath.join st "heff" "mod"))
+  pure
+      (HostPath.join
+         st
+         (HostPath.join st (fromMaybe (fromMaybe "." profile) home) ".cache")
+         "heff")
+
+modDir : {e : HFunctor} -> {{sys : process <: e}} -> Co e String
+modDir = do
+  v <- getEnv "HEFF_MODCACHE"
+  cache <- cacheDir
+  st <- styleNow
+  pure (fromMaybe (HostPath.join st cache "mod") v)
 
 heffHome : {e : HFunctor} -> {{sys : process <: e}} -> Co e String
 heffHome = do
@@ -2040,6 +2044,28 @@ endingIn st dir ending names =
 wccVariable : String
 wccVariable = "HEFF_WCC"
 
+-- | a program's file, or, of its runtime's, the copy every program's
+-- | build gives zig, which knows what it compiled before by its path
+sharedRuntime : {e : HFunctor}
+              -> {{sys : process <: e}}
+              -> {{disk : filesystem <: e}}
+              -> Path.Style
+              -> String
+              -> Co e String
+sharedRuntime st file =
+  if not (EmitC.isRuntimeFile (HostPath.basename st file)) then pure file
+  else do
+    cache <- cacheDir
+    let dir = HostPath.join st cache "runtime"
+    let shared = HostPath.join st dir (HostPath.basename st file)
+    there <- exists (Path.parse shared)
+    if there then pure shared
+    else do
+      text <- Files.readFile file
+      _ <- Files.makeDirectory dir
+      kept <- maybe (pure False) (Files.writeFile shared) text
+      pure (if kept then shared else file)
+
 -- | what zig compiles and links: the C of a directory, or, where WCC is
 -- | chosen, its objects and the C it is not given
 zigInputs : {e : HFunctor}
@@ -2057,11 +2083,15 @@ zigInputs st flags task dir = do
   case chosen of
     Nothing -> do
       names <- Files.readDirectory dir
-      pure (Just (endingIn st dir ".c" (fromMaybe Nil names)))
+      files <- traverse (m := Co e) (sharedRuntime st) (endingIn st dir ".c" (fromMaybe Nil names))
+      pure (Just files)
     Just wcc -> do
       self <- selfPath
       r <- Progress.runUnder task self ("wcc-parts" :: wcc :: dir :: "--" :: flags)
-      if succeeded r then pure (Just (String.lines (String.trim r.out)))
+      if succeeded r
+      then do
+        files <- traverse (m := Co e) (sharedRuntime st) (String.lines (String.trim r.out))
+        pure (Just files)
       else do
         writeErr (ranErr r)
         pure Nothing
