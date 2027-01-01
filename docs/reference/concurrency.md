@@ -21,6 +21,7 @@ std.thread, the threads of the system. Which to reach for:
 | an effect whose operations another program does                     | remote                                                                  |
 | threads that hand values to each other, and wait for one of several | cml: `CML.spawn`, `CML.send`, `CML.select [...]`                        |
 | threads of the system, to write a scheduler on                      | std.thread                                                              |
+| values that change with time, shown as they do (a page)             | frp: `FRP.foldp`, `FRP.map`, `FRP.run draw made`                        |
 | a handler of its own for "these two in parallel"                    | parallel                                                                |
 | an HTTP server                                                      | std.http.server's `served`, its requests routed by std.http.router   |
 
@@ -132,6 +133,39 @@ main = do
 `select` waits for the first of several events; a choice may be put in
 another, or wait to send as well as to receive. The `with` comes to
 `Nothing` where every thread waits for another.
+
+## Signals
+
+In frp a program is made of signals, values that change with time. A
+button's clicks go in by `push`, and what the page shows is a signal
+made of them, drawn again at each change:
+
+```haskell
+import browser.dom
+import co
+import custodian
+import frp as FRP
+import std.thread as Thread
+
+clicked : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> {{page : dom <: e}} -> Element -> Co e (FRP.Signal Int)
+clicked button = do
+  clicks <- FRP.input 0
+  on button "click" (\_ -> FRP.push clicks 1)
+  FRP.foldp (\n total -> n + total) 0 (FRP.signal clicks)
+
+main : Co (dom <+> Thread.thread <+> custodian) Unit
+main = do
+  with withDocument as doc do
+    place <- select doc "#app"
+    found place (\r -> do
+      label <- textIn doc r "p" ""
+      button <- textIn doc r "button" "more"
+      FRP.run (\n -> text label (show n)) (clicked button))
+```
+
+Which signals there are is settled before it runs. `FRP.mapAsync`
+computes what takes long on another thread, and the others do not wait
+for it.
 
 ## Custodians
 
