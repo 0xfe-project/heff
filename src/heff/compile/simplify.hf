@@ -931,28 +931,371 @@ releasedOf a = do
       (ETag "MkUnit" Nil Nil)
   else pure (EPrimCall Released [a])
 
-letPure : SK -> String -> IR.Expr -> IR.Expr -> Int -> M IR.Expr
-letPure r x a b o = do
-  s <- get
-  if o == 0
+branches : IR.Expr -> Bool
+branches (EMatch _ _) = True
+branches (EApp f _) = branches f
+branches (ELet _ _ b) = branches b
+branches (ESet _ _ b) = branches b
+branches _ = False
+
+type Call = { name : String, args : List IR.Expr, bound : List String }
+
+type End = { name : String, vars : List String, body : IR.Expr }
+
+type Ended = { way : IR.Expr, calls : List Call, ends : List End }
+
+wayAround : (IR.Expr -> IR.Expr) -> Maybe Ended -> Maybe Ended
+wayAround f (Just w) = Just { w | way = f w.way }
+wayAround f Nothing = Nothing
+
+endedArms : IR.Expr -> List IR.Arm -> List (Maybe Ended) -> Maybe Ended
+endedArms s arms ways =
+  maybe
+    Nothing
+    (\ws ->
+       Just
+         ({ way =
+              EMatch
+                s
+                (List.zipWith
+                   (\a (w : Ended) -> MkArm (IR.armTag a) (IR.armVars a) w.way)
+                   arms
+                   ws)
+          , calls = List.concatMap (\(w : Ended) -> w.calls) ws
+          , ends = List.concatMap (\(w : Ended) -> w.ends) ws
+          } :
+            Ended))
+    (traverse (mo := instanceMonadMaybe) (\w -> w) ways)
+
+endAt : List String -> IR.Expr -> M (Maybe Ended)
+endAt bound e = do
+  name <- freshName "end"
+  let vars = List.keepIf (\x -> occCountOf x e > 0) bound
+  pure
+      (Just
+         { way = EVar name
+         , calls = Nil
+         , ends = [{ name = name, vars = vars, body = e }]
+         })
+
+mutual
+  endedWay : String -> List String -> IR.Expr -> M (Maybe Ended)
+  endedWay k bound EAbandon = pure (Just { way = EAbandon, calls = Nil, ends = Nil })
+  endedWay k bound e = if occCountOf k e > 0 then endedThrough k bound e else endAt bound e
+
+  endedThrough : String -> List String -> IR.Expr -> M (Maybe Ended)
+  endedThrough k bound (ELet x a b) =
+    if occCountOf k a > 0 then pure Nothing
+    else do
+      w <- endedWay k (x :: bound) b
+      pure (wayAround (\b2 -> ELet x a b2) w)
+  endedThrough k bound (ESet xs a b) =
+    if occCountOf k a > 0 then pure Nothing
+    else do
+      w <- endedWay k (List.append xs bound) b
+      pure (wayAround (\b2 -> ESet xs a b2) w)
+  endedThrough k bound (EMatch s arms) =
+    if occCountOf k s > 0 then pure Nothing
+    else do
+      ws <- traverseS (\a -> endedWay k (List.append (IR.armVars a) bound) (IR.armBody a)) arms
+      pure (endedArms s arms ws)
+  endedThrough k bound (EApp (EVar f) argv) =
+    if f == k && not (List.any (\a -> occCountOf k a > 0) argv)
+    then do
+      name <- freshName "call"
+      pure
+          (Just
+             { way = EVar name
+             , calls = [{ name = name, args = argv, bound = bound }]
+             , ends = Nil
+             })
+    else pure Nothing
+  endedThrough k bound e = pure Nothing
+
+type Slot = { name : String, values : List IR.Expr }
+
+type Joined = { given : List IR.Expr, slots : List Slot }
+
+noneJoined : Joined
+noneJoined = { given = Nil, slots = Nil }
+
+joinedOnto : IR.Expr -> List Slot -> Joined -> Joined
+joinedOnto e slots j = { given = e :: j.given, slots = List.append slots j.slots }
+
+headAndRest : List IR.Expr -> Maybe (IR.Expr, List IR.Expr)
+headAndRest [] = Nothing
+headAndRest (e :: es) = Just (e, es)
+
+columnsOf : List (List IR.Expr) -> List (List IR.Expr)
+columnsOf rows = case traverse (mo := instanceMonadMaybe) headAndRest rows of
+  Just parts ->
+    if List.null parts then Nil else List.map fst parts :: columnsOf (List.map snd parts)
+  Nothing -> Nil
+
+fieldsUnder : String -> Int -> IR.Expr -> Maybe (List IR.Expr)
+fieldsUnder t n (ETag u es ts) =
+  if t == u && List.length es == n && not (IR.keepsValue (ETag u es ts)) then Just es
+  else Nothing
+fieldsUnder t n e = Nothing
+
+fieldRows : List IR.Expr -> Maybe (List (List IR.Expr))
+fieldRows (ETag t es ts :: rest) =
+  if List.null es then Nothing
+  else traverse
+      (mo := instanceMonadMaybe)
+      (fieldsUnder t (List.length es))
+      (ETag t es ts :: rest)
+fieldRows es = Nothing
+
+withFields : IR.Expr -> List IR.Expr -> IR.Expr
+withFields (ETag t _ ts) es = ETag t es ts
+withFields e es = e
+
+tellsApart : IR.Expr -> Bool
+tellsApart (ELam _ _) = True
+tellsApart (ERecord _ _) = True
+tellsApart (ETag _ _ _) = True
+tellsApart (EGlobal _) = True
+tellsApart (EPrim _) = True
+tellsApart _ = False
+
+bindersIn : IR.Expr -> List String -> List String
+bindersIn e acc = IR.foldParts (\xs p more -> bindersIn p (List.append xs more)) e acc
+
+readsAnyOf : List String -> IR.Expr -> Bool
+readsAnyOf bound e =
+  let own = bindersIn e Nil in
+  List.any (\x -> occCountOf x e > 0 && not (List.elem x own)) bound
+
+alikeIn : List String -> List IR.Expr -> Bool
+alikeIn bound [] = False
+alikeIn bound (e :: es) =
+  IR.isValue e
+  && not (IR.keepsValue e)
+  && not (readsAnyOf bound e)
+  && List.all (\e2 -> Spec.keyIn Nil e == Spec.keyIn Nil e2) es
+
+mutual
+  joinColumn : List String -> List IR.Expr -> M (Maybe (IR.Expr, List Slot))
+  joinColumn bound [] = pure Nothing
+  joinColumn bound (e :: es) =
+    if alikeIn bound (e :: es) then pure (Just (e, Nil))
+    else case fieldRows (e :: es) of
+      Just rows -> do
+        j <- joinColumns bound (columnsOf rows)
+        pure (maybe Nothing (\(f : Joined) -> Just (withFields e f.given, f.slots)) j)
+      Nothing ->
+        if List.any tellsApart (e :: es) then pure Nothing
+        else do
+          x <- freshName "v"
+          pure (Just (EVar x, [{ name = x, values = e :: es }]))
+
+  joinColumns : List String -> List (List IR.Expr) -> M (Maybe Joined)
+  joinColumns bound [] = pure (Just noneJoined)
+  joinColumns bound (c :: cs) = do
+    one <- joinColumn bound c
+    case one of
+      Nothing -> pure Nothing
+      Just (e, slots) -> do
+        rest <- joinColumns bound cs
+        pure (maybe Nothing (\j -> Just (joinedOnto e slots j)) rest)
+
+unset : {a : Type} -> List a -> List IR.Expr
+unset xs = List.map (\_ -> EInt 0) xs
+
+testsFor : List End -> Int -> List IR.Expr
+testsFor ends n = List.map (\i -> boolE (i == n)) (List.range 0 (List.length ends - 1))
+
+endValues : List End -> String -> List IR.Expr
+endValues ends name =
+  List.concatMap
+    (\(e : End) -> if e.name == name then List.map (\x -> EVar x) e.vars else unset e.vars)
+    ends
+
+callWay : List End -> (Call, List IR.Expr) -> (String, IR.Expr)
+callWay ends (c, vs) =
+  (c.name, EValues (List.append (testsFor ends 0) (List.append vs (endValues ends ""))))
+
+endWay : List End -> List Slot -> (Int, End) -> (String, IR.Expr)
+endWay ends slots (i, e) =
+  ( e.name
+  , EValues
+    (List.append (testsFor ends (i + 1)) (List.append (unset slots) (endValues ends e.name)))
+  )
+
+wayFilled : OrdMap.OrdMap String IR.Expr -> IR.Expr -> IR.Expr
+wayFilled ways (EVar x) = fromMaybe (EVar x) (OrdMap.lookup x ways)
+wayFilled ways e = e
+
+chosenBy : List String -> List IR.Expr -> IR.Expr
+chosenBy (t :: ts) (b :: bs) =
+  EMatch (EVar t) [MkArm "True" Nil b, MkArm "False" Nil (chosenBy ts bs)]
+chosenBy _ (b :: _) = b
+chosenBy _ [] = EAbandon
+
+renamedEnd : End -> M (List String, IR.Expr)
+renamedEnd e = do
+  xs <- traverseS freshName e.vars
+  pure (xs, IR.subst (OrdMap.fromList (List.zipWith (\v x -> (v, EVar x)) e.vars xs)) e.body)
+
+valueRows : List Call -> List Slot -> List (List IR.Expr)
+valueRows calls [] = List.map (\_ -> Nil) calls
+valueRows calls slots = columnsOf (List.map (\(s : Slot) -> s.values) slots)
+
+sameCount : List Call -> Bool
+sameCount [] = False
+sameCount (c :: cs) = List.all (\(d : Call) -> List.length d.args == List.length c.args) cs
+
+someSlot : Ended -> Joined -> M Joined
+someSlot w j =
+  if List.null w.ends && List.null j.slots
   then do
-    b' <- r.simp b
-    discarding [a] b'
-  else if atomic a || (o == 1 && not (heldPast s x a b))
-  then r.simp (IR.subst (OrdMap.singleton x a) b)
-  else if IR.isValue a
-          && (not (IR.sizeAbove 12 a)
-              || (o <= closedUses && closedKnown a)
-              || (o <= handlerUses && handlerLike a)
-              || handedOn s.sp.kinds x a b o
-              || runsGiven x a b o
-              || calledFew x a b o)
-  then do
-    b' <- substCopies x a b
-    r.simp b'
-  else do
-    b' <- r.simp b
-    pure (bindOrSet x a b')
+    x <- freshName "v"
+    pure { j | slots = [{ name = x, values = List.map (\_ -> EInt 0) w.calls }] }
+  else pure j
+
+calledOnceAfter : SK -> IR.Expr -> Ended -> Joined -> M IR.Expr
+calledOnceAfter r f w j = do
+  body <- r.applyTo f j.given
+  tests <- traverseS (\_ -> freshName "goes") w.ends
+  ends <- traverseS renamedEnd w.ends
+  let ways : OrdMap.OrdMap String IR.Expr =
+    OrdMap.fromList
+      (List.append
+         (List.map (callWay w.ends) (List.zip w.calls (valueRows w.calls j.slots)))
+         (List.map
+            (endWay w.ends j.slots)
+            (List.zip (List.range 0 (List.length w.ends)) w.ends)))
+  let names =
+    List.append
+      tests
+      (List.append (List.map (\(s : Slot) -> s.name) j.slots) (List.concatMap fst ends))
+  pure
+      (ESet names (IR.waysMap (wayFilled ways) w.way) (chosenBy tests (body :: List.map snd ends)))
+
+afterWays : SK -> String -> IR.Expr -> IR.Expr -> M (Maybe IR.Expr)
+afterWays r k f m = do
+  ended <- endedWay k Nil m
+  case ended of
+    Just w ->
+      if List.length w.calls > 1 && sameCount w.calls
+      then do
+        joined <-
+          joinColumns
+            (List.concatMap (\(c : Call) -> c.bound) w.calls)
+            (columnsOf (List.map (\(c : Call) -> c.args) w.calls))
+        case joined of
+          Just j -> do
+            slotted <- someSlot w j
+            e <- calledOnceAfter r f w slotted
+            pure (Just e)
+          Nothing -> pure Nothing
+      else pure Nothing
+    Nothing -> pure Nothing
+
+callsOf : String -> IR.Expr -> List (List IR.Expr) -> List (List IR.Expr)
+callsOf x (EApp (EVar y) argv) acc =
+  List.foldr (\a more -> callsOf x a more) (if x == y then argv :: acc else acc) argv
+callsOf x e acc = IR.foldParts (\_ p more -> callsOf x p more) e acc
+
+fieldless : IR.Expr -> Bool
+fieldless (ETag _ [] _) = True
+fieldless _ = False
+
+sharedAt : List String -> List IR.Expr -> Maybe IR.Expr
+sharedAt bound [] = Nothing
+sharedAt bound (e :: es) =
+  if tellsApart e && not (fieldless e) && alikeIn bound (e :: es) then Just e else Nothing
+
+keptOf : {a : Type} -> List (Maybe IR.Expr) -> List a -> List a
+keptOf (Just _ :: ms) (x :: xs) = keptOf ms xs
+keptOf (Nothing :: ms) (x :: xs) = x :: keptOf ms xs
+keptOf _ xs = xs
+
+callsKeeping : String -> List (Maybe IR.Expr) -> IR.Expr -> IR.Expr
+callsKeeping x ms (EApp (EVar y) argv) =
+  if x == y then mkApp (EVar y) (keptOf ms (List.map (callsKeeping x ms) argv))
+  else EApp (EVar y) (List.map (callsKeeping x ms) argv)
+callsKeeping x ms e = IR.mapParts (\_ p -> callsKeeping x ms p) e
+
+sharedGiven : String -> IR.Expr -> List (List IR.Expr) -> Maybe (List (Maybe IR.Expr))
+sharedGiven x m calls =
+  let bound = bindersIn m Nil in
+  let ms = List.map (sharedAt bound) (columnsOf calls) in
+  if List.length calls == occCountOf x m
+     && List.any isJust ms
+     && List.any (\c -> not (isJust c)) ms
+  then Just ms
+  else Nothing
+
+sharedLets : List String -> List (Maybe IR.Expr) -> List (String, IR.Expr)
+sharedLets (y :: ys) (Just e :: ms) = (y, e) :: sharedLets ys ms
+sharedLets (_ :: ys) (Nothing :: ms) = sharedLets ys ms
+sharedLets _ _ = Nil
+
+type Shared = { after : IR.Expr, before : IR.Expr, changed : Bool }
+
+withShared : String -> IR.Expr -> IR.Expr -> M Shared
+withShared x (ELam ys body) m = case sharedGiven x m (callsOf x m Nil) of
+  Just ms -> do
+    zs <- traverseS (\_ -> freshName "a") (List.drop (List.length ys) ms)
+    let shared = sharedLets (List.append ys zs) ms
+    let given = mkApp body (List.map (\z -> EVar z) zs)
+    let kept = List.append (keptOf ms ys) (keptOf (List.drop (List.length ys) ms) zs)
+    pure
+        { after = ELam kept (letsOf shared given), before = callsKeeping x ms m, changed = True }
+  Nothing -> pure { after = ELam ys body, before = m, changed = False }
+withShared x a m = pure { after = a, before = m, changed = False }
+
+goesOnAfter : IR.Expr -> IR.Expr -> Int -> Bool
+goesOnAfter (ELam ys body) b o = o > 1 && IR.sizeAbove 12 (ELam ys body) && branches b
+goesOnAfter a b o = False
+
+copiedEach : St -> String -> IR.Expr -> IR.Expr -> Int -> Bool
+copiedEach s x a b o =
+  not (IR.sizeAbove 12 a)
+  || (o <= closedUses && closedKnown a)
+  || (o <= handlerUses && handlerLike a)
+  || handedOn s.sp.kinds x a b o
+  || runsGiven x a b o
+  || calledFew x a b o
+
+mutual
+  letPure : SK -> String -> IR.Expr -> IR.Expr -> Int -> M IR.Expr
+  letPure r x a b o =
+    if goesOnAfter a b o
+    then do
+      saved <- get
+      m <- r.simp b
+      given <- withShared x a m
+      joined <- afterWays r x given.after given.before
+      case joined of
+        Just e -> pure e
+        Nothing -> do
+          a2 <- if given.changed then r.simp given.after else pure a
+          let o2 = occCountOf x given.before
+          if o2 < 2 || copiedEach saved x a2 given.before o2
+          then letCopied r x a2 given.before o2
+          else pure (bindOrSet x a2 given.before)
+    else letCopied r x a b o
+
+  letCopied : SK -> String -> IR.Expr -> IR.Expr -> Int -> M IR.Expr
+  letCopied r x a b o = do
+    s <- get
+    if o == 0
+    then do
+      b' <- r.simp b
+      discarding [a] b'
+    else if atomic a || (o == 1 && not (heldPast s x a b))
+    then r.simp (IR.subst (OrdMap.singleton x a) b)
+    else if IR.isValue a
+            && copiedEach s x a b o
+    then do
+      b' <- substCopies x a b
+      r.simp b'
+    else do
+      b' <- r.simp b
+      pure (bindOrSet x a b')
 
 -- | arguments, those that compute bound to names of their own, in order
 type Split = { binds : List (String, IR.Expr), args : List IR.Expr }
@@ -3434,7 +3777,11 @@ followerSet r orig k f s arms argv = do
         body <- followerGiven r f (List.map (\x -> EVar x) xs)
         pure (ESet xs m2 body)
       else followerCopied r saved orig k f m
-    Nothing -> followerCopied r saved orig k f m
+    Nothing -> do
+      after <- afterWays r k f m
+      case after of
+        Just e -> pure e
+        Nothing -> followerCopied r saved orig k f m
 
 -- | A match given a handler -- a global, the next layer's -- and
 -- | values among which one computes (a layer's state, `s + v`): a
