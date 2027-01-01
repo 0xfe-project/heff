@@ -56,7 +56,7 @@ typedef struct HeffShare {
   int delaying;
 } HeffShare;
 
-static int heff_shares_made;
+HEFF_VAR(int heff_shares_made);
 
 static HeffShare *heff_share_kept(HeffShare *s) {
   if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
@@ -105,7 +105,7 @@ typedef struct HeffStop {
 } HeffStop;
 
 #ifdef HEFF_THREADS
-static pthread_mutex_t heff_custody_mu = PTHREAD_MUTEX_INITIALIZER;
+HEFF_VAR_AS(pthread_mutex_t heff_custody_mu, PTHREAD_MUTEX_INITIALIZER);
 #define HEFF_CUSTODY_LOCK() pthread_mutex_lock(&heff_custody_mu)
 #define HEFF_CUSTODY_UNLOCK() pthread_mutex_unlock(&heff_custody_mu)
 #else

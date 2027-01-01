@@ -95,25 +95,27 @@ extern char **environ;
 // written as C's operators where its numbers are unboxed (#39))
 #pragma STDC FP_CONTRACT OFF
 
-// (the runtime's state: defined once, in the program's first file; a
-// program split into parts (`HEFF_PART`, `heff build`) declares it in the
-// others)
-#ifdef HEFF_PART
-#define HEFF_VAR(decl) extern decl
-#else
-#define HEFF_VAR(decl) decl
+// A program in one file has all of this in it.  One split into parts
+// (`HEFF_SPLIT`, `heff build`) has it defined in a file of its own
+// (`HEFF_RUNTIME`), the same for every program of the same needs, and
+// declared in the others: the entry (`HEFF_ENTRY`: the providers and
+// `main`) and the parts (`HEFF_PART`: no header of the system's, nor
+// what wants one).
+#if defined(HEFF_PART) || defined(HEFF_ENTRY)
+#define HEFF_DECLARED
 #endif
 
-// (the runtime's functions, but the `static inline` ones: in a program
-// split into parts by an emitter that says so (`HEFF_SPLIT`, which it
-// puts first), defined once too, in the first part, and in the others
-// C's `inline` alone, which makes no function of a definition, and
-// `noinline`, which keeps it from being copied into its callers: each a
-// call to the first part's -- not a copy of each in each part, 2.6 MB
-// of heff's own 15 MB of code, which ran no slower for it (#69); in a
-// program of one file, or of an emitter from before, each the file's
-// own)
-#if defined(HEFF_SPLIT) && defined(HEFF_PART)
+#ifdef HEFF_DECLARED
+#define HEFF_VAR(decl) extern decl
+#define HEFF_VAR_AS(decl, ...) extern decl
+#else
+#define HEFF_VAR(decl) decl
+#define HEFF_VAR_AS(decl, ...) decl = __VA_ARGS__
+#endif
+
+// (a function a macro defines is in the others too, not only declared:
+// C's `inline` alone makes no function of it)
+#if defined(HEFF_SPLIT) && defined(HEFF_DECLARED)
 #define HEFF_FN inline __attribute__((noinline))
 #elif defined(HEFF_SPLIT)
 #define HEFF_FN
@@ -205,11 +207,7 @@ static inline uint64_t heff_le64(const uint8_t *p) {
   return w;
 }
 
-#ifdef HEFF_PART
-extern uint64_t heff_hash_key[2];
-#else
-uint64_t heff_hash_key[2];
-#endif
+HEFF_VAR(uint64_t heff_hash_key[2]);
 
 #define HEFF_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
 #define HEFF_SIPROUND \
@@ -719,9 +717,9 @@ typedef struct {
   pthread_t first, ender;
   int known;    // whether `first` is set
 } HeffFirst;
-HeffFirst heff_first;
-pthread_mutex_t heff_first_mu = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t heff_first_cv = PTHREAD_COND_INITIALIZER;
+HEFF_VAR(HeffFirst heff_first);
+HEFF_VAR_AS(pthread_mutex_t heff_first_mu, PTHREAD_MUTEX_INITIALIZER);
+HEFF_VAR_AS(pthread_cond_t heff_first_cv, PTHREAD_COND_INITIALIZER);
 
 HEFF_FN int heff_is_first_thread(void) {
   return heff_first.known && pthread_equal(pthread_self(), heff_first.first);
@@ -823,7 +821,7 @@ HEFF_FN __attribute__((noreturn)) void heff_fail_exit(int status) {
 // of a fork's cost.  A stack that overflowed comes back by a way of its
 // own, which restores the mask.
 #ifndef HEFF_PART
-HEFF_TLS jmp_buf *heff_catch;
+HEFF_VAR(HEFF_TLS jmp_buf *heff_catch);
 #endif
 HEFF_VAR(HEFF_TLS const char *heff_caught);
 #ifdef _WIN32
@@ -1075,7 +1073,7 @@ typedef struct {
 HEFF_VAR(_Thread_local HeffTls heff_tls_own);
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(__wcc__)
 #ifndef HEFF_PART
-pthread_key_t heff_tls_key;
+HEFF_VAR(pthread_key_t heff_tls_key);
 #endif
 // (the block: the key read in the same instructions, out of sight of
 // the compiler, which may then find the block once for a whole
@@ -1280,13 +1278,10 @@ HEFF_FN __attribute__((noinline)) void *heff_page_alloc(size_t c) {
 // had nothing -- an owner that finds no room looks through its pages for
 // what other threads gave back only where this has moved since it last
 // looked; and the pages each size abandoned by threads that ended)
-#ifdef HEFF_PART
-extern unsigned long heff_remote_news;
-extern HeffPage *heff_abandoned[SMALL_MAX / 8 + 1];
-#else
-unsigned long heff_remote_news;
-HeffPage *heff_abandoned[SMALL_MAX / 8 + 1];
-pthread_mutex_t heff_abandoned_mu = PTHREAD_MUTEX_INITIALIZER;
+HEFF_VAR(unsigned long heff_remote_news);
+HEFF_VAR(HeffPage *heff_abandoned[SMALL_MAX / 8 + 1]);
+#ifndef HEFF_PART
+HEFF_VAR_AS(pthread_mutex_t heff_abandoned_mu, PTHREAD_MUTEX_INITIALIZER);
 #endif
 
 // (`p`, of a page another thread owns or none does, given back: on the
@@ -2540,8 +2535,8 @@ static inline int heff_exact(V f, int n, V *a) {
 #define HEFF_ONCE uintptr_t
 #define HEFF_DONE(st) HEFF_LIKELY(__atomic_load_n(&(st), __ATOMIC_ACQUIRE) == 2)
 #ifndef HEFF_PART
-pthread_mutex_t heff_once_mu = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t heff_once_cv = PTHREAD_COND_INITIALIZER;
+HEFF_VAR_AS(pthread_mutex_t heff_once_mu, PTHREAD_MUTEX_INITIALIZER);
+HEFF_VAR_AS(pthread_cond_t heff_once_cv, PTHREAD_COND_INITIALIZER);
 #endif
 HEFF_VAR(HEFF_TLS char heff_me);
 // (the states of what this thread is computing, the last innermost)
@@ -3730,9 +3725,9 @@ HEFF_FAST V heff_strByteAt_lent(V a, V i, int give) {
 HEFF_FN V heff_strByteAt(V a, V i) { return heff_strByteAt_lent(a, i, 1); }
 
 // (the 256 strings of one byte, made by the C compiler, immortal: a
-// string's room, as a static one's is, in the program's first file)
+// string's room, as a static one's is)
 typedef struct { Obj h; int64_t len; int64_t cap; uint8_t *p; uint8_t s[8]; } HeffByteStr;
-#ifdef HEFF_PART
+#ifdef HEFF_DECLARED
 extern HeffByteStr heff_byte_strs[256];
 #else
 #define HEFF_BYTE_STR(b) {{IMMORTAL, K_STR, 0}, 1, 1, heff_byte_strs[b].s, {b}}
@@ -6794,11 +6789,7 @@ HEFF_FN const char *heff_program_file(char buf[4096]) {
 // marked so as it is made: by the call making it, where the system has
 // one (Linux), else under this lock, which a fork takes alone, so that
 // no fork comes between a descriptor made and marked)
-#ifdef HEFF_PART
-extern pthread_rwlock_t heff_fds_lock;
-#else
-pthread_rwlock_t heff_fds_lock = PTHREAD_RWLOCK_INITIALIZER;
-#endif
+HEFF_VAR_AS(pthread_rwlock_t heff_fds_lock, PTHREAD_RWLOCK_INITIALIZER);
 
 #ifdef __linux__
 int pipe2(int fds[2], int flags);
@@ -7515,11 +7506,7 @@ HEFF_FN int64_t heff_now_ms(void) {
 
 // (what a provider gives back where its operation is pending: no value
 // of the program's)
-#ifdef HEFF_PART
-extern Obj heff_pending_obj;
-#else
-Obj heff_pending_obj = { IMMORTAL, K_STR, 0 };
-#endif
+HEFF_VAR_AS(Obj heff_pending_obj, { IMMORTAL, K_STR, 0 });
 #define HEFF_PENDING ((V)&heff_pending_obj)
 
 typedef struct HeffWait HeffWait;
@@ -7668,15 +7655,10 @@ HEFF_VAR(HEFF_TLS int heff_woken);
 // thread's reactor, under a lock: so that a group is woken from any
 // thread, and not once its pipe is closed)
 typedef struct { int64_t id; int fd; } HeffWaker;
-#ifdef HEFF_PART
-extern HeffWaker *heff_wakers;
-extern size_t heff_nwakers, heff_capwakers;
-extern pthread_mutex_t heff_wakers_mu;
-#else
-HeffWaker *heff_wakers;
-size_t heff_nwakers, heff_capwakers;
-pthread_mutex_t heff_wakers_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
+HEFF_VAR(HeffWaker *heff_wakers);
+HEFF_VAR(size_t heff_nwakers);
+HEFF_VAR(size_t heff_capwakers);
+HEFF_VAR_AS(pthread_mutex_t heff_wakers_mu, PTHREAD_MUTEX_INITIALIZER);
 
 // (the descriptors closed last, by any thread, under the wakers' lock:
 // each with the count of those closed so far, kept at that count modulo
@@ -7686,13 +7668,8 @@ pthread_mutex_t heff_wakers_mu = PTHREAD_MUTEX_INITIALIZER;
 // thread has looked at)
 #define HEFF_CLOSED_KEPT 1024
 typedef struct { int fd; int64_t epoch; } HeffClosed;
-#ifdef HEFF_PART
-extern HeffClosed heff_closed[HEFF_CLOSED_KEPT];
-extern int64_t heff_closed_epoch;
-#else
-HeffClosed heff_closed[HEFF_CLOSED_KEPT];
-int64_t heff_closed_epoch;
-#endif
+HEFF_VAR(HeffClosed heff_closed[HEFF_CLOSED_KEPT]);
+HEFF_VAR(int64_t heff_closed_epoch);
 HEFF_VAR(HEFF_TLS int64_t heff_closed_seen);
 
 #ifndef _WIN32
@@ -9545,21 +9522,14 @@ struct HeffJobs {
   int some;
 };
 
-#ifdef HEFF_PART
-extern pthread_once_t heff_jobs_once;
-extern pthread_mutex_t heff_jobs_mu;
-extern pthread_cond_t heff_jobs_cv;
-extern HeffJob *heff_jobs_first, *heff_jobs_last;
-extern int64_t heff_jobs_queued;
-extern int heff_jobs_threads, heff_jobs_idle;
-#else
-pthread_once_t heff_jobs_once = PTHREAD_ONCE_INIT;
-pthread_mutex_t heff_jobs_mu;
-pthread_cond_t heff_jobs_cv = PTHREAD_COND_INITIALIZER;
-HeffJob *heff_jobs_first, *heff_jobs_last;
-int64_t heff_jobs_queued;
-int heff_jobs_threads, heff_jobs_idle;
-#endif
+HEFF_VAR_AS(pthread_once_t heff_jobs_once, PTHREAD_ONCE_INIT);
+HEFF_VAR(pthread_mutex_t heff_jobs_mu);
+HEFF_VAR_AS(pthread_cond_t heff_jobs_cv, PTHREAD_COND_INITIALIZER);
+HEFF_VAR(HeffJob *heff_jobs_first);
+HEFF_VAR(HeffJob *heff_jobs_last);
+HEFF_VAR(int64_t heff_jobs_queued);
+HEFF_VAR(int heff_jobs_threads);
+HEFF_VAR(int heff_jobs_idle);
 HEFF_VAR(HEFF_TLS HeffJobs heff_jobs_mine);
 
 // (a lock of the jobs', made: one taken by whichever comes first, not in
@@ -9799,15 +9769,9 @@ struct HeffGiving {
   HeffGiving *next;              // (among those asked)
 };
 
-#ifdef HEFF_PART
-extern HeffGiving *heff_giving_asked;
-extern int64_t heff_giving_n;
-extern pthread_mutex_t heff_giving_mu;
-#else
-HeffGiving *heff_giving_asked;
-int64_t heff_giving_n;
-pthread_mutex_t heff_giving_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
+HEFF_VAR(HeffGiving *heff_giving_asked);
+HEFF_VAR(int64_t heff_giving_n);
+HEFF_VAR_AS(pthread_mutex_t heff_giving_mu, PTHREAD_MUTEX_INITIALIZER);
 
 // (one of its holders let go of it: freed by the last)
 HEFF_FN void heff_giving_unref(HeffGiving *gv) {
@@ -10335,7 +10299,7 @@ HEFF_FN void heff_check_one(Buf *out, const Global *g) {
 
 HEFF_VAR(int heff_status);
 
-#ifndef HEFF_PART
+#if !defined(HEFF_PART) && !defined(HEFF_RUNTIME)
 
 #ifdef HEFF_CHECK
 static const Global *heff_globals = NULL;

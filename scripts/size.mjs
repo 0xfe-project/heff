@@ -1,6 +1,6 @@
 // What heff's machine code is made of (#69): the __text of a heff built
 // (.heff/out/heff by default) by module, by kind of definition --
-// specialised copies, workers, wrappers -- the runtime's (heff.h's)
+// specialised copies, workers, wrappers -- the runtime's
 // static functions copied into each part, and what the copies the same
 // but for their names come to.  Each function's size is its distance to
 // the next symbol in the binary's __text (nm, otool: macOS); each is the
@@ -104,7 +104,7 @@ for (const s of symbols) {
       add(specOf, s.name.replace(/_24s\d+x\d+.*/, ""), s.size);
     }
   } else {
-    // (heff.h's, and the libc's thunks: what no part defines)
+    // (the runtime's, and the libc's thunks: what no part defines)
     add(modules, "(runtime)", s.size);
     add(copiedRuntime, s.name, s.size);
   }
