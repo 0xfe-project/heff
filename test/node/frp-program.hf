@@ -1,0 +1,156 @@
+module test.node.frp-program
+
+import co
+import frp as FRP
+import std.duration as Duration
+import std.thread as Thread
+import string as String
+
+-- | What a network draws, until it ends.
+drawn : {w : HFunctor}
+      -> {{th : Thread.thread <: w}}
+      -> ({e : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String))
+      -> Co w (List String)
+drawn network = do
+  seen <- Thread.newAtomic ([] : List String)
+  FRP.run
+      (\line -> do
+       before <- Thread.get seen
+       Thread.set seen (line :: before)
+       if line == "end" then FRP.end else pure ())
+      network
+  ls <- Thread.get seen
+  pure (List.reverse ls)
+
+pushAll : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> FRP.Input Int -> List Int -> Co e Unit
+pushAll i [] = pure ()
+pushAll i (n :: ns) = do
+  FRP.push i n
+  pushAll i ns
+
+told : Int -> String
+told n = if n == 9 then "end" else show n
+
+mapping : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+mapping = do
+  i <- FRP.input 0
+  pushAll i [1, 2, 9]
+  FRP.map told (FRP.signal i)
+
+summing : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+summing = do
+  i <- FRP.input 5
+  total <- FRP.foldp (\n t -> n + t) 0 (FRP.signal i)
+  pushAll i [1, 2, 3, 3]
+  FRP.map told total
+
+diamond : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+diamond = do
+  i <- FRP.input 1
+  twice <- FRP.map (\n -> n * 2) (FRP.signal i)
+  thrice <- FRP.map (\n -> n * 3) (FRP.signal i)
+  difference <- FRP.map2 (\a b -> if b == 27 then "end" else show b ^ "-" ^ show a) twice thrice
+  pushAll i [2, 9]
+  pure difference
+
+merging : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+merging = do
+  a <- FRP.input 0
+  b <- FRP.input 100
+  both <- FRP.merge (FRP.signal a) (FRP.signal b)
+  FRP.push b 101
+  FRP.push a 1
+  FRP.push b 102
+  FRP.push a 9
+  FRP.map told both
+
+keeping : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+keeping = do
+  i <- FRP.input 1
+  even <- FRP.keepIf (\n -> n % 2 == 0 || n == 9) (-1) (FRP.signal i)
+  pushAll i [2, 3, 4, 5, 9]
+  FRP.map told even
+
+sampling : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+sampling = do
+  at <- FRP.input 0
+  i <- FRP.input 1
+  s <- FRP.sampleOn (FRP.signal at) (FRP.signal i)
+  pushAll i [2, 3]
+  FRP.push at 0
+  pushAll i [4, 9]
+  FRP.push at 0
+  FRP.map told s
+
+unrepeating : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+unrepeating = do
+  i <- FRP.input 1
+  s <- FRP.dropRepeats (FRP.signal i)
+  pushAll i [1, 1, 2, 2, 1, 9]
+  FRP.map told s
+
+slowly : Int -> Int
+slowly n = n + 0 * List.sum (List.range 1 (20000 * n))
+
+asyncly : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+asyncly = do
+  i <- FRP.input 0
+  slow <- FRP.mapAsync slowly (FRP.signal i)
+  pushAll i [9, 1, 2, 9]
+  seen <- FRP.foldp (\n ns -> n :: ns) ([] : List Int) slow
+  FRP.map
+      (\ns ->
+         if List.length ns == 4 then "end" else String.join " " (List.map show (List.reverse ns)))
+      seen
+
+ticking : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+ticking = do
+  ticks <- FRP.every (Duration.milliseconds 5)
+  FRP.map (\n -> if n == 3 then "end" else show n) ticks
+
+ending : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+ending = do
+  i <- FRP.input 1
+  pushAll i [2, 3]
+  FRP.end
+  pushAll i [4]
+  FRP.map show (FRP.signal i)
+
+late : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Either String Unit)
+late =
+  Thread.tried
+    (FRP.run
+       (\line -> do
+        s <- FRP.constant 1
+        pure ())
+       (FRP.constant 0))
+
+said : {w : HFunctor} -> {{th : Thread.thread <: w}} -> String -> List String -> Co w String
+said name ls = pure (name ^ ": " ^ String.join ", " ls)
+
+lines : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (List String)
+lines = do
+  a <- bind (drawn mapping) (said "map")
+  b <- bind (drawn summing) (said "foldp")
+  c <- bind (drawn diamond) (said "map2, both changed at once")
+  d <- bind (drawn merging) (said "merge")
+  f <- bind (drawn keeping) (said "keepIf")
+  g <- bind (drawn sampling) (said "sampleOn")
+  h <- bind (drawn unrepeating) (said "dropRepeats")
+  i <- bind (drawn asyncly) (said "mapAsync, in order")
+  j <- bind (drawn ticking) (said "every")
+  k <- bind (drawn ending) (said "end")
+  l <- late
+  pure
+      [ a
+      , b
+      , c
+      , d
+      , f
+      , g
+      , h
+      , i
+      , j
+      , k
+      , "a signal made late: " ^ Either.fold (\why -> why) (\u -> "made") l
+      ]

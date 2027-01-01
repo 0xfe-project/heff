@@ -11,7 +11,7 @@
 //                                      slept, clocked, gathered, painted,
 //                                      texts, names, greet, two
 //                                      (counter's and clock's), vecadd,
-//                                      pixels, cowns, threads, cml, fuel, fuel-async
+//                                      pixels, cowns, threads, cml, frp, primes, fuel, fuel-async
 //   node test/page.mjs notes URL       the notes' page, of its server at
 //                                      URL; it says `lose the server`
 //                                      and waits for a line before the
@@ -182,8 +182,27 @@ const apps = {
     const page = loaded(files[0], withOut, { performance, setTimeout, clearTimeout });
     if (!page) return;
     const out = page.children[0];
-    await until("cml", () => out.text !== "");
+    await until("the lines", () => out.text !== "");
     said("out", out.text);
+  },
+  frp: () => apps.cml(),
+  primes: async () => {
+    const page = loaded(files[0], withBox("primes"), { performance, setTimeout, clearTimeout });
+    if (!page) return;
+    const [answer, clock, more, less] = page.children[0].children;
+    said("at first", answer.text);
+    const seen = [];
+    let shown = answer.text;
+    Object.defineProperty(answer, "textContent", { get: () => shown, set: (t) => { shown = t; seen.push(t); } });
+    more.fire("click"); more.fire("click");
+    await until("the count", () => answer.text === "2000: 303 primes");
+    said("clicked twice", seen.find((t) => t.startsWith("2000")));
+    said("counted", answer.text);
+    less.fire("click");
+    await until("the count of less", () => answer.text === "1000: 168 primes");
+    said("one less", answer.text);
+    await until("a second", () => clock.text === "1 s on this page");
+    said("a second on", clock.text);
   },
   slept: () => {
     const page = loaded(files[0], withOut);

@@ -1,0 +1,580 @@
+-- Functional reactive programming: signals, values that change with
+-- time, made of one another.  A program says what each is, and what is
+-- to be shown is one of them, drawn again whenever it changes.  Import
+-- it by a name, `import frp as FRP`.
+--
+-- ```haskell
+-- import co
+-- import frp as FRP
+-- import std.io
+-- import std.thread as Thread
+--
+-- -- | how often the input was given a value, and their sum
+-- counted : {e w : HFunctor} -> {{fr : FRP.frp w <: e}} -> Co e (FRP.Signal String)
+-- counted = do
+--   given <- FRP.input 0
+--   times <- FRP.foldp (\n k -> k + 1) 0 (FRP.signal given)
+--   total <- FRP.foldp (\n t -> t + n) 0 (FRP.signal given)
+--   FRP.push given 5
+--   FRP.push given 7
+--   FRP.end
+--   FRP.map2 (\k t -> show k ^ " times, " ^ show t) times total
+--
+-- -- | 0 times, 0; 1 times, 5; 2 times, 12
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = FRP.run print counted
+-- ```
+--
+-- Operation | What it does
+-- --- | ---
+-- `run draw made` | the network `made` builds run, `draw` given its signal's value at the start and at each change, until `end`
+-- `input v` | a signal the program gives its values, `v` the first
+-- `signal i` / `push i v` | that signal; ... it is `v` now
+-- `end` | the network done, once what was pushed before has gone through it
+-- `constant v` | always `v`
+-- `map f s` / `map2 f s t` | `f` of what it is; ... of what the two are
+-- `foldp f z s` | `z`, then at each change of `s` `f` of its value and what this was
+-- `merge s t` | the one of the two that changed last
+-- `keepIf keep v s` | `s` where `keep` holds of it, `v` until it does
+-- `sampleOn at s` | what `s` is, at each change of `at`
+-- `dropRepeats s` | `s`, changing only where it is another value
+-- `mapAsync f s` | `map`, `f` run on a thread of its own
+-- `every d` | 0, and one more each time `d` has passed
+--
+-- The network is built once: a signal is made in `made`, and one made
+-- after it runs abandons.  A value pushed is a round of its own, and a
+-- round goes through every signal before the next begins, so two signals
+-- made of a third never show one of its values beside the other's last.
+--
+-- A `mapAsync` is where rounds part.  Its `f` is run on a thread of
+-- cml's, each value in turn, and what it comes to is pushed as an input's
+-- is, so the signals made of it are behind the others until then.  On a
+-- page, where there is one thread, what was pushed before is drawn
+-- first, and the page waits while `f` runs.  `f` of the first value is
+-- had before the network runs.
+--
+-- `push` waits for nothing, so a page's callback may do it:
+-- `on button "click" (\_ -> FRP.push clicks 1)`.
+
+module frp
+  ( frp
+  , Signal
+  , Input
+  , input
+  , signal
+  , push
+  , end
+  , constant
+  , map
+  , map2
+  , foldp
+  , merge
+  , keepIf
+  , sampleOn
+  , dropRepeats
+  , mapAsync
+  , every
+  , run
+  )
+
+import cml as CML
+import co
+import std.duration as Duration
+import std.thread as Thread
+
+-- The graph
+--------------------------------------------------------------------------------
+
+-- | A value that changes with time.
+data Signal a = MkSignal (Thread.Atomic a) (Thread.Atomic Int)
+
+-- | A signal whose values the program gives (`push`).
+data Input a = MkInput (Signal a)
+
+data Arrival (n : HFunctor) = Comes (Int -> Co n Unit) | End
+
+data Net (w : HFunctor)
+  = MkNet (Thread.thread <: (CML.cml w <+> w)) (CML.Chan (Arrival (CML.cml w <+> w))) (Thread.Atomic
+                                                                                         (Maybe
+                                                                                            (List
+                                                                                               (Int
+                                                                                                -> Co
+                                                                                                  (CML.cml
+                                                                                                     w
+                                                                                                   <+> w)
+                                                                                                  Unit))))
+
+data Asked (w : HFunctor) x a = MkAsked (Net w -> Co (CML.cml w <+> w) a) (a -> x)
+
+data FrpF (w : HFunctor) (m : Type -> Type) x
+  = Ask ((r : Type) -> ((a : Type) -> Asked w x a -> r) -> r)
+
+askedThen : {w : HFunctor} -> {x y a : Type} -> (x -> y) -> Asked w x a -> Asked w y a
+askedThen g (MkAsked c k) = MkAsked c (\v -> g (k v))
+
+-- | The signals of a network, made in its block, whose threads' world is `w`.
+frp : HFunctor -> HFunctor
+frp w =
+  { f = FrpF w
+  , hfmap = \m g p -> case p of
+      Ask s -> Ask (\r use -> s r (\a v -> use a (askedThen g v)))
+  , hmap = \m n nt p -> case p of
+      Ask s -> Ask s
+  }
+
+asked : {e w : HFunctor}
+      -> {a : Type}
+      -> {{fr : frp w <: e}}
+      -> (Net w -> Co (CML.cml w <+> w) a)
+      -> Co e a
+asked f = op (fr (Ask (\r use -> use a (MkAsked f (\v -> v))))) val
+
+made : {n : HFunctor} -> {a : Type} -> {{th : Thread.thread <: n}} -> a -> Co n (Signal a)
+made v = do
+  now <- Thread.newAtomic v
+  changed <- Thread.newAtomic 0
+  pure (MkSignal now changed)
+
+settle : {n : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: n}}
+       -> Signal a
+       -> Int
+       -> a
+       -> Co n Unit
+settle (MkSignal now changed) round v = do
+  Thread.set now v
+  Thread.set changed round
+
+settleIf : {n : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: n}}
+         -> Signal a
+         -> Int
+         -> Maybe a
+         -> Co n Unit
+settleIf s round (Just v) = settle s round v
+settleIf s round Nothing = pure ()
+
+present : {n : HFunctor} -> {a : Type} -> {{th : Thread.thread <: n}} -> Signal a -> Co n a
+present (MkSignal now changed) = Thread.get now
+
+isNew : {n : HFunctor} -> {a : Type} -> {{th : Thread.thread <: n}} -> Int -> Signal a -> Co n Bool
+isNew round (MkSignal now changed) = do
+  at <- Thread.get changed
+  pure (at == round)
+
+data Rule (n : HFunctor) a = MkRule (Co n a) (Int -> Co n (Maybe a))
+
+-- | What `c` computes, again in each round `due` holds of.
+whenever : {n : HFunctor} -> {a : Type} -> (Int -> Co n Bool) -> Co n a -> Rule n a
+whenever due c =
+  MkRule c (\round -> do
+    again <- due round
+    if again
+    then do
+      v <- c
+      pure (Just v)
+    else pure Nothing)
+
+stepped : {w : HFunctor}
+        -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+        -> Net w
+        -> (Int -> Co (CML.cml w <+> w) Unit)
+        -> Co (CML.cml w <+> w) Unit
+stepped (MkNet ev arrivals steps) step = do
+  before <- Thread.get steps
+  case before of
+    Just ss -> Thread.set steps (Just (step :: ss))
+    Nothing -> later (\u -> abandonWith "frp: a signal made once the network runs")
+
+noded : {w : HFunctor}
+      -> {a : Type}
+      -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+      -> Net w
+      -> Rule (CML.cml w <+> w) a
+      -> Co (CML.cml w <+> w) (Signal a)
+noded net (MkRule first rule) = do
+  v <- first
+  s <- made v
+  stepped net (\round -> do
+    r <- rule round
+    settleIf s round r)
+  pure s
+
+node : {e w : HFunctor}
+     -> {a : Type}
+     -> {{fr : frp w <: e}}
+     -> ((Thread.thread <: (CML.cml w <+> w)) -> Rule (CML.cml w <+> w) a)
+     -> Co e (Signal a)
+node rule =
+  asked (\net -> case net of
+    MkNet th arrivals steps -> noded (th := th) net (rule th))
+
+-- Signals
+--------------------------------------------------------------------------------
+
+-- | A signal the program gives its values, `v` the first.
+input : {e w : HFunctor} -> {a : Type} -> {{fr : frp w <: e}} -> a -> Co e (Input a)
+input v =
+  asked (\net -> case net of
+    MkNet th arrivals steps -> bind (made (th := th) v) (\s -> pure (MkInput s)))
+
+-- | The signal of an input.
+signal : {a : Type} -> Input a -> Signal a
+signal (MkInput s) = s
+
+arrived : {e w : HFunctor}
+        -> {{fr : frp w <: e}}
+        -> ((Thread.thread <: (CML.cml w <+> w)) -> Arrival (CML.cml w <+> w))
+        -> Co e Unit
+arrived f =
+  asked (\net -> case net of
+    MkNet th arrivals steps -> CML.post arrivals (f th))
+
+-- | The input is `v` now.  It waits for nothing, so a callback may do it.
+push : {e w : HFunctor} -> {a : Type} -> {{fr : frp w <: e}} -> Input a -> a -> Co e Unit
+push (MkInput s) v = arrived (\th -> Comes (\round -> settle (th := th) s round v))
+
+-- | The network is done, once what was pushed before has gone through it.
+end : {e w : HFunctor} -> {{fr : frp w <: e}} -> Co e Unit
+end = arrived (\th -> End)
+
+-- | Always `v`.
+constant : {e w : HFunctor} -> {a : Type} -> {{fr : frp w <: e}} -> a -> Co e (Signal a)
+constant v = node (\th -> MkRule (pure v) (\round -> pure Nothing))
+
+mapped : {n : HFunctor}
+       -> {a b : Type}
+       -> {{th : Thread.thread <: n}}
+       -> (a -> b)
+       -> Signal a
+       -> Rule n b
+mapped f s = whenever (\round -> isNew round s) do
+  v <- present s
+  pure (f v)
+
+-- | `f` of what the signal is.
+map : {e w : HFunctor}
+    -> {a b : Type}
+    -> {{fr : frp w <: e}}
+    -> (a -> b)
+    -> Signal a
+    -> Co e (Signal b)
+map f s = node (\th -> mapped (th := th) f s)
+
+eitherNew : {n : HFunctor}
+          -> {a b : Type}
+          -> {{th : Thread.thread <: n}}
+          -> Signal a
+          -> Signal b
+          -> Int
+          -> Co n Bool
+eitherNew s t round = do
+  one <- isNew round s
+  other <- isNew round t
+  pure (one || other)
+
+mapped2 : {n : HFunctor}
+        -> {a b c : Type}
+        -> {{th : Thread.thread <: n}}
+        -> (a -> b -> c)
+        -> Signal a
+        -> Signal b
+        -> Rule n c
+mapped2 f s t = whenever (eitherNew s t) do
+  v <- present s
+  u <- present t
+  pure (f v u)
+
+-- | `f` of what the two are.
+map2 : {e w : HFunctor}
+     -> {a b c : Type}
+     -> {{fr : frp w <: e}}
+     -> (a -> b -> c)
+     -> Signal a
+     -> Signal b
+     -> Co e (Signal c)
+map2 f s t = node (\th -> mapped2 (th := th) f s t)
+
+folded : {n : HFunctor}
+       -> {a b : Type}
+       -> {{th : Thread.thread <: n}}
+       -> (a -> b -> b)
+       -> b
+       -> Signal b
+       -> Signal a
+       -> Rule n b
+folded f z past s =
+  MkRule (pure z) (\round -> do
+    new <- isNew round s
+    if new
+    then do
+      v <- present s
+      was <- present past
+      let now = f v was
+      settle past round now
+      pure (Just now)
+    else pure Nothing)
+
+-- | `z`, then at each change of the signal `f` of it and what this was.
+foldp : {e w : HFunctor}
+      -> {a b : Type}
+      -> {{fr : frp w <: e}}
+      -> (a -> b -> b)
+      -> b
+      -> Signal a
+      -> Co e (Signal b)
+foldp f z s = do
+  past <- input z
+  node (\th -> folded (th := th) f z (signal past) s)
+
+merged : {n : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: n}}
+       -> Signal a
+       -> Signal a
+       -> Rule n a
+merged s t =
+  MkRule (present s) (\round -> do
+    one <- isNew round s
+    other <- isNew round t
+    v <- present (if one then s else t)
+    pure (if one || other then Just v else Nothing))
+
+-- | The one of the two that changed last; the first, where both did.
+merge : {e w : HFunctor}
+      -> {a : Type}
+      -> {{fr : frp w <: e}}
+      -> Signal a
+      -> Signal a
+      -> Co e (Signal a)
+merge s t = node (\th -> merged (th := th) s t)
+
+kept : {n : HFunctor}
+     -> {a : Type}
+     -> {{th : Thread.thread <: n}}
+     -> (a -> Bool)
+     -> a
+     -> Signal a
+     -> Rule n a
+kept keep v s =
+  MkRule
+    (do
+     u <- present s
+     pure (if keep u then u else v)) (\round -> do
+      new <- isNew round s
+      u <- present s
+      pure (if new && keep u then Just u else Nothing))
+
+-- | The signal where `keep` holds of it, and `v` until it does.
+keepIf : {e w : HFunctor}
+       -> {a : Type}
+       -> {{fr : frp w <: e}}
+       -> (a -> Bool)
+       -> a
+       -> Signal a
+       -> Co e (Signal a)
+keepIf keep v s = node (\th -> kept (th := th) keep v s)
+
+sampled : {n : HFunctor}
+        -> {a b : Type}
+        -> {{th : Thread.thread <: n}}
+        -> Signal a
+        -> Signal b
+        -> Rule n b
+sampled at s = whenever (\round -> isNew round at) (present s)
+
+-- | What `s` is, at each change of `at`.
+sampleOn : {e w : HFunctor}
+         -> {a b : Type}
+         -> {{fr : frp w <: e}}
+         -> Signal a
+         -> Signal b
+         -> Co e (Signal b)
+sampleOn at s = node (\th -> sampled (th := th) at s)
+
+unrepeated : {n : HFunctor}
+           -> {a : Type}
+           -> {{eq : Equality a}}
+           -> {{th : Thread.thread <: n}}
+           -> Signal (Maybe a)
+           -> Signal a
+           -> Rule n a
+unrepeated past s =
+  MkRule
+    (do
+     v <- present s
+     settle past 0 (Just v)
+     pure v) (\round -> do
+      new <- isNew round s
+      v <- present s
+      was <- present past
+      if new && maybe True (\u -> not (u == v)) was
+      then do
+        settle past round (Just v)
+        pure (Just v)
+      else pure Nothing)
+
+-- | The signal, changing only where it is another value.
+dropRepeats : {e w : HFunctor}
+            -> {a : Type}
+            -> {{eq : Equality a}}
+            -> {{fr : frp w <: e}}
+            -> Signal a
+            -> Co e (Signal a)
+dropRepeats s = do
+  past <- input (Nothing : Maybe a)
+  node (\th -> unrepeated (th := th) (signal past) s)
+
+working : {w : HFunctor}
+        -> {a b : Type}
+        -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+        -> CML.Chan (Arrival (CML.cml w <+> w))
+        -> CML.Chan a
+        -> Signal b
+        -> (a -> b)
+        -> Co (CML.cml w <+> w) Unit
+working arrivals work out f = do
+  v <- CML.recv work
+  let u = f v
+  CML.post arrivals (Comes (\round -> settle out round u))
+  working arrivals work out f
+
+asyncMade : {w : HFunctor}
+          -> {a b : Type}
+          -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+          -> Net w
+          -> (a -> b)
+          -> Signal a
+          -> Co (CML.cml w <+> w) (Signal b)
+asyncMade (MkNet ev arrivals steps) f s = do
+  v <- present s
+  out <- made (f v)
+  work <- CML.newChan
+  CML.spawn (working arrivals work out f)
+  stepped (MkNet ev arrivals steps) (\round -> do
+    new <- isNew round s
+    u <- present s
+    if new then CML.post work u else pure ())
+  pure out
+
+-- | `map`, for an `f` that takes long: it is run on a thread of its own,
+-- | and the other signals do not wait for it.  Each value is taken in
+-- | turn, and what it comes to is a change of its own, later.
+mapAsync : {e w : HFunctor}
+         -> {a b : Type}
+         -> {{fr : frp w <: e}}
+         -> (a -> b)
+         -> Signal a
+         -> Co e (Signal b)
+mapAsync f s =
+  asked (\net -> case net of
+    MkNet th arrivals steps -> asyncMade (th := th) net f s)
+
+ticking : {w : HFunctor}
+        -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+        -> CML.Chan (Arrival (CML.cml w <+> w))
+        -> Signal Int
+        -> Duration.Duration
+        -> Int
+        -> Co (CML.cml w <+> w) Unit
+ticking arrivals out d n = do
+  CML.sync (CML.after d)
+  CML.post arrivals (Comes (\round -> settle out round n))
+  ticking arrivals out d (n + 1)
+
+clockMade : {w : HFunctor}
+          -> {{th : Thread.thread <: (CML.cml w <+> w)}}
+          -> Net w
+          -> Duration.Duration
+          -> Co (CML.cml w <+> w) (Signal Int)
+clockMade (MkNet ev arrivals steps) d = do
+  out <- made 0
+  CML.spawn (ticking arrivals out d 1)
+  pure out
+
+-- | 0, and one more each time `d` has passed.
+every : {e w : HFunctor} -> {{fr : frp w <: e}} -> Duration.Duration -> Co e (Signal Int)
+every d =
+  asked (\net -> case net of
+    MkNet th arrivals steps -> clockMade (th := th) net d)
+
+-- Running it
+--------------------------------------------------------------------------------
+
+answering : {w : HFunctor}
+          -> {x : Type}
+          -> Net w
+          -> (hd : Handler (CML.cml w <+> w))
+          -> FrpF w hd.M x
+          -> hd.M x
+answering net hd (Ask s) =
+  s (hd.M x) (\a v -> case v of
+    MkAsked f k -> hd.bind (handle hd (f net)) (\u -> hd.ret (k u)))
+
+stepsRun : {n : HFunctor} -> List (Int -> Co n Unit) -> Int -> Co n Unit
+stepsRun [] round = pure ()
+stepsRun (step :: steps) round = do
+  step round
+  stepsRun steps round
+
+rounds : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Net w
+       -> (a -> Co (frp w <+> (CML.cml w <+> w)) Unit)
+       -> Signal a
+       -> List (Int -> Co (CML.cml w <+> w) Unit)
+       -> Int
+       -> Co (frp w <+> (CML.cml w <+> w)) Unit
+rounds (MkNet ev arrivals steps) draw out ss round = do
+  next <- CML.recv arrivals
+  case next of
+    End -> pure ()
+    Comes set -> do
+      asked (\net -> do
+        set round
+        stepsRun ss round)
+      new <- isNew round out
+      if new
+      then do
+        v <- present out
+        draw v
+      else pure ()
+      rounds (MkNet ev arrivals steps) draw out ss (round + 1)
+
+started : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> Net w
+        -> (a -> Co (frp w <+> (CML.cml w <+> w)) Unit)
+        -> Signal a
+        -> Co (frp w <+> (CML.cml w <+> w)) Unit
+started (MkNet ev arrivals steps) draw out = do
+  made <- Thread.get steps
+  Thread.set steps Nothing
+  let ss = maybe [] List.reverse made
+  v <- present out
+  draw v
+  rounds (MkNet ev arrivals steps) draw out ss 1
+
+evidence : {n : HFunctor} -> {{th : Thread.thread <: n}} -> (Thread.thread <: n)
+evidence = th
+
+-- | The network `made` builds, run: `draw` is given what its signal is at
+-- | the start, and again at each change, until `end`.
+run : {w : HFunctor}
+    -> {a : Type}
+    -> {{th : Thread.thread <: w}}
+    -> (a -> Co (frp w <+> (CML.cml w <+> w)) Unit)
+    -> Co (frp w <+> (CML.cml w <+> w)) (Signal a)
+    -> Co w Unit
+run draw made = do
+  with _ := CML.listening do
+    arrivals <- CML.newChan
+    steps <- Thread.newAtomic (Just [] : Maybe (List (Int -> Co (CML.cml w <+> w) Unit)))
+    let net : Net w = MkNet (evidence (n := CML.cml w <+> w)) arrivals steps
+    within (frp w) (CML.cml w <+> w) (answering net) do
+      out <- made
+      started net draw out

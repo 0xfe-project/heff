@@ -14,6 +14,7 @@
 
 - std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
 - cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
+- frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
 
 ## 0.9.3
 
