@@ -1503,6 +1503,7 @@ static void http_stream_let_go(void *p) {
 }
 
 static V heff_provider_http(V p, V k) {
+  heff_note('u', "a request");
   switch (heff_tag_of(p)) {
   case TAG_Send: {
     V f = heff_dup(heff_field(p, 1));

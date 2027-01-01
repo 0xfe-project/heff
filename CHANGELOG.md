@@ -9,6 +9,7 @@
 - Two functions that call each other last, one of them given a record, no longer read past the end of a value in C (#216).
 - `cpu = "baseline"` in a `build.hf` builds a program that runs on other machines; `heff build` and `heff install` compile for this machine's CPU otherwise, as before (#213).
 - A computation under many handlers runs as fast as under one: a loop with `throw`, `recover` and state under eight handlers took 190 allocations a round, and now takes none (#215).
+- `heff test` runs only the tests a change affects: one that passed is shown `(as before)` until a definition it reaches, or a file it read, changes. `--all` runs them all (#217).
 
 ### Library
 
