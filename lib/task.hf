@@ -1,0 +1,1401 @@
+-- Tasks: light threads, as many as wanted, run on those of the system
+-- (std.thread), as many as the machine has cores.  A task stops with
+-- `park` and is woken by whoever has its waker; what tasks wait for, a
+-- cell, a channel, an answer, is written on these two.  Import it by a
+-- name, `import task as Task`.
+--
+-- ```haskell
+-- import co
+-- import std.io
+-- import std.thread as Thread
+-- import task as Task
+--
+-- -- | the sum of two, one of them computed by a task of its own
+-- added : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> Int -> Int -> Co e Int
+-- added x y = do
+--   squared <-
+--     Task.park (\waker -> Task.spawn (do
+--       _ <- Task.wake waker (x * x)
+--       pure ()))
+--   pure (squared + y * y)
+--
+-- -- | Just (25)
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = do
+--   r <-
+--     with _ := Task.tasks do
+--       added 3 4
+--   print (debug r)
+-- ```
+--
+-- Operation | What it does
+-- --- | ---
+-- `with _ := tasks do ss` | `ss` and the tasks spawned in it run; `Just` what `ss` came to, or `Nothing` where every task is parked and no timer is left
+-- `with _ := listening do ss` | the same where a thread outside may wake one: all parked is no end, and the `with` comes to what `ss` came to
+-- `scheduled c` | as `tasks`, of a computation `c`
+-- `spawn c` | `c` is a task of its own; this one goes on
+-- `yield` | the other tasks' turns, then this one's again
+-- `park f` | `f waker` is run, then the task stops until the waker is woken: what it was woken with
+-- `wake waker v` | the task of `waker` goes on with `v`; `False` where it was woken before, and nothing is done
+-- `wakeAfter d waker v` | the same, `d` from now; no thread waits for it
+-- `wakeOutside waker v` | `wake`, by a thread that is no task
+-- `sleep d` | `d` later
+--
+-- A waker may be woken before its task has stopped: `park` then comes to
+-- the value at once.
+--
+-- The run ends with its first task, the body of the `with`: what the
+-- others have not done by then is not done.  Where a task abandons, the
+-- others go on, and the `with` abandons at its end as the first of them
+-- did; where the body abandons, it ends the run.  A panic ends the
+-- program.
+--
+-- A task has its worker until it parks, yields or ends, or has done a
+-- few hundred operations of these: one that computes without any keeps
+-- it, and what it woke last waits for it, unless another worker is idle.
+-- So does one that waits by std.thread, for a mutex or a condition.
+--
+-- A `park` in a computation that another effect's operation holds
+-- abandons: no task could stop there.
+
+module task
+  ( task
+  , Waker
+  , spawn
+  , yield
+  , park
+  , wake
+  , wakeAfter
+  , wakeOutside
+  , sleep
+  , Tasks
+  , tasks
+  , Listening
+  , listening
+  , scheduled
+  , instanceBinderTasks
+  , instanceHolderTasks
+  , instanceBinderListening
+  , instanceHolderListening
+  )
+
+import co
+import std.duration as Duration
+import std.ordmap as OrdMap
+import std.thread as Thread
+
+-- What is kept
+--------------------------------------------------------------------------------
+
+type Some (f : Type -> Type) = (r : Type) -> ((a : Type) -> f a -> r) -> r
+
+data Ready here a = MkReady (Thread.Work (a, here)) a
+
+data Turn here = MkTurn (Some (Ready here))
+
+data State here a = Fresh | Given a | Parked (Thread.Work (a, here)) | Spent
+
+data Ringing here a = MkRinging (Thread.Atomic (State here a)) a
+
+data Alarm here = MkAlarm (Some (Ringing here))
+
+type WorkerOf here =
+  { number : Int
+  , slot : Thread.Atomic (Maybe (Turn here))
+  , front : Thread.Atomic (List (Turn here))
+  , back : Thread.Atomic (List (Turn here))
+  , alarms : Thread.Atomic (OrdMap.OrdMap Int (List (Alarm here)))
+  , main : Thread.Atomic Bool
+  , mutex : Thread.Mutex
+  , condition : Thread.Condition
+  , called : Thread.Atomic Bool
+  , over : Thread.Atomic Bool
+  }
+
+type PoolOf here =
+  { workers : List (WorkerOf here)
+  , outside : Thread.Atomic (List (Turn here))
+  , asleep : Thread.Atomic (List (WorkerOf here))
+  , searching : Thread.Atomic Int
+  , watch : Thread.Atomic (Maybe (Int, Int))
+  , listens : Bool
+  }
+
+data Here
+  = Apart (PoolOf Here)
+  | Working (PoolOf Here) (WorkerOf Here) (List (WorkerOf Here))
+
+type Pool = PoolOf Here
+
+type Worker = WorkerOf Here
+
+type Go (n : Type -> Type) = Here -> Int -> n Unit
+
+-- | What wakes a task that parked, once, with an `a`.
+data Waker a = MkWaker Pool (Thread.Atomic (State Here a))
+
+-- The effect
+--------------------------------------------------------------------------------
+
+data Making x a = MkMaking (Waker a -> x)
+
+data Awaiting x a = MkAwaiting (Waker a) (a -> x)
+
+data Waking x a = MkWaking (Waker a) a (Bool -> x)
+
+data Delaying x a = MkDelaying Int (Waker a) a x
+
+someThen : {f g : Type -> Type} -> ({a : Type} -> f a -> g a) -> Some f -> Some g
+someThen h s = \r use -> s r (\a v -> use a (h v))
+
+makingThen : {x y a : Type} -> (x -> y) -> Making x a -> Making y a
+makingThen g (MkMaking k) = MkMaking (\waker -> g (k waker))
+
+awaitingThen : {x y a : Type} -> (x -> y) -> Awaiting x a -> Awaiting y a
+awaitingThen g (MkAwaiting waker k) = MkAwaiting waker (\v -> g (k v))
+
+wakingThen : {x y a : Type} -> (x -> y) -> Waking x a -> Waking y a
+wakingThen g (MkWaking waker v k) = MkWaking waker v (\b -> g (k b))
+
+delayingThen : {x y a : Type} -> (x -> y) -> Delaying x a -> Delaying y a
+delayingThen g (MkDelaying ns waker v x) = MkDelaying ns waker v (g x)
+
+data Host (w : HFunctor) = MkHost (Thread.thread <: w)
+
+data TaskF (w : HFunctor) (m : Type -> Type) x
+  = Hosted (Host w -> x)
+  | Spawn (Co w (Turn Here)) x
+  | Yield x
+  | NewWaker (Some (Making x))
+  | Await (Some (Awaiting x))
+  | Wake (Some (Waking x))
+  | WakeAfter (Some (Delaying x))
+
+taskThen : {w : HFunctor}
+         -> {m n : Type -> Type}
+         -> {x y : Type}
+         -> (x -> y)
+         -> TaskF w m x
+         -> TaskF w n y
+taskThen g (Hosted k) = Hosted (\th -> g (k th))
+taskThen g (Spawn c x) = Spawn c (g x)
+taskThen g (Yield x) = Yield (g x)
+taskThen g (NewWaker s) = NewWaker (someThen (makingThen g) s)
+taskThen g (Await s) = Await (someThen (awaitingThen g) s)
+taskThen g (Wake s) = Wake (someThen (wakingThen g) s)
+taskThen g (WakeAfter s) = WakeAfter (someThen (delayingThen g) s)
+
+-- | Tasks that park and are woken, run in the world `w`.
+task : HFunctor -> HFunctor
+task w = { f = TaskF w, hfmap = \m g p -> taskThen g p, hmap = \m n nt p -> taskThen (\x -> x) p }
+
+-- The queues
+--------------------------------------------------------------------------------
+
+data Woken = Unmoved | Early | Ended (Turn Here)
+
+fuelEach : Int
+fuelEach = 256
+
+turnsEach : Int
+turnsEach = 64
+
+poolOf : Here -> Pool
+poolOf (Apart pool) = pool
+poolOf (Working pool self others) = pool
+
+nanoseconds : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w Int
+nanoseconds = do
+  t <- Thread.elapsed
+  pure (Duration.totalNanoseconds t)
+
+called : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Unit
+called worker = do
+  Thread.lock worker.mutex
+  Thread.set worker.called True
+  Thread.unlock worker.mutex
+  Thread.signal worker.condition
+
+nudged : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+nudged pool = do
+  searching <- Thread.get pool.searching
+  if searching > 0 then pure ()
+  else do
+    sleepers <- Thread.get pool.asleep
+    case sleepers of
+      [] -> pure ()
+      worker :: rest -> do
+        ok <- Thread.cas pool.asleep sleepers rest
+        if ok
+        then do
+          _ <- Thread.fetchAdd pool.searching 1
+          called worker
+        else nudged pool
+
+pushed : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Thread.Atomic (List (Turn Here))
+       -> Turn Here
+       -> Co w Bool
+pushed cell turn = do
+  turns <- Thread.get cell
+  ok <- Thread.cas cell turns (turn :: turns)
+  if ok then pure (List.null turns) else pushed cell turn
+
+lineOf : Here -> Thread.Atomic (List (Turn Here))
+lineOf (Apart pool) = pool.outside
+lineOf (Working pool self others) = self.back
+
+queued : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Turn Here -> Co w Unit
+queued here turn = do
+  first <- pushed (lineOf here) turn
+  if first then nudged (poolOf here) else pure ()
+
+readied : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Turn Here -> Co w Unit
+readied (Apart pool) turn = queued (Apart pool) turn
+readied (Working pool self others) turn = do
+  held <- Thread.get self.slot
+  case held of
+    Nothing -> Thread.set self.slot (Just turn)
+    Just other -> queued (Working pool self others) turn
+
+slotTaken : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Thread.Atomic (Maybe (Turn Here))
+          -> Co w (Maybe (Turn Here))
+slotTaken slot = do
+  held <- Thread.get slot
+  case held of
+    Nothing -> pure Nothing
+    Just turn -> do
+      ok <- Thread.cas slot held Nothing
+      pure (if ok then held else Nothing)
+
+spilled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+spilled (Apart pool) = pure ()
+spilled (Working pool self others) = do
+  held <- slotTaken self.slot
+  case held of
+    Nothing -> pure ()
+    Just turn -> queued (Working pool self others) turn
+
+allTaken : {w : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> Thread.Atomic (List a)
+         -> Co w (List a)
+allTaken cell = do
+  xs <- Thread.get cell
+  case xs of
+    [] -> pure []
+    _ -> do
+      ok <- Thread.cas cell xs []
+      if ok then pure xs else allTaken cell
+
+firstKept : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Pool
+          -> Worker
+          -> List (Turn Here)
+          -> Co w (Maybe (Turn Here))
+firstKept pool self [] = pure Nothing
+firstKept pool self [turn] = pure (Just turn)
+firstKept pool self (turn :: turns) = do
+  Thread.set self.front turns
+  nudged pool
+  pure (Just turn)
+
+lineTaken : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Pool
+          -> Worker
+          -> Co w (Maybe (Turn Here))
+lineTaken pool self = do
+  front <- Thread.get self.front
+  case front of
+    turn :: rest -> do
+      ok <- Thread.cas self.front front rest
+      if ok then pure (Just turn) else lineTaken pool self
+    [] -> do
+      turns <- allTaken self.back
+      firstKept pool self (List.reverse turns)
+
+-- Timers
+--------------------------------------------------------------------------------
+
+woken : {w : HFunctor}
+      -> {a : Type}
+      -> {{th : Thread.thread <: w}}
+      -> Thread.Atomic (State Here a)
+      -> a
+      -> Co w Woken
+woken cell v = do
+  state <- Thread.get cell
+  case state of
+    Fresh -> do
+      ok <- Thread.cas cell state (Given v)
+      if ok then pure Early else woken cell v
+    Parked work -> do
+      ok <- Thread.cas cell state Spent
+      if ok then pure (Ended (MkTurn (\r use -> use a (MkReady work v)))) else woken cell v
+    _ -> pure Unmoved
+
+rang : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Alarm Here -> Co w Unit
+rang here (MkAlarm alarm) =
+  alarm (Co w Unit) (\a o -> case o of
+    MkRinging cell v -> do
+      r <- woken cell v
+      case r of
+        Ended turn -> queued here turn
+        _ -> pure ())
+
+rangAll : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> List (Alarm Here) -> Co w Unit
+rangAll here [] = pure ()
+rangAll here (alarm :: alarms) = do
+  rang here alarm
+  rangAll here alarms
+
+rungAt : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Worker -> Co w Unit
+rungAt here worker = do
+  alarms <- Thread.get worker.alarms
+  case OrdMap.findMin alarms of
+    Nothing -> pure ()
+    Just (at, due) -> do
+      now <- nanoseconds
+      if at > now then pure ()
+      else do
+        ok <- Thread.cas worker.alarms alarms (OrdMap.deleteMin alarms)
+        if ok then rangAll here (List.reverse due) else pure ()
+        rungAt here worker
+
+rungIn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> List Worker -> Co w Unit
+rungIn here [] = pure ()
+rungIn here (worker :: workers) = do
+  rungAt here worker
+  rungIn here workers
+
+unwatchedFrom : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Int -> Co w Bool
+unwatchedFrom pool at = do
+  watch <- Thread.get pool.watch
+  pure (maybe True (\p -> at < snd p) watch)
+
+alarmPut : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> Thread.Atomic (OrdMap.OrdMap Int (List (Alarm Here)))
+         -> Int
+         -> Alarm Here
+         -> Co w Unit
+alarmPut cell at alarm = do
+  alarms <- Thread.get cell
+  ok <- Thread.cas cell alarms (OrdMap.update at [alarm] List.append alarms)
+  if ok then pure () else alarmPut cell at alarm
+
+alarmsOf : Here -> Maybe (Thread.Atomic (OrdMap.OrdMap Int (List (Alarm Here))))
+alarmsOf (Apart pool) =
+  maybe Nothing (\(worker : Worker) -> Just worker.alarms) (List.head pool.workers)
+alarmsOf (Working pool self others) = Just self.alarms
+
+alarmed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Int -> Alarm Here -> Co w Unit
+alarmed here ns alarm = case alarmsOf here of
+  Nothing -> pure ()
+  Just cell -> do
+    now <- nanoseconds
+    alarmPut cell (now + ns) alarm
+    unwatched <- unwatchedFrom (poolOf here) (now + ns)
+    if unwatched then nudged (poolOf here) else pure ()
+
+-- Finding work
+--------------------------------------------------------------------------------
+
+data Seen = Queued | Rings Int | Quiet
+
+data Found = Turned (Turn Here) Int | Stopped
+
+isBare : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Thread.Atomic (List a)
+       -> Co w Bool
+isBare cell = Thread.cas cell [] []
+
+anyQueued : {w : HFunctor} -> {{th : Thread.thread <: w}} -> List Worker -> Co w Bool
+anyQueued [] = pure False
+anyQueued (worker :: workers) = do
+  front <- isBare worker.front
+  back <- isBare worker.back
+  if front && back then anyQueued workers else pure True
+
+current : {w : HFunctor} -> {a : Type} -> {{th : Thread.thread <: w}} -> Thread.Atomic a -> Co w a
+current cell = do
+  v <- Thread.get cell
+  ok <- Thread.cas cell v v
+  if ok then pure v else current cell
+
+sooner : Maybe Int -> Maybe Int -> Maybe Int
+sooner Nothing t = t
+sooner s Nothing = s
+sooner (Just s) (Just t) = Just (min s t)
+
+firstRing : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> List Worker
+          -> Maybe Int
+          -> Co w (Maybe Int)
+firstRing [] first = pure first
+firstRing (worker :: workers) first = do
+  alarms <- current worker.alarms
+  firstRing workers (sooner first (maybe Nothing (\p -> Just (fst p)) (OrdMap.findMin alarms)))
+
+looked : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Seen
+looked pool = do
+  outside <- isBare pool.outside
+  queued <- if outside then anyQueued pool.workers else pure True
+  if queued then pure Queued
+  else do
+    first <- firstRing pool.workers Nothing
+    pure (maybe Quiet Rings first)
+
+wanting : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Seen -> Co w Bool
+wanting pool Queued = pure True
+wanting pool (Rings at) = unwatchedFrom pool at
+wanting pool Quiet = pure False
+
+foundIn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Turn Here -> Co w Found
+foundIn pool turn = do
+  searching <- Thread.fetchAdd pool.searching (0 - 1)
+  if searching > 1 then pure (Turned turn turnsEach)
+  else do
+    seen <- looked pool
+    wanted <- wanting pool seen
+    if wanted then nudged pool else pure ()
+    pure (Turned turn turnsEach)
+
+brought : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+brought here = do
+  turns <- allTaken (poolOf here).outside
+  for turn in List.reverse turns do
+    queued here turn
+
+batch : Int
+batch = 32
+
+partStolen : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> Thread.Atomic (List (Turn Here))
+           -> Co w (List (Turn Here))
+partStolen cell = do
+  turns <- Thread.get cell
+  case turns of
+    [] -> pure []
+    _ -> do
+      let n = (List.length (List.take batch turns) + 1) / 2
+      ok <- Thread.cas cell turns (List.drop n turns)
+      if ok then pure (List.take n turns) else partStolen cell
+
+stolen : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Pool
+       -> Worker
+       -> List Worker
+       -> Co w (Maybe (Turn Here))
+stolen pool self [] = pure Nothing
+stolen pool self (other :: others) = do
+  part <- partStolen other.front
+  case part of
+    _ :: _ -> firstKept pool self part
+    [] -> do
+      turns <- allTaken other.back
+      case turns of
+        _ :: _ -> firstKept pool self (List.reverse turns)
+        [] -> stolen pool self others
+
+slotStolen : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> List Worker
+           -> Co w (Maybe (Turn Here))
+slotStolen [] = pure Nothing
+slotStolen (other :: others) = do
+  held <- slotTaken other.slot
+  case held of
+    Nothing -> slotStolen others
+    Just turn -> pure held
+
+-- Sleeping
+--------------------------------------------------------------------------------
+
+asleepPut : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+asleepPut pool self = do
+  sleepers <- Thread.get pool.asleep
+  ok <- Thread.cas pool.asleep sleepers (self :: sleepers)
+  if ok then pure () else asleepPut pool self
+
+isSelf : Worker -> Worker -> Bool
+isSelf self worker = self.number == worker.number
+
+asleepLeft : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Bool
+asleepLeft pool self = do
+  sleepers <- Thread.get pool.asleep
+  if List.any (isSelf self) sleepers
+  then do
+    ok <- Thread.cas pool.asleep sleepers (List.dropIf (isSelf self) sleepers)
+    if ok then pure True else asleepLeft pool self
+  else pure False
+
+untilCalled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Unit
+untilCalled self = do
+  called <- Thread.get self.called
+  if called then Thread.set self.called False
+  else do
+    Thread.wait self.condition self.mutex
+    untilCalled self
+
+slept : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Unit
+slept self = do
+  Thread.lock self.mutex
+  untilCalled self
+  Thread.unlock self.mutex
+
+leftSleep : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+leftSleep pool self = do
+  left <- asleepLeft pool self
+  if left
+  then do
+    _ <- Thread.fetchAdd pool.searching 1
+    pure ()
+  else slept self
+
+watchLeft : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+watchLeft pool self = do
+  watch <- Thread.get pool.watch
+  if maybe False (\p -> fst p == self.number) watch
+  then do
+    _ <- Thread.cas pool.watch watch Nothing
+    pure ()
+  else pure ()
+
+watchTaken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Bool
+watchTaken pool self at = do
+  watch <- Thread.get pool.watch
+  if maybe True (\p -> at < snd p) watch
+  then do
+    ok <- Thread.cas pool.watch watch (Just (self.number, at))
+    if ok then pure True else watchTaken pool self at
+  else pure False
+
+sleptUntil : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
+sleptUntil pool self at = do
+  now <- nanoseconds
+  Thread.lock self.mutex
+  before <- Thread.get self.called
+  if before || at <= now then pure ()
+  else Thread.waitFor self.condition self.mutex (Duration.nanoseconds (at - now))
+  called <- Thread.get self.called
+  Thread.set self.called False
+  Thread.unlock self.mutex
+  if called then pure () else leftSleep pool self
+
+watched : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
+watched pool self at = do
+  mine <- watchTaken pool self at
+  if mine
+  then do
+    sleptUntil pool self at
+    watchLeft pool self
+  else slept self
+
+allWoken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> List Worker -> Co w Unit
+allWoken [] = pure ()
+allWoken (worker :: workers) = do
+  called worker
+  allWoken workers
+
+sleepersWoken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+sleepersWoken pool = do
+  sleepers <- current pool.asleep
+  ok <- Thread.cas pool.asleep sleepers []
+  if ok then allWoken sleepers else sleepersWoken pool
+
+ended : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
+ended pool = do
+  for worker in pool.workers do
+    Thread.set worker.over True
+  sleepersWoken pool
+
+isStuck : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> List Worker -> Co w Bool
+isStuck pool sleepers =
+  if pool.listens || List.length sleepers < List.length pool.workers then pure False
+  else Thread.cas pool.asleep sleepers sleepers
+
+sleptLast : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+sleptLast pool self = do
+  sleepers <- Thread.get pool.asleep
+  seen <- looked pool
+  case seen of
+    Queued -> leftSleep pool self
+    Rings at -> watched pool self at
+    Quiet -> do
+      stuck <- isStuck pool sleepers
+      if stuck then ended pool else pure ()
+      slept self
+
+idled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+idled pool self = do
+  asleepPut pool self
+  searching <- Thread.fetchAdd pool.searching (0 - 1)
+  over <- Thread.get self.over
+  if over then pure ()
+  else if searching > 1 then slept self
+  else sleptLast pool self
+
+searchersMost : Int
+searchersMost = 2
+
+rounds : Int
+rounds = 4
+
+searched : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> Pool
+         -> Worker
+         -> List Worker
+         -> Int
+         -> Co w Found
+searched pool self others left = do
+  over <- Thread.get self.over
+  if over then pure Stopped
+  else do
+    rungIn (Working pool self others) pool.workers
+    brought (Working pool self others)
+    own <- lineTaken pool self
+    found <- maybe (stolen pool self others) (\turn -> pure own) own
+    case found of
+      Just turn -> foundIn pool turn
+      Nothing ->
+        if left > 0 then searched pool self others (left - 1)
+        else do
+          held <- slotStolen others
+          case held of
+            Just turn -> foundIn pool turn
+            Nothing -> do
+              idled pool self
+              searched pool self others rounds
+
+hasLine : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Bool
+hasLine self = do
+  front <- Thread.get self.front
+  back <- Thread.get self.back
+  pure (not (List.null front && List.null back))
+
+lookedAround : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+lookedAround (Apart pool) = pure ()
+lookedAround (Working pool self others) = do
+  rungAt (Working pool self others) self
+  brought (Working pool self others)
+  line <- hasLine self
+  if line then spilled (Working pool self others) else pure ()
+
+taken : {w : HFunctor}
+      -> {{th : Thread.thread <: w}}
+      -> Pool
+      -> Worker
+      -> List Worker
+      -> Int
+      -> Co w Found
+taken pool self others turns = do
+  own <- lineTaken pool self
+  case own of
+    Just turn -> pure (Turned turn turns)
+    Nothing -> do
+      searching <- Thread.fetchAdd pool.searching 1
+      if searching >= searchersMost then idled pool self else pure ()
+      searched pool self others rounds
+
+performed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Turn Here -> Here -> Co w Unit
+performed (MkTurn turn) here =
+  turn (Co w Unit) (\a o -> case o of
+    MkReady work v -> Thread.perform work (v, here))
+
+looped : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Here
+       -> Pool
+       -> Worker
+       -> List Worker
+       -> Int
+       -> Co w Unit
+looped here pool self others 0 = do
+  lookedAround here
+  looped here pool self others turnsEach
+looped here pool self others turns = do
+  over <- Thread.get self.over
+  held <- slotTaken self.slot
+  if over then pure ()
+  else case held of
+    Just turn -> do
+      performed turn here
+      looped here pool self others (turns - 1)
+    Nothing -> do
+      found <- taken pool self others (turns - 1)
+      case found of
+        Stopped -> pure ()
+        Turned turn left -> do
+          performed turn here
+          looped here pool self others left
+
+-- Going on
+--------------------------------------------------------------------------------
+
+did : {w : HFunctor} -> {a b : Type} -> (hd : Handler w) -> Co w a -> (a -> hd.M b) -> hd.M b
+did hd c f = hd.bind (handle hd c) f
+
+kept : {w : HFunctor}
+     -> {i : Type}
+     -> {{th : Thread.thread <: w}}
+     -> (hd : Handler w)
+     -> (i -> hd.M Unit)
+     -> hd.M (Thread.Work i)
+kept hd f = hd.malg (th (Thread.preparing f))
+
+busy : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
+busy (Apart pool) = pure False
+busy (Working pool self others) = do
+  over <- Thread.get self.over
+  held <- Thread.get self.slot
+  line <- hasLine self
+  pure (over || line || maybe False (\turn -> True) held)
+
+marked : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Bool -> Here -> Bool -> Co w Unit
+marked mine (Apart pool) on = pure ()
+marked mine (Working pool self others) on = if mine then Thread.set self.main on else pure ()
+
+resumed : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> Go hd.M
+        -> Go hd.M
+resumed hd mine go here fuel =
+  if mine then did hd (marked mine here True) (\u -> go here fuel) else go here fuel
+
+turnMade : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Go hd.M
+         -> hd.M (Turn Here)
+turnMade hd go =
+  hd.bind
+    (kept hd (\at -> go (snd at) fuelEach))
+    (\(work : Thread.Work (Unit, Here)) ->
+       hd.ret (MkTurn (\r use -> use Unit (MkReady work MkUnit))))
+
+turnsGiven : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Bool
+           -> Go hd.M
+           -> Go hd.M
+turnsGiven hd mine go here fuel =
+  did
+    hd
+    (busy here)
+    (\others ->
+       if others
+       then did
+           hd
+           (marked mine here False)
+           (\u ->
+              hd.bind
+                (turnMade hd (resumed hd mine go))
+                (\turn -> handle hd (queued here turn)))
+       else go here fuel)
+
+goingOn : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> Go hd.M
+        -> Go hd.M
+goingOn hd mine go here fuel =
+  if fuel > 0 then go here (fuel - 1)
+  else did hd (lookedAround here) (\u -> turnsGiven hd mine go here fuelEach)
+
+yieldedBy : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> Go hd.M
+          -> Go hd.M
+yieldedBy hd mine go here fuel =
+  if fuel > 0 then turnsGiven hd mine go here (fuel - 1)
+  else did hd (lookedAround here) (\u -> turnsGiven hd mine go here fuelEach)
+
+-- The handler
+--------------------------------------------------------------------------------
+
+Tasked : (Type -> Type) -> Type -> Type
+Tasked n a = (a -> Go n) -> Go n
+
+lodged : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Here
+       -> Thread.Atomic (State Here a)
+       -> Thread.Work (a, Here)
+       -> Co w (Maybe a)
+lodged here cell work = do
+  state <- Thread.get cell
+  case state of
+    Given v -> pure (Just v)
+    Fresh -> do
+      ok <-
+        Thread.cas cell state (case here of
+          Apart pool -> Spent
+          _ -> Parked work)
+      if ok then pure Nothing else lodged here cell work
+    _ -> pure Nothing
+
+madeBy : {w : HFunctor}
+       -> {x a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> (x -> Go hd.M)
+       -> Making x a
+       -> Go hd.M
+madeBy hd k (MkMaking g) here fuel =
+  did hd (Thread.newAtomic Fresh) (\cell -> k (g (MkWaker (poolOf here) cell)) here fuel)
+
+awaitedBy : {w : HFunctor}
+          -> {x a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> Awaiting x a
+          -> Go hd.M
+awaitedBy hd mine k (MkAwaiting (MkWaker pool cell) g) here fuel =
+  did hd (Thread.get cell) (\state -> case state of
+    Given v -> goingOn hd mine (k (g v)) here fuel
+    _ ->
+      hd.bind
+        (kept
+           hd
+           (\at -> resumed hd mine (\here fuel -> k (g (fst at)) here fuel) (snd at) fuelEach))
+        (\work ->
+           did hd (lodged here cell work) (\r -> case r of
+             Just v -> goingOn hd mine (k (g v)) here fuel
+             Nothing -> handle hd (marked mine here False))))
+
+wokenBy : {w : HFunctor}
+        -> {x a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> (x -> Go hd.M)
+        -> Waking x a
+        -> Go hd.M
+wokenBy hd mine k (MkWaking (MkWaker pool cell) v g) here fuel =
+  did hd (woken cell v) (\r -> case r of
+    Unmoved -> goingOn hd mine (k (g False)) here fuel
+    Early -> goingOn hd mine (k (g True)) here fuel
+    Ended turn -> did hd (readied here turn) (\u -> goingOn hd mine (k (g True)) here fuel))
+
+delayedBy : {w : HFunctor}
+          -> {x a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> Delaying x a
+          -> Go hd.M
+delayedBy hd mine k (MkDelaying ns (MkWaker pool cell) v x) here fuel =
+  did
+    hd
+    (alarmed here ns (MkAlarm (\r use -> use a (MkRinging cell v))))
+    (\u -> goingOn hd mine (k x) here fuel)
+
+aloneEnded : {w : HFunctor} -> {a : Type} -> Maybe a -> Co w a
+aloneEnded (Just x) = pure x
+aloneEnded Nothing =
+  later
+    (\u -> abandonWith "task: a task parked in a computation another effect's operation holds")
+
+alone : {w : HFunctor}
+      -> {a : Type}
+      -> {{th : Thread.thread <: w}}
+      -> (hd : Handler w)
+      -> Here
+      -> Tasked hd.M a
+      -> hd.M a
+alone hd here m =
+  did
+    hd
+    (Thread.newAtomic (Nothing : Maybe a))
+    (\cell ->
+       hd.bind
+         (m (\x h f -> handle hd (Thread.set cell (Just x))) (Apart (poolOf here)) fuelEach)
+         (\u -> did hd (Thread.get cell) (\r -> handle hd (aloneEnded r))))
+
+taskedFunctor : (Type -> Type) -> RawFunctor
+taskedFunctor n = { f = Tasked n, fmap = \g m k -> m (\x -> k (g x)) }
+
+answerFunctor : {w : HFunctor} -> Handler w -> RawFunctor
+answerFunctor hd = { f = hd.M, fmap = \g m -> hd.bind m (\x -> hd.ret (g x)) }
+
+passed : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> (x -> Go hd.M)
+       -> w.f (Tasked hd.M) x
+       -> Go hd.M
+passed hd k q here fuel =
+  did
+    hd
+    (spilled here)
+    (\u ->
+       hd.bind
+         (hd.malg (w.hmap (taskedFunctor hd.M) (answerFunctor hd) (\m -> alone hd here m) q))
+         (\x -> k x here fuel))
+
+atOnce : {w : HFunctor}
+       -> {x : Type}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> (x -> Go hd.M)
+       -> Thread.SharingF x
+       -> Go hd.M
+atOnce hd k q here fuel = hd.bind (hd.malg (th (Sharing q))) (\x -> k x here fuel)
+
+sharedBy : {w : HFunctor}
+         -> {x : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> (x -> Go hd.M)
+         -> Thread.SharingF x
+         -> Go hd.M
+sharedBy hd k (GetAtomic s) =
+  s (Go hd.M) (\a o -> case o of
+    MkReading cell g -> \here fuel -> did hd (Thread.get cell) (\v -> k (g v) here fuel))
+sharedBy hd k (SetAtomic s) =
+  s (Go hd.M) (\a o -> case o of
+    MkWriting cell v x -> \here fuel -> did hd (Thread.set cell v) (\u -> k x here fuel))
+sharedBy hd k (CasAtomic s) =
+  s (Go hd.M) (\a o -> case o of
+    MkComparing cell seen v g -> \here fuel ->
+        did hd (Thread.cas cell seen v) (\b -> k (g b) here fuel))
+sharedBy hd k (NewAtomic s) =
+  s (Go hd.M) (\a o -> case o of
+    MkMaking v g -> \here fuel -> did hd (Thread.newAtomic v) (\cell -> k (g cell) here fuel))
+sharedBy hd k (FetchAdd cell n g) = \here fuel ->
+    did hd (Thread.fetchAdd cell n) (\was -> k (g was) here fuel)
+sharedBy hd k (Join s) = passed hd k (th (Sharing (Join s)))
+sharedBy hd k (Perform s) = passed hd k (th (Sharing (Perform s)))
+sharedBy hd k (EndCrew crew g) = passed hd k (th (Sharing (EndCrew crew g)))
+sharedBy hd k (Lock mutex x) = passed hd k (th (Sharing (Lock mutex x)))
+sharedBy hd k (Wait condition mutex x) = passed hd k (th (Sharing (Wait condition mutex x)))
+sharedBy hd k (WaitFor condition mutex ns x) =
+  passed hd k (th (Sharing (WaitFor condition mutex ns x)))
+sharedBy hd k q = atOnce hd k q
+
+threadedBy : {w : HFunctor}
+           -> {x : Type}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> (x -> Go hd.M)
+           -> Thread.ThreadF (Tasked hd.M) x
+           -> Go hd.M
+threadedBy hd k (Running q) = passed hd k (th (Running q))
+threadedBy hd k (Sharing q) = sharedBy hd k q
+
+spawnedBy : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> Co w (Turn Here)
+          -> x
+          -> Go hd.M
+spawnedBy hd mine k c x here fuel =
+  did hd c (\turn -> did hd (queued here turn) (\u -> goingOn hd mine (k x) here fuel))
+
+tasking : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Bool
+        -> Handler (task w <+> Thread.thread <+> w)
+tasking hd mine =
+  { M = Tasked hd.M
+  , ret = \x k -> k x
+  , bind = \m f k -> m (\x -> f x k)
+  , malg = \p k -> case p of
+      InL (InL q) -> case q of
+        Hosted g -> k (g (MkHost th))
+        Spawn c x -> spawnedBy hd mine k c x
+        Yield x -> \here fuel -> yieldedBy hd mine (k x) here fuel
+        NewWaker s -> s (Go hd.M) (\a o -> madeBy hd k o)
+        Await s -> s (Go hd.M) (\a o -> awaitedBy hd mine k o)
+        Wake s -> s (Go hd.M) (\a o -> wokenBy hd mine k o)
+        WakeAfter s -> s (Go hd.M) (\a o -> delayedBy hd mine k o)
+      InL (InR q) -> threadedBy hd k q
+      InR q -> passed hd k q
+  }
+
+-- What a task does
+--------------------------------------------------------------------------------
+
+startedBy : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Tasked hd.M Unit
+          -> hd.M (Turn Here)
+startedBy hd m = turnMade hd (\here fuel -> m (\u here fuel -> hd.ret MkUnit) here fuel)
+
+turnOf : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Co (task w <+> Thread.thread <+> w) Unit
+       -> Co w (Turn Here)
+turnOf c = \hd r k -> hd.bind (startedBy hd (handle (tasking hd False) c)) k
+
+-- | A task of its own; it is given nothing back to wait for.
+spawn : {e w : HFunctor}
+      -> {{ts : task w <: e}}
+      -> Co (task w <+> Thread.thread <+> w) Unit
+      -> Co e Unit
+spawn c =
+  op
+    (ts (Hosted (\h -> h))) (\h -> case h of
+      MkHost th -> op (ts (Spawn (turnOf (th := th) c) MkUnit)) val)
+
+-- | The other tasks' turns, then this one's again.
+yield : {e w : HFunctor} -> {{ts : task w <: e}} -> Co e Unit
+yield = op (ts (Yield MkUnit)) val
+
+-- | The task stops, once what `f` does with its waker is done, until the
+-- | waker is woken: what it was woken with.
+park : {e w : HFunctor} -> {a : Type} -> {{ts : task w <: e}} -> (Waker a -> Co e Unit) -> Co e a
+park f = do
+  waker <- op (ts (NewWaker (\r use -> use a (MkMaking (\waker -> waker))))) val
+  f waker
+  op (ts (Await (\r use -> use a (MkAwaiting waker (\v -> v))))) val
+
+-- | The waker's task goes on with `v`: `True`, or `False` where the waker
+-- | was woken before.
+wake : {e w : HFunctor} -> {a : Type} -> {{ts : task w <: e}} -> Waker a -> a -> Co e Bool
+wake waker v = op (ts (Wake (\r use -> use a (MkWaking waker v (\b -> b))))) val
+
+-- | ... once `d` has passed.
+wakeAfter : {e w : HFunctor}
+          -> {a : Type}
+          -> {{ts : task w <: e}}
+          -> Duration.Duration
+          -> Waker a
+          -> a
+          -> Co e Unit
+wakeAfter d waker v =
+  op
+    (ts
+       (WakeAfter
+          (\r use -> use a (MkDelaying (Duration.totalNanoseconds d) waker v (MkUnit : Unit)))))
+    val
+
+-- | ... by a thread of the system that is no task, for a run of
+-- | `listening`.
+wakeOutside : {e : HFunctor}
+            -> {a : Type}
+            -> {{th : Thread.thread <: e}}
+            -> Waker a
+            -> a
+            -> Co e Bool
+wakeOutside (MkWaker pool cell) v = do
+  r <- woken cell v
+  case r of
+    Unmoved -> pure False
+    Early -> pure True
+    Ended turn -> do
+      queued (Apart pool) turn
+      pure True
+
+-- | `d` later; no thread waits for it.
+sleep : {e w : HFunctor} -> {{ts : task w <: e}} -> Duration.Duration -> Co e Unit
+sleep d = park (\waker -> wakeAfter d waker MkUnit)
+
+-- Running them
+--------------------------------------------------------------------------------
+
+data Outcome a = Unanswered | Answered a | Failed String
+
+isMain : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
+isMain (Apart pool) = pure False
+isMain (Working pool self others) = Thread.get self.main
+
+failedFirst : {w : HFunctor}
+            -> {a : Type}
+            -> {{th : Thread.thread <: w}}
+            -> Thread.Atomic (Outcome a)
+            -> String
+            -> Co w Unit
+failedFirst out why = do
+  was <- Thread.get out
+  case was of
+    Failed first -> pure ()
+    _ -> do
+      ok <- Thread.cas out was (Failed why)
+      if ok then pure () else failedFirst out why
+
+wentOn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+wentOn (Apart pool) = pure ()
+wentOn (Working pool self others) = looped (Working pool self others) pool self others turnsEach
+
+searchedFrom : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
+searchedFrom (Apart pool) = pure ()
+searchedFrom (Working pool self others) = do
+  found <- searched pool self others rounds
+  case found of
+    Stopped -> pure ()
+    Turned turn turns -> do
+      performed turn (Working pool self others)
+      wentOn (Working pool self others)
+
+type Works a =
+  { first : Thread.Work (Thread.Atomic (Outcome a), Here)
+  , search : Thread.Work Here
+  , again : Thread.Work Here
+  }
+
+worked : {w : HFunctor}
+       -> {a : Type}
+       -> {{th : Thread.thread <: w}}
+       -> Thread.Atomic (Outcome a)
+       -> Works a
+       -> Here
+       -> Co w Unit
+       -> Co w Unit
+worked out works here work = do
+  r <- Thread.tried work
+  case r of
+    Right u -> pure ()
+    Left why -> do
+      main <- isMain here
+      failedFirst out why
+      if main then ended (poolOf here)
+      else worked out works here (Thread.perform works.again here)
+
+answeredWith : {w : HFunctor}
+             -> {a : Type}
+             -> {{th : Thread.thread <: w}}
+             -> Thread.Atomic (Outcome a)
+             -> Pool
+             -> a
+             -> Co w Unit
+answeredWith out pool v = do
+  _ <- Thread.cas out Unanswered (Answered v)
+  ended pool
+
+workersSpawned : {e w : HFunctor}
+               -> {s a : Type}
+               -> {{sc : Thread.scoped w <: e}}
+               -> {{th : Thread.thread <: w}}
+               -> Thread.Scope s w
+               -> Thread.Atomic (Outcome a)
+               -> Works a
+               -> List Here
+               -> Co e Unit
+workersSpawned s out works [] = pure ()
+workersSpawned s out works (here :: heres) = do
+  _ <- Thread.spawn s (worked out works here (Thread.perform works.search here))
+  workersSpawned s out works heres
+
+workerMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w Worker
+workerMade number = do
+  slot <- Thread.newAtomic (Nothing : Maybe (Turn Here))
+  front <- Thread.newAtomic ([] : List (Turn Here))
+  back <- Thread.newAtomic ([] : List (Turn Here))
+  alarms <- Thread.newAtomic (OrdMap.empty : OrdMap.OrdMap Int (List (Alarm Here)))
+  main <- Thread.newAtomic False
+  mutex <- Thread.newMutex
+  condition <- Thread.newCondition
+  called <- Thread.newAtomic False
+  over <- Thread.newAtomic False
+  pure
+      { number = number
+      , slot = slot
+      , front = front
+      , back = back
+      , alarms = alarms
+      , main = main
+      , mutex = mutex
+      , condition = condition
+      , called = called
+      , over = over
+      }
+
+poolMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Bool -> Co w Pool
+poolMade listens = do
+  n <- Thread.cores
+  workers <- traverse (m := Co w) workerMade (List.range 1 n)
+  outside <- Thread.newAtomic ([] : List (Turn Here))
+  asleep <- Thread.newAtomic ([] : List Worker)
+  searching <- Thread.newAtomic (n - 1)
+  watch <- Thread.newAtomic (Nothing : Maybe (Int, Int))
+  pure
+      { workers = workers
+      , outside = outside
+      , asleep = asleep
+      , searching = searching
+      , watch = watch
+      , listens = listens
+      }
+
+ownCopy : Pool -> Pool
+ownCopy pool =
+  { workers = pool.workers
+  , outside = pool.outside
+  , asleep = pool.asleep
+  , searching = pool.searching
+  , watch = pool.watch
+  , listens = pool.listens
+  }
+
+hereOf : Pool -> Worker -> Here
+hereOf pool self =
+  Working
+    (ownCopy pool)
+    self
+    (List.append
+       (List.keepIf (\(worker : Worker) -> worker.number > self.number) pool.workers)
+       (List.keepIf (\(worker : Worker) -> worker.number < self.number) pool.workers))
+
+emptied : {w : HFunctor} -> {{th : Thread.thread <: w}} -> List Worker -> Co w Unit
+emptied [] = pure ()
+emptied (worker :: workers) = do
+  Thread.set worker.slot Nothing
+  Thread.set worker.front []
+  Thread.set worker.back []
+  Thread.set worker.alarms OrdMap.empty
+  emptied workers
+
+outcome : {w : HFunctor} -> {a : Type} -> Outcome a -> Co w (Maybe a)
+outcome (Answered v) = pure (Just v)
+outcome Unanswered = pure Nothing
+outcome (Failed why) = later (\u -> abandonWith why)
+
+poolRun : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> Bool
+        -> Works a
+        -> Co w (Maybe a)
+poolRun listens works = do
+  pool <- poolMade listens
+  out <- Thread.newAtomic (Unanswered : Outcome a)
+  let heres = List.map (hereOf pool) pool.workers
+  with s := Thread.scope do
+    workersSpawned s out works (List.drop 1 heres)
+    for here in List.take 1 heres do
+      worked out works here (Thread.perform works.first (out, here))
+  Thread.set pool.outside []
+  emptied pool.workers
+  r <- Thread.get out
+  outcome r
+
+mainDone : {w : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Outcome a)
+         -> a
+         -> Go hd.M
+mainDone hd out v here fuel = handle hd (answeredWith out (poolOf here) v)
+
+run : {w : HFunctor}
+    -> {a : Type}
+    -> {{th : Thread.thread <: w}}
+    -> (hd : Handler w)
+    -> Bool
+    -> Tasked hd.M a
+    -> hd.M (Maybe a)
+run hd listens m =
+  hd.bind
+    (kept
+       hd
+       (\at ->
+          hd.bind
+            (resumed hd True (\here fuel -> m (mainDone hd (fst at)) here fuel) (snd at) fuelEach)
+            (\u -> handle hd (wentOn (snd at)))))
+    (\first ->
+       hd.bind
+         (kept hd (\here -> handle hd (searchedFrom here)))
+         (\search ->
+            hd.bind
+              (kept hd (\here -> handle hd (wentOn here)))
+              (\again ->
+                 handle hd (poolRun listens { first = first, search = search, again = again }))))
+
+-- | `c` and the tasks it spawns, run: what `c` came to, or `Nothing` where
+-- | every task is parked for ever.
+scheduled : {w : HFunctor}
+          -> {a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> Co (task w <+> Thread.thread <+> w) a
+          -> Co w (Maybe a)
+scheduled c = \hd r k -> hd.bind (run hd False (handle (tasking hd True) c)) k
+
+scheduledListening : {w : HFunctor}
+                   -> {a : Type}
+                   -> {{th : Thread.thread <: w}}
+                   -> Co (task w <+> Thread.thread <+> w) a
+                   -> Co w (Maybe a)
+scheduledListening c = \hd r k -> hd.bind (run hd True (handle (tasking hd True) c)) k
+
+-- | What `with _ := tasks do ...` opens.
+data Tasks = OpenTasks
+
+-- | The body and its tasks, run ([scheduled]).
+tasks : Tasks
+tasks = OpenTasks
+
+instance instanceBinderTasks : Binder Tasks
+instanceBinderTasks =
+  { Contents = \w s -> Unit
+  , World = \w -> task w <+> Thread.thread <+> w
+  , Result = \r -> Maybe r
+  }
+
+instance instanceHolderTasks : {e : HFunctor}
+                             -> {{th : Thread.thread <: e}}
+                             -> Holder
+                               e
+                               Tasks
+                               (\s -> Unit)
+                               (\w -> task w <+> Thread.thread <+> w)
+                               (\r -> Maybe r)
+instanceHolderTasks =
+  { held = \c written body -> scheduled (bind (body (s := Unit) MkUnit) (\p -> pure (fst p))) }
+
+-- | What `with _ := listening do ...` opens.
+data Listening = OpenListening
+
+-- | ... where more may come from outside: all parked is no end.
+listening : Listening
+listening = OpenListening
+
+instance instanceBinderListening : Binder Listening
+instanceBinderListening =
+  { Contents = \w s -> Unit, World = \w -> task w <+> Thread.thread <+> w, Result = \r -> r }
+
+instance instanceHolderListening : {e : HFunctor}
+                                 -> {{th : Thread.thread <: e}}
+                                 -> Holder
+                                   e
+                                   Listening
+                                   (\s -> Unit)
+                                   (\w -> task w <+> Thread.thread <+> w)
+                                   (\r -> r)
+instanceHolderListening =
+  { held = \c written body -> do
+      r <- scheduledListening (bind (body (s := Unit) MkUnit) (\p -> pure (fst p)))
+      case r of
+        Just v -> pure v
+        Nothing -> later (\u -> abandonWith "task: a run fed from outside, ended by no one")
+  }

@@ -207,8 +207,8 @@ again in the same order.
   million operations (`steps := N`).
 - The clock is not the machine's: it jumps to the next `waitFor` to run
   out when no thread can go on, so nothing waits for real.
-- cml and frp are written on std.thread, so a program of theirs is run
-  the same way.
+- task, cml and frp are written on std.thread, so a program of theirs is
+  run the same way.
 - What two cores see of each other's memory is not simulated.
 
 A test has no threads of its own: an integration test runs such a

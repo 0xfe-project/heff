@@ -4989,6 +4989,72 @@ cmlSaid =
   ^ "the same, listening: 3\n"
   ^ "a thread failed: cml: an ivar written twice\n"
 
+taskSaid : String
+taskSaid =
+  "handed over: 1000\n"
+  ^ "under a state: 1000\n"
+  ^ "summed by 500: 125250\n"
+  ^ "woken before it stopped: 1, again: MkPair (True) (False)\n"
+  ^ "another, while one yields: yes\n"
+  ^ "slept, the last first: 200 100 1\n"
+  ^ "thrown after a park: Left (\"past one\")\n"
+  ^ "a park another effect holds: task: a task parked in a computation another effect's operation holds\n"
+  ^ "another, while two wake each other: Just (MkUnit)\n"
+  ^ "all waiting: Nothing\n"
+  ^ "the first ends before the others: Just (1)\n"
+  ^ "woken from outside: 7\n"
+  ^ "a task failed: Left (\"the task's\")\n"
+  ^ "the first failed: Left (\"the first's\")\n"
+  ^ "a timer, while one yields: Just (MkUnit)\n"
+
+peakOf : {e : HFunctor}
+       -> {{chk : check <: e}}
+       -> {{sys : process <: e}}
+       -> String
+       -> Int
+       -> Co e Int
+peakOf bin n = do
+  r <-
+    run
+      { command = bin
+      , args = [show n]
+      , timeout = 60000
+      }
+  pure (fromMaybe 0 (parseInt (String.trim r.err)))
+
+taskMemory : {e : HFunctor}
+           -> {{chk : check <: e}}
+           -> {{sys : process <: e}}
+           -> Co e Unit
+taskMemory = do
+  root <- given "HEFF_TEST_ROOT"
+  bin <-
+    built "test/node/task.hf" "rounds" ["-Dsysconf=peak_sysconf", root ^ "/test/node/peak.c"] ""
+  few <- peakOf bin 100000
+  many <- peakOf bin 400000
+  assert
+      ("as much memory for four times the rounds: " ^ show few ^ " KB, " ^ show many ^ " KB")
+      (few > 0 && many < few + 1024)
+
+task : {e : HFunctor}
+     -> {{chk : check <: e}}
+     -> {{sys : process <: e}}
+     -> Co e Unit
+task = do
+  subtest "what they do"
+    $ threadedRun
+      "test/node/task.hf"
+      "main"
+      Nil
+      { out = Just taskSaid, err = Just "" }
+  subtest "again and again"
+    $ threadedRun
+      "test/node/task.hf"
+      "repeated"
+      Nil
+      { out = Just "each time\n", err = Just "" }
+  subtest "memory" taskMemory
+
 cml : {e : HFunctor}
     -> {{chk : check <: e}}
     -> {{sys : process <: e}}
@@ -5068,6 +5134,36 @@ lostWakeUp = do
          { out = Just "a seed by which every thread waits\n", err = Just "" }
          r)
 
+lostTasks : {e : HFunctor}
+          -> {{chk : check <: e}}
+          -> {{sys : process <: e}}
+          -> {{disk : filesystem <: e}}
+          -> {{fx : exception FileError <: e}}
+          -> String
+          -> String
+          -> String
+          -> String
+          -> Co e Unit
+lostTasks name right wrong said = do
+  root <- given "HEFF_TEST_ROOT"
+  working <- workingDir
+  let here = show working ^ "/" ^ name
+  _ <- makeDirectory here
+  tasks <- readFile (root ^ "/lib/task.hf")
+  program <- readFile (root ^ "/test/node/task-pinged.hf")
+  assert "the tasks' library has what is put otherwise" (String.contains right tasks)
+  keptIn
+      (here ^ "/lost.hf")
+      (String.replace "\nmodule task\n" "\nmodule lost\n" (String.replace right wrong tasks))
+  keptIn
+      (here ^ "/main.hf")
+      (String.replace
+         "module test.node.task-pinged"
+         "module main"
+         (String.replace "import task as" "import lost as" program))
+  r <- heffIn here ["run", "main.hf"]
+  failingWith (against "main" { out = Just said, err = Just "" } r)
+
 simulated : {e : HFunctor}
           -> {{chk : check <: e}}
           -> {{sys : process <: e}}
@@ -5080,7 +5176,9 @@ simulated = do
       "test/node/simulated.hf"
       "main"
       Nil
-      { out = Just "cml: Nothing\ncml, its meetings: Nothing\nfrp: Nothing\nthreads: Nothing\n"
+      { out =
+          Just
+            "cml: Nothing\ncml, its meetings: Nothing\nfrp: Nothing\nthreads: Nothing\n"
       , err = Just ""
       }
   subtest "endings"
@@ -5089,6 +5187,30 @@ simulated = do
       "endings"
       Nil
       { out = Just endingsSaid, err = Just "" }
+  subtest "tasks, many seeds"
+    $ threadedRun
+      "test/node/simulated.hf"
+      "tasks"
+      Nil
+      { out = Just "tasks: Nothing\n", err = Just "" }
+  subtest "tasks"
+    $ threadedRun
+      "test/node/task-pinged.hf"
+      "main"
+      Nil
+      { out = Just "every seed\nevery seed\n", err = Just "" }
+  subtest "tasks called without the mutex"
+    $ lostTasks
+      "uncalled"
+      "  Thread.lock worker.mutex\n  Thread.set worker.called True\n  Thread.unlock worker.mutex\n"
+      "  Thread.set worker.called True\n"
+      "a seed by which every thread waits\nEndless\n"
+  subtest "tasks queued, not looked for before a sleep"
+    $ lostTasks
+      "unlooked"
+      "    Queued -> leftSleep pool self\n"
+      "    Queued -> slept self\n"
+      "every seed\nEndless\n"
   subtest "cml"
     $ threadedRun
       "test/node/cml-pinged.hf"
@@ -5919,6 +6041,7 @@ backends =
       , integration "a value of constants, static" statics
       , integration "cowns" cowns
       , withinTime 180000 $ integration "threads" threads
+      , withinTime 180000 $ integration "tasks" task
       , withinTime 180000 $ integration "cml" cml
       , integration "cml, one timer after another" cmlTimers
       , withinTime 180000 $ integration "threads, simulated" simulated

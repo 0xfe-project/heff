@@ -180,8 +180,8 @@ its sources, and so `heff test --watch`
 
 `make bench` (`node bench/run.mjs`, `BENCH="--runs 5 pure"` for its
 arguments) times the benchmarks of `bench/`.  `BENCH="--runs 5
-concurrency"` is those of std.thread, cml and frp alone, each on 1, 2,
-4, 8 and all cores.
+concurrency"` is those of std.thread, task, cml and frp alone, each on
+1, 2, 4, 8 and all cores.
 
 ## Formatting
 

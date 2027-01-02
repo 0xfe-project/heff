@@ -20,6 +20,7 @@ std.thread, the threads of the system. Which to reach for:
 | random values for property tests                                    | generator                                                               |
 | an effect whose operations another program does                     | remote                                                                  |
 | threads that hand values to each other, and wait for one of several | cml: `CML.spawn`, `CML.send`, `CML.select [...]`                        |
+| many light threads, and a way of waiting of your own                | task: `Task.spawn`, `Task.park`, `Task.wake`                            |
 | threads of the system, to write a scheduler on                      | std.thread                                                              |
 | values that change with time, shown as they do (a page)             | frp: `FRP.foldp`, `FRP.map`, `FRP.run draw made`                        |
 | a handler of its own for "these two in parallel"                    | parallel                                                                |
@@ -133,6 +134,66 @@ main = do
 `select` waits for the first of several events; a choice may be put in
 another, or wait to send as well as to receive. The `with` comes to
 `Nothing` where every thread waits for another.
+
+## Tasks
+
+A task is a thread of the library's, cheap enough for hundreds of
+thousands. It waits in one way: `Task.park` stops it and gives out a
+waker, and it goes on once anyone calls `Task.wake` on that. What a
+program waits for is written on the two, as this promise is:
+
+```haskell
+import co
+import std.io
+import std.thread as Thread
+import task as Task
+
+data Promise = Unkept (List (Task.Waker Int)) | Kept Int
+
+keep : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> {{th : Thread.thread <: e}} -> Thread.Atomic Promise -> Int -> Co e Unit
+keep promise v = do
+  was <- Thread.get promise
+  ok <- Thread.cas promise was (Kept v)
+  case was of
+    Unkept wakers ->
+      if ok
+      then do
+        for waker in wakers do
+          _ <- Task.wake waker v
+          pure ()
+      else keep promise v
+    Kept first -> pure ()
+
+waited : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> {{th : Thread.thread <: e}} -> Thread.Atomic Promise -> Task.Waker Int -> Co e Unit
+waited promise waker = do
+  was <- Thread.get promise
+  case was of
+    Kept v -> do
+      _ <- Task.wake waker v
+      pure ()
+    Unkept wakers -> do
+      ok <- Thread.cas promise was (Unkept (waker :: wakers))
+      if ok then pure () else waited promise waker
+
+main : Co (Thread.thread <+> stdio) Unit
+main = do
+  promise <- Thread.newAtomic (Unkept [])
+  r <-
+    with _ := Task.tasks do
+      Task.spawn (keep promise 42)
+      Task.park (waited promise)
+  print (debug r)
+```
+
+A waker works once: the second `wake` does nothing and says `False`. So a
+time limit is a second call on the same waker,
+`Task.wakeAfter (Duration.seconds 1) waker v`. A wake that comes before
+the task has stopped is not lost.
+
+The `with` ends when its body does, whatever the other tasks still have
+to do, and comes to `Nothing` where every task is parked. A task that
+computes for long without one of these operations keeps its core; let the
+others in with `Task.yield`.
 
 ## Signals
 
