@@ -10,7 +10,7 @@ edit("compile/lower.hf",
  ("import heff.compile.simplify as Simplify\n","import heff.compile.simplify as Simplify\nimport heff.compile.choosing as Choosing\n"),
  ("  , works : OrdMap.OrdMap String Components.Kept\n  }\n\n-- | the cache keeping nothing","  , works : OrdMap.OrdMap String Components.Kept\n  , proved : Bool\n  }\n\n-- | the cache keeping nothing"),
  ("works = OrdMap.empty }","works = OrdMap.empty, proved = False }"),
- ("  let items = List.map (\\(p : Piece) -> p.item) ps in\n","  if ks.proved then\n    let (items, n2) = Choosing.provedItems entryKey n (List.map (\\(p : Piece) -> p.item) ps) in\n    let sg = Simplify.safeItems items in\n    let si : Simplify.Simplified = Simplify.simplifyItems n2 sg OrdMap.empty OrdMap.empty items in\n    { simplified = si, errors = errors, groups = [], copies = [] }\n  else\n  let items = List.map (\\(p : Piece) -> p.item) ps in\n"))
+ ("  let items = List.map (\\(p : Piece) -> p.item) ps in\n","  if ks.proved then\n    let (items, n2) = Choosing.provedItems entryKey n (List.map (\\(p : Piece) -> p.item) ps) in\n    let sg = Simplify.safeItems items in\n    let si : Simplify.Simplified = Simplify.simplifyItems n2 sg (unitVers vers ps) ks.copies items in\n    { simplified = si, errors = errors, groups = [], copies = [] }\n  else\n  let items = List.map (\\(p : Piece) -> p.item) ps in\n"))
 s=T+"/src/heff/compile/simplify.hf"; t=open(s).read()
 t=t.replace("setOff o = \\s -> (MkUnit, { s | sp.off = o })","setOff o = \\s -> (MkUnit, { s | sp.off = o || s.sp.off })")
 t=t.rstrip()+'''

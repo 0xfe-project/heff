@@ -363,17 +363,26 @@ headGlobal (EGlobal g) = Just g
 headGlobal (EApp f _) = headGlobal f
 headGlobal _ = Nothing
 
-handled : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
-handled builders (EApp f args) =
-  (not (headGlobal f == Nothing) && List.any given args) || rest builders (EApp f args)
+type Giving = { builders : OrdMap.OrdMap String Unit, runners : OrdMap.OrdMap String Unit }
+
+handled : Giving -> IR.Expr -> Bool
+handled gives (EApp f args) =
+  maybe False (\g -> OrdMap.member g gives.runners || List.any given args) (headGlobal f)
+  || within gives (EApp f args)
   where
   given : IR.Expr -> Bool
   given a = case headGlobal a of
-    Just g -> OrdMap.member g builders
+    Just g -> OrdMap.member g gives.builders
     Nothing -> handlerBody a
-  rest : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
-  rest builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
-handled builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
+  within : Giving -> IR.Expr -> Bool
+  within gives e = not (IR.allParts (\_ p -> not (handled gives p)) e)
+handled gives e = not (IR.allParts (\_ p -> not (handled gives p)) e)
+
+givesThrough : Giving -> IR.Def -> Giving
+givesThrough gives d =
+  if isSmall d.body && handled gives d.body
+  then { gives | runners = OrdMap.insert d.key MkUnit gives.runners }
+  else gives
 
 type Reached = { seen : OrdMap.OrdMap String Unit, order : List IR.Def }
 
@@ -496,6 +505,9 @@ provedRegion defs all s1 roots region =
   , s3
   )
 
+ticketMaker : String
+ticketMaker = "pinned"
+
 provedItems : String -> Int -> List Simplify.Item -> (List Simplify.Item, Int)
 provedItems entry s items =
   let (defs, s1) = realised items s in
@@ -505,7 +517,15 @@ provedItems entry s items =
          (\(d : IR.Def) -> if handlerBody d.body then Just (d.key, MkUnit) else Nothing)
          defs)
   in
-  let roots = List.keepIf (\(d : IR.Def) -> handled builders d.body) defs in
+  let gives = List.foldl givesThrough { builders = builders, runners = OrdMap.empty } defs in
+  let roots =
+    List.keepIf
+      (\(d : IR.Def) ->
+         not (d.key == entry)
+         && not (OrdMap.member d.key gives.runners)
+         && handled gives d.body)
+      defs
+  in
   if List.null roots then (items, s)
   else let all : OrdMap.OrdMap String IR.Def =
          OrdMap.fromList (List.map (\(d : IR.Def) -> (d.key, d)) defs)
@@ -513,10 +533,11 @@ provedItems entry s items =
        let concerned : OrdMap.OrdMap String IR.Def =
          List.foldl
            (\m (d : IR.Def) ->
-              if continued d.body
-                 || isSmall d.body
-                 || recordBody d.body
-                 || List.any (\g -> OrdMap.member g m) (IR.globalsIn d.body)
+              if not (List.elem ticketMaker (IR.globalsIn d.body))
+                 && (continued d.body
+                     || isSmall d.body
+                     || recordBody d.body
+                     || List.any (\g -> OrdMap.member g m) (IR.globalsIn d.body))
               then OrdMap.insert d.key d m
               else m)
            OrdMap.empty
