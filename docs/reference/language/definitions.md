@@ -72,7 +72,7 @@ it).
 
 ## Marks
 
-A mark, `@name` on a line of its own right above a signature, asks
+A mark, `@name` on a line of its own right above a signature, says
 something of the definition that its type does not say. It is no part of
 the type, and `name` is no keyword.
 
@@ -105,10 +105,16 @@ whether or not `main` reaches the function.
 
 `heff explain --in-place FILE` says it of every function, marked or not.
 
+`@covering`: an effect that covers an outer one of its own in the same
+world (see
+[effects that cover an outer one](e4150f7b-35dd-4979-8a4d-431c99dd4174#effects-that-cover-an-outer-one)).
+On what does not give an `HFunctor` it is E0362.
+
 | Code  | Meaning                                                 |
 | ----- | ------------------------------------------------------- |
 | E0159 | a mark that is unknown, repeated, or not of a signature |
 | E0361 | a definition marked `@inplace` does not run in place    |
+| E0362 | `@covering` on a definition that is no effect           |
 
 ## Keywords
 

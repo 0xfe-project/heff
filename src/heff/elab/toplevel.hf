@@ -1376,6 +1376,7 @@ entryFor g k prim tyStx bodyStx =
   , tySyntax = tyStx
   , value = if prim then Top.primValueOf g k tyStx else Top.valueOf g k tyStx bodyStx
   , type_ = Top.typeOf g tyStx
+  , covering = False
   }
 
 errEntry : Globals.Globals -> String -> Syntax.Ty -> Globals.Entry
@@ -1384,6 +1385,7 @@ errEntry g k tyStx =
   , tySyntax = tyStx
   , value = Value.errorHole (Top.typeOf g tyStx)
   , type_ = Top.typeOf g tyStx
+  , covering = False
   }
 
 checkStuck : Globals.Globals -> Params.Span -> List Postponed -> Elab Unit
@@ -1582,6 +1584,36 @@ instanceType : Maybe Params.Span -> Memoed.Ty -> Elab Unit
 instanceType (Just sp) ty = searchedInstance sp Nil 0 (SurfacePrint.unIsTy ty.stx)
 instanceType Nothing ty = pure MkUnit
 
+markedCovering : Presyntax.Declaration -> Maybe Params.Span
+markedCovering (At (DeclEquations _ sp (AsDefinition marks) _ _) _) =
+  if List.any Presyntax.isCoversOuter marks then Just sp else Nothing
+markedCovering _ = Nothing
+
+isCovering : Presyntax.Declaration -> Bool
+isCovering n = case markedCovering n of
+  Just _ -> True
+  Nothing -> False
+
+coveringAs : Bool -> Globals.Entry -> Globals.Entry
+coveringAs covering entry = { entry | covering = covering }
+
+givesEffect : Globals.Globals -> Syntax.Ty -> Bool
+givesEffect g (SFunction _ _ (MkAbs _ t) _ _) = givesEffect g (SurfacePrint.unIsTy t)
+givesEffect g (SFunction _ _ (AbsConst t) _ _) = givesEffect g (SurfacePrint.unIsTy t)
+givesEffect g (SDecode (SGlobal k)) = k == "co.HFunctor"
+givesEffect g _ = False
+
+marksEffect : Globals.Globals -> Maybe Params.Span -> Memoed.Ty -> Elab Unit
+marksEffect g Nothing a = pure MkUnit
+marksEffect g (Just sp) a = do
+  mc <- gets (\c -> c.metas)
+  if givesEffect g (Unify.zonkTy mc a.stx) then pure MkUnit
+  else failWith
+      (a := Unit)
+      sp
+      62
+      "`@covering` goes on an effect, a definition that gives an `HFunctor`"
+
 elabBody : (String -> String)
          -> Globals.Globals
          -> Presyntax.Declaration
@@ -1606,6 +1638,7 @@ elabBody key g n d a = do
                   (\u -> Memoed.typeValueOf a)
                   Nothing
             , type_ = Memoed.typeValueOf a
+            , covering = False
             }
             g)
          (keyOf key d)
@@ -1613,7 +1646,8 @@ elabBody key g n d a = do
   modify (setSelfKey Nothing)
   primKnown (Params.spanOf n) d
   mc <- gets (\c -> c.metas)
-  elabOut key g d (declaresInstance n) (Unify.zonkTy mc a.stx) mc body
+  r <- elabOut key g d (declaresInstance n) (Unify.zonkTy mc a.stx) mc body
+  pure { r | entry = coveringAs (isCovering n) r.entry }
 
 typeFormer : Syntax.Ty -> Bool
 typeFormer (SU _) = True
@@ -1671,6 +1705,7 @@ elabDecl key g n = do
   a <- Rules.runTyp d.ty (emptyElabEnv Rules.evidenceSearch g)
   recoveredCheck
   instanceType (instanceTypeAt n) a
+  marksEffect g (markedCovering n) a
   elabBody key g n d a
 
 watchSyn : Presyntax.Checkable -> Elab Rules.Syn
@@ -2021,6 +2056,7 @@ openEntry g k ty =
   , tySyntax = ty
   , value = Value.reflect (HGlobal k) (\u -> SpId) (\u -> Top.typeOf g ty) Nothing
   , type_ = Top.typeOf g ty
+  , covering = False
   }
 
 ownedAs : String -> String -> Globals.Globals -> Globals.Globals
@@ -2028,18 +2064,20 @@ ownedAs x k g = if k == x then g else Globals.addOwn x k g
 
 openedAs : String
          -> String
+         -> Bool
          -> Globals.Globals
          -> Either Diag Syntax.Ty
          -> Globals.Globals
-openedAs x k g (Right ty) = ownedAs x k (Globals.addEntry k (openEntry g k ty) g)
-openedAs x k g (Left _) = ownedAs x k (Globals.addBroken k g)
+openedAs x k covering g (Right ty) =
+  ownedAs x k (Globals.addEntry k (coveringAs covering (openEntry g k ty)) g)
+openedAs x k covering g (Left _) = ownedAs x k (Globals.addBroken k g)
 
 knotOpen : (String -> String)
          -> Globals.Globals
          -> Presyntax.Declaration
          -> Globals.Globals
 knotOpen kf g n = case Presyntax.declName n of
-  Just x -> openedAs x (kf x) g (fst (Meta.runE (elabType g n) emptySt))
+  Just x -> openedAs x (kf x) (isCovering n) g (fst (Meta.runE (elabType g n) emptySt))
   Nothing -> g
 
 knotPart : (Either Diag Elaborated, ElabSt) -> List Top.Knotted
@@ -2145,6 +2183,7 @@ type ThawedDef =
   { name : String
   , key : String
   , isInstance : Bool
+  , covering : Bool
   , span : Params.Span
   , prim : Bool
   , ty : Lazy Syntax.Ty
@@ -2155,16 +2194,18 @@ type ThawedDef =
 mkThawedDef : String
             -> String
             -> Bool
+            -> Bool
             -> Params.Span
             -> Bool
             -> Lazy Syntax.Ty
             -> Lazy Syntax.Tm
             -> List String
             -> ThawedDef
-mkThawedDef name key isInstance span prim ty body knot =
+mkThawedDef name key isInstance covering span prim ty body knot =
   { name = name
   , key = key
   , isInstance = isInstance
+  , covering = covering
   , span = span
   , prim = prim
   , ty = ty
@@ -2202,7 +2243,7 @@ thawEntry acc d e =
     (Globals.addOwn d.name d.key (Globals.addLazyEntry d.key e acc.globals))
 
 thawedEntry : Globals.Globals -> ThawedDef -> Globals.Entry
-thawedEntry g d = entryFor g d.key d.prim (force d.ty) (force d.body)
+thawedEntry g d = coveringAs d.covering (entryFor g d.key d.prim (force d.ty) (force d.body))
 
 -- | a definition's entry is made where it is first asked for: a module
 -- | thawed is read and evaluated only as far as it is used
@@ -2227,6 +2268,7 @@ knotEntry g d v =
   , tySyntax = force d.ty
   , value = v
   , type_ = Top.typeOf g (force d.ty)
+  , covering = d.covering
   }
 
 tiedEntry : Globals.Globals
