@@ -197,11 +197,11 @@ build = do
   command "run" { needs = [server, desktop] } (exec ".heff/bin/server" [])
 ```
 
-| Part      | What it is                                                              | When it runs                                                   |
-| --------- | ----------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `step`    | commands that make files                                                | when something it is made from has changed                     |
-| `program` | `app/NAME/main.hf`, with the fields of `Build`, each with a default     | each `heff build`, which builds again only what changed        |
-| `command` | a computation: to start, test or deploy what is built                   | each time it is named, `heff build run`; never by `heff build` |
+| Part      | What it is                                                          | When it runs                                                   |
+| --------- | ------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `step`    | commands that make files                                            | when something it is made from has changed                     |
+| `program` | `app/NAME/main.hf`, with the fields of `Build`, each with a default | each `heff build`, which builds again only what changed        |
+| `command` | a computation: to start, test or deploy what is built               | each time it is named, `heff build run`; never by `heff build` |
 
 A program is either here or has its own `app/NAME/build.hf`, not both;
 those that have one are built beside what is described here.
@@ -209,8 +209,8 @@ those that have one are built beside what is described here.
 ### A module a step writes
 
 A step may write a module of the project, which then need not be kept in
-git. Here [cute](https://github.com/0xfe-project/cute) extracts it from a
-function proved correct:
+git. Here [cute](https://github.com/0xfe-project/cute) extracts it from
+a function proved correct:
 
 ```haskell
 build : Co builder Unit
@@ -228,8 +228,9 @@ build = do
 `heff build` makes every step that needs no program before it checks the
 modules, and `heff test`, `heff bench` and `heff run`, started at the
 project's root, make the same steps first. What the steps say then goes
-to the error stream. `heff check` and editors run no step: they read the
-module as it was last written.
+to the error stream. A step that itself runs `heff run`, `heff test` or
+`heff bench` in the project makes none of them again. `heff check` and
+editors run no step: they read the module as it was last written.
 
 ### When a step runs again
 
@@ -244,15 +245,15 @@ went well:
 - where the project is, since what a tool writes often holds its path;
 - that its outputs are there.
 
-What heff cannot see is yours to say. A file read but not in `inputs`
-is not noticed when it changes. Nor is a new version of a tool found on
-the `PATH`: name the tool's file as an input if that matters.
+What heff cannot see is yours to say. A file read but not in `inputs` is
+not noticed when it changes. Nor is a new version of a tool found on the
+`PATH`: name the tool's file as an input if that matters.
 
 ### Describing and running
 
-`build` runs first, only to describe, and the steps after it. So no
-step can depend on what another printed, and `build` can read nothing of
-the world but the project's directory, the platform and environment
+`build` runs first, only to describe, and the steps after it. So no step
+can depend on what another printed, and `build` can read nothing of the
+world but the project's directory, the platform and environment
 variables (`projectDirectory`, `hostPlatform`, `variable`). What it
 described is kept until its source, a module it imports, a variable it
 asked for or heff itself changes.
@@ -265,5 +266,6 @@ The modules of `src/` are checked once the steps that programs need are
 done, so a step can make a module.
 
 A required package's `build.hf` is never run, nor read: requiring a
-package runs none of its code while building. `heff install DIR` does run
-the one at DIR's root, as it runs the build of any project it is given.
+package runs none of its code while building. `heff install DIR` does
+run the one at DIR's root, as it runs the build of any project it is
+given.
