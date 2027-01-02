@@ -16,10 +16,12 @@
 - An effect marked `@covering` covers an outer one of its own: `state`, `exception`, `yielding` and `stdio` are, so a `Port.output` within another needs no evidence written. Any other effect is in a world once, and `boc <+> e` where `e` has `boc` too is now E0356 (#226, #222).
 - `heff test`, `heff bench` and `heff run` first make the steps of the project's `build.hf`, so that a module a step writes, such as one extracted by cute, need not be committed and is never an old one (#228).
 - `heff install github.com/0xfe-project/cute@0.6.1` installs a version of a program beside its others, run as `cute@0.6.1` or `cute@0.6` (#240).
+- A function given only some of its arguments no longer runs early where it hands them all on to another: a `panic`, an abandon or an endless loop came before its time (#241).
 
 ### Library
 
 - std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
+- std.thread.simulated: what is written on std.thread run in one thread, in an order drawn from a seed, so that an order that breaks it is found and found again: `Simulated.firstFailing 1000 holds c` (#231).
 - cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
 - frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
 - std.port: `with _ := Port.input (File.open path) do ...` runs a body whose `readStdin` reads the file; `Port.both from to` redirects its output too (#223).

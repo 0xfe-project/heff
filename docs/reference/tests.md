@@ -161,6 +161,59 @@ start, doing only the subtests on the way. So a test must do the same
 each time up to its subtests, and name them the same way, each name
 once, with no `/`.
 
+## Concurrent code
+
+A mistake in the order of threads shows once in many runs, and not when
+looked for. std.thread.simulated runs what is written on std.thread in
+one thread, and draws which goes on after each operation from a seed:
+
+```haskell
+import co
+import std.io
+import std.thread as Thread
+import std.thread.simulated as Simulated
+
+adding : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Int -> Co e Unit
+adding counter = do
+  n <- Thread.get counter
+  Thread.set counter (n + 1)
+
+addedTwice : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+addedTwice = do
+  counter <- Thread.newAtomic 0
+  with s := Thread.scope do
+    _ <- Thread.spawn s (adding counter)
+    _ <- Thread.spawn s (adding counter)
+    pure ()
+  Thread.get counter
+
+isTwo : Simulated.Ending Int -> Bool
+isTwo (Finished n) = n == 2
+isTwo _ = False
+
+main : Co (Thread.thread <+> stdio) Unit
+main = do
+  found <- Simulated.firstFailing 1000 isTwo addedTwice
+  print (debug found)
+```
+
+`firstFailing N holds c` runs `c` from the seeds 1 to `N`, and comes to
+the first seed whose ending does not hold, with that ending; here, one
+where an addition is lost, `Finished (1)`. `Simulated.run SEED c` runs it
+again in the same order.
+
+- Threads that all wait for one another end the run: `Stuck`, with what
+  each waits for. One that goes on for ever ends as `Endless`, after a
+  million operations (`steps := N`).
+- The clock is not the machine's: it jumps to the next `waitFor` to run
+  out when no thread can go on, so nothing waits for real.
+- cml and frp are written on std.thread, so a program of theirs is run
+  the same way.
+- What two cores see of each other's memory is not simulated.
+
+A test has no threads of its own: an integration test runs such a
+program, and checks what it prints.
+
 ## Only what a change affects
 
 A test that passed is not run again until what it goes by changes. Its

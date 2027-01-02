@@ -1,0 +1,106 @@
+-- Threads waiting on sockets: `n` connections to a listener of the
+-- program's own, a thread of the system's at each end, and a byte sent
+-- and echoed `rounds` times on every one.  `main N ROUNDS`.
+
+module bench.concurrency_sockets
+
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import resource
+import std.io
+import std.net as Net
+import std.process
+import std.thread as Thread
+
+lengthRead : Either Net.NetError Bytes -> Int
+lengthRead (Left err) = 0
+lengthRead (Right b) = Bytes.length b
+
+echoed : {e : HFunctor} -> {s : Type} -> {{nt : Net.net <: e}} -> With s Net.TcpStream -> Co e Unit
+echoed c = do
+  r <- Net.read c 1
+  if lengthRead r == 0 then pure ()
+  else do
+    _ <- Net.write c b["x"]
+    echoed c
+
+asked : {e : HFunctor}
+      -> {s : Type}
+      -> {{nt : Net.net <: e}}
+      -> With s Net.TcpStream
+      -> Int
+      -> Int
+      -> Co e Int
+asked c 0 heard = pure heard
+asked c n heard = do
+  _ <- Net.write c b["x"]
+  r <- Net.read c 1
+  asked c (n - 1) (heard + lengthRead r)
+
+client : {e : HFunctor}
+       -> {{th : Thread.thread <: e}}
+       -> {{nt : Net.net <: e}}
+       -> {{cu : Custodian.custodian <: e}}
+       -> Thread.Atomic Int
+       -> Net.Address
+       -> Int
+       -> Co e Unit
+client total address rounds = do
+  heard <- Either.run Net.NetError do
+    with Net.withConnection address as c do
+      asked c rounds 0
+  _ <- Thread.fetchAdd total (Either.fold (\err -> 0) (\n -> n) heard)
+  pure ()
+
+server : {e : HFunctor}
+       -> {s : Type}
+       -> {{nt : Net.net <: e}}
+       -> With s Net.TcpListener
+       -> Co e Unit
+server l = do
+  r <- Net.accepted l
+  case r of
+    Left err -> pure ()
+    Right c -> do
+      echoed c
+      _ <- Net.close c
+      pure ()
+
+talked : {w : HFunctor}
+       -> {s : Type}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> {{cu : Custodian.custodian <: w}}
+       -> With s Net.TcpListener
+       -> Net.Address
+       -> Int
+       -> Int
+       -> Co w Int
+talked l address n rounds = do
+  total <- Thread.newAtomic 0
+  with threads := Thread.scope do
+    for i in List.range 1 n do
+      _ <- Thread.spawn threads (server l)
+      _ <- Thread.spawn threads (client total address rounds)
+      pure ()
+  Thread.get total
+
+sized : List Int -> (Int, Int)
+sized [n, rounds] = (n, rounds)
+sized _ = (200, 100)
+
+main : Co (Thread.thread <+> Net.net <+> Custodian.custodian <+> stdio <+> process) Unit
+main = do
+  given <- args
+  let (n, rounds) = sized (List.mapMaybe parseInt given)
+  r <-
+    Net.withListener { host = "127.0.0.1", port = 0 } n (\l -> do
+      at <- Net.local l
+      case at of
+        Left err -> pure 0
+        Right address -> talked l address n rounds)
+  let heard = Either.fold (\err -> 0) (\k -> k) r
+  print (show heard)
+  if heard == n * rounds then pure () else exit 1

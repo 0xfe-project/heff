@@ -1,0 +1,116 @@
+-- A value handed over and answered, `n` times: between two of cml's
+-- threads (`send`), the answer waited for by a `select` of it and a
+-- channel nobody sends on (`select`), or between two of the system's
+-- threads by a mutex and a condition (`locks`).  `main WAY N`.
+
+module bench.concurrency_handoff
+
+import cml as CML
+import co
+import std.io
+import std.process
+import std.thread as Thread
+
+answerer : {e w : HFunctor}
+         -> {{cm : CML.cml w <: e}}
+         -> CML.Chan Int
+         -> CML.Chan Int
+         -> Co e Unit
+answerer asks answers = do
+  x <- CML.recv asks
+  CML.send answers (x + 1)
+  answerer asks answers
+
+sentRounds : {e w : HFunctor}
+           -> {{cm : CML.cml w <: e}}
+           -> CML.Chan Int
+           -> CML.Chan Int
+           -> Int
+           -> Int
+           -> Co e Int
+sentRounds asks answers 0 x = pure x
+sentRounds asks answers n x = do
+  CML.send asks x
+  y <- CML.recv answers
+  sentRounds asks answers (n - 1) y
+
+selectedRounds : {e w : HFunctor}
+               -> {{cm : CML.cml w <: e}}
+               -> CML.Chan Int
+               -> CML.Chan Int
+               -> CML.Event e Int
+               -> Int
+               -> Int
+               -> Co e Int
+selectedRounds asks answers other 0 x = pure x
+selectedRounds asks answers other n x = do
+  CML.send asks x
+  y <- CML.select [CML.recvEvent answers, other]
+  selectedRounds asks answers other (n - 1) y
+
+sent : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+sent n = do
+  with _ := CML.threads do
+    asks <- CML.newChan
+    answers <- CML.newChan
+    CML.spawn (answerer asks answers)
+    sentRounds asks answers n 0
+
+selected : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+selected n = do
+  with _ := CML.threads do
+    asks <- CML.newChan
+    answers <- CML.newChan
+    stopped <- CML.newChan
+    CML.spawn (answerer asks answers)
+    selectedRounds asks answers (CML.recvEvent stopped) n 0
+
+type Table = { mutex : Thread.Mutex, turned : Thread.Condition, value : Thread.Atomic Int }
+
+untilParity : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Table -> Int -> Co e Int
+untilParity table parity = do
+  x <- Thread.get table.value
+  if x % 2 == parity then pure x
+  else do
+    Thread.wait table.turned table.mutex
+    untilParity table parity
+
+turns : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Table -> Int -> Int -> Co e Unit
+turns table parity 0 = pure ()
+turns table parity n = do
+  Thread.lock table.mutex
+  x <- untilParity table parity
+  Thread.set table.value (x + 1)
+  Thread.signal table.turned
+  Thread.unlock table.mutex
+  turns table parity (n - 1)
+
+byLocks : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+byLocks n = do
+  mutex <- Thread.newMutex
+  turned <- Thread.newCondition
+  value <- Thread.newAtomic 0
+  let table : Table = { mutex = mutex, turned = turned, value = value }
+  with s := Thread.scope do
+    _ <- Thread.spawn s (turns table 0 n)
+    _ <- Thread.spawn s (turns table 1 n)
+    pure ()
+  x <- Thread.get value
+  pure (Just (x / 2))
+
+handed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> String -> Maybe Int -> Co w (Maybe Int)
+handed "select" n = selected (maybe 250000 (\k -> k) n)
+handed "locks" n = byLocks (maybe 50000 (\k -> k) n)
+handed _ n = sent (maybe 400000 (\k -> k) n)
+
+asked : List String -> (String, Maybe Int)
+asked [way, n] = (way, parseInt n)
+asked [way] = (way, Nothing)
+asked _ = ("send", Nothing)
+
+main : Co (Thread.thread <+> stdio <+> process) Unit
+main = do
+  given <- args
+  let (way, n) = asked given
+  r <- handed way n
+  print (debug r)

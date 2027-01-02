@@ -271,5 +271,7 @@ main = do
   cells they share, mutexes and conditions, with no scheduler. It is
   for writing a concurrency library of another kind than boc's; a
   program that only wants things done at once is better served by boc.
+  A library written on it is tested with std.thread.simulated: see
+  [[4cb67160-65f2-4bc9-bbd4-9c3f74f6c93b#concurrent-code]].
 - std.reactor: a thread's own waits, started in a group and asked for as
   they finish. boc waits through it; a program rarely needs it.
