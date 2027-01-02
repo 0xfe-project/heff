@@ -678,6 +678,6 @@ The server ends the event stream, and the curl listening to it ends too.
 
 The server has more to it than this chapter uses: time limits for slow
 clients, how much a stream may have waiting to be written, and WebSocket
-(`Upgraded`), each in [[2ad507b6-503b-54b3-a370-0183abd8824c]]. For many
+(`Upgraded`), each in [[23b846fe-1011-5cf8-bada-1f9575e9d588]]. For many
 streams at once, [[7260b86e-558b-5029-8b8a-c31276325e78]] sends to them
 from shards of their own, in parallel.

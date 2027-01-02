@@ -105,7 +105,7 @@ examples. What the module claim does not list has no entry.
 - A module that does not check has no page; its errors are said, and
   `heff doc` fails.
 
-The site's [API pages](https://dannypsnl.github.io/heff/api/) are
+The site's [API pages](https://0xfe-project.github.io/heff/docs/api/) are
 `heff doc lib --out docs/api` (`make api`), made each time the site is
 published.
 

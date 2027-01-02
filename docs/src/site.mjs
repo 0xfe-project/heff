@@ -5,6 +5,6 @@
 // them it is main's at the root, as a build on one's own machine is.
 const trim = (path) => path.replace(/\/+$/, '');
 
-export const root = trim(process.env.DOCS_ROOT ?? '/heff');
+export const root = trim(process.env.DOCS_ROOT ?? '/heff/docs');
 export const base = trim(process.env.DOCS_BASE ?? root);
 export const version = process.env.DOCS_VERSION ?? 'dev';

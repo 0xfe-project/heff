@@ -11,12 +11,12 @@ own and tested it.
 
 heff is young and changes quickly, so install a release rather than
 building from source. Download the archive for your platform from the
-[release](https://github.com/dannypsnl/heff/releases) and unpack it into
+[release](https://github.com/0xfe-project/heff/releases) and unpack it into
 `~/.heff/`:
 
 ```sh
 mkdir -p ~/.heff
-tar xzf heff-0.7.0-macos-arm64.tar.gz -C ~/.heff --strip-components=1
+tar xzf heff-0.9.3-macos-arm64.tar.gz -C ~/.heff --strip-components=1
 ```
 
 Then put `~/.heff/bin` on your `PATH`. heff builds native programs with
