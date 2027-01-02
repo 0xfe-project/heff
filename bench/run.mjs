@@ -78,6 +78,7 @@ const variants = {
   concurrency_handoff: [{ args: ["send"] }, { args: ["select"] }, { args: ["locks"], systemThreads: true }],
   concurrency_fanout: [{ args: ["0"] }, { args: ["1"] }, { args: ["10"] }, { args: ["100"] }],
   concurrency_sockets: [{ args: [], systemThreads: true }],
+  concurrency_tasks: [{ args: ["handoff"] }, { args: ["named"] }, { args: ["fanout"] }, { args: ["groups"] }, { args: ["fanout1"] }, { args: ["fanout10"] }, { args: ["yield"] }, { args: ["sleep"] }],
 };
 
 const machineCores = availableParallelism();

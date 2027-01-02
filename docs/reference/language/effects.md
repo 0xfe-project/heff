@@ -188,6 +188,11 @@ A `Handler h` is a monad, `M`, `ret` and `bind`, and `malg`, which says
 what each operation does in it. No monad laws are asked of it.
 `handle hd c` runs `c` with it.
 
+Handlers written one in another cost an operation no more than one does.
+Where a recursion adds a handler each step, how many there are is known
+only as it runs, and past about 15 each operation goes through every one
+of them, in some 100 to 200 ns each.
+
 ### Handling one effect of many
 
 ```haskell

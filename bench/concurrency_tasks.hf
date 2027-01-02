@@ -1,0 +1,257 @@
+-- Tasks, each way as cml's threads are measured: a value handed over and
+-- answered `n` times, through cells written with `park` and `wake`
+-- (`handoff`), the same where the answering task is a function's call
+-- alone (`named`); `n` tasks that do almost nothing, spawned by one
+-- (`fanout`) or by 200 (`groups`), or about a microsecond's work on an
+-- Apple M4 each (`fanout1`), or ten (`fanout10`); two that `yield` to
+-- each other (`yield`); and `n` that sleep up to a tenth of a second
+-- (`sleep`).  `main WAY N`.
+
+module bench.concurrency_tasks
+
+import co
+import std.duration as Duration
+import std.io
+import std.process
+import std.thread as Thread
+import task as Task
+
+data Cell a = Vacant | Full a | Wanted (Task.Waker a)
+
+put : {e w : HFunctor}
+    -> {a : Type}
+    -> {{ts : Task.task w <: e}}
+    -> {{th : Thread.thread <: e}}
+    -> Thread.Atomic (Cell a)
+    -> a
+    -> Co e Unit
+put cell v = do
+  was <- Thread.get cell
+  case was of
+    Wanted waker -> do
+      Thread.set cell Vacant
+      _ <- Task.wake waker v
+      pure ()
+    _ -> do
+      ok <- Thread.cas cell was (Full v)
+      if ok then pure () else put cell v
+
+lodged : {e w : HFunctor}
+       -> {a : Type}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic (Cell a)
+       -> Task.Waker a
+       -> Co e Unit
+lodged cell waker = do
+  was <- Thread.get cell
+  case was of
+    Full v -> do
+      Thread.set cell Vacant
+      _ <- Task.wake waker v
+      pure ()
+    _ -> do
+      ok <- Thread.cas cell was (Wanted waker)
+      if ok then pure () else lodged cell waker
+
+taken : {e w : HFunctor}
+      -> {a : Type}
+      -> {{ts : Task.task w <: e}}
+      -> {{th : Thread.thread <: e}}
+      -> Thread.Atomic (Cell a)
+      -> Co e a
+taken cell = Task.park (lodged cell)
+
+answerer : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Thread.Atomic (Cell Int)
+         -> Thread.Atomic (Cell Int)
+         -> Co e Unit
+answerer asks answers = do
+  x <- taken asks
+  put answers (x + 1)
+  answerer asks answers
+
+asked : {e w : HFunctor}
+      -> {{ts : Task.task w <: e}}
+      -> {{th : Thread.thread <: e}}
+      -> Thread.Atomic (Cell Int)
+      -> Thread.Atomic (Cell Int)
+      -> Int
+      -> Int
+      -> Co e Int
+asked asks answers 0 x = pure x
+asked asks answers n x = do
+  put asks x
+  y <- taken answers
+  asked asks answers (n - 1) y
+
+handedOver : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+handedOver n = do
+  asks <- Thread.newAtomic (Vacant : Cell Int)
+  answers <- Thread.newAtomic (Vacant : Cell Int)
+  with _ := Task.tasks do
+    Task.spawn (do
+      answerer asks answers
+      pure ())
+    asked asks answers n 0
+
+handedByName : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+handedByName n = do
+  asks <- Thread.newAtomic (Vacant : Cell Int)
+  answers <- Thread.newAtomic (Vacant : Cell Int)
+  with _ := Task.tasks do
+    Task.spawn (answerer asks answers)
+    asked asks answers n 0
+
+stepsEachMicrosecond : Int
+stepsEachMicrosecond = 500
+
+stirred : Int -> Int -> Int
+stirred 0 x = x
+stirred steps x = stirred (steps - 1) ((x * 1103515245 + 12345) % 2147483648)
+
+type Count =
+  { left : Thread.Atomic Int, total : Thread.Atomic Int, done : Thread.Atomic (Cell Unit) }
+
+counted : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Count
+        -> Co e Unit
+counted count = do
+  before <- Thread.fetchAdd count.left (0 - 1)
+  if before == 1 then put count.done () else pure ()
+
+item : {e w : HFunctor}
+     -> {{ts : Task.task w <: e}}
+     -> {{th : Thread.thread <: e}}
+     -> Count
+     -> Int
+     -> Int
+     -> Co e Unit
+item count steps k = do
+  worked <- later (\u -> stirred steps k)
+  _ <- Thread.fetchAdd count.total (worked % 2)
+  counted count
+
+sleeper : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Count
+        -> Int
+        -> Co e Unit
+sleeper count k = do
+  Task.sleep (Duration.microseconds (k * 7919 % 100000))
+  counted count
+
+spawnedItems : {e w : HFunctor}
+             -> {{ts : Task.task w <: e}}
+             -> Count
+             -> Int
+             -> Int
+             -> Co e Unit
+spawnedItems count steps 0 = pure ()
+spawnedItems count steps k = do
+  Task.spawn (item count steps k)
+  spawnedItems count steps (k - 1)
+
+spawnedSleepers : {e w : HFunctor}
+                -> {{ts : Task.task w <: e}}
+                -> Count
+                -> Int
+                -> Co e Unit
+spawnedSleepers count 0 = pure ()
+spawnedSleepers count k = do
+  Task.spawn (sleeper count k)
+  spawnedSleepers count (k - 1)
+
+countOf : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Int -> Co e Count
+countOf n = do
+  left <- Thread.newAtomic n
+  total <- Thread.newAtomic 0
+  done <- Thread.newAtomic (Vacant : Cell Unit)
+  pure { left = left, total = total, done = done }
+
+spawnedGroup : {e w : HFunctor}
+             -> {{ts : Task.task w <: e}}
+             -> {{th : Thread.thread <: e}}
+             -> Count
+             -> Int
+             -> Co e Unit
+spawnedGroup all n = do
+  count <- countOf n
+  spawnedItems count 0 n
+  taken count.done
+  counted all
+
+spawnedGroups : {e w : HFunctor}
+              -> {{ts : Task.task w <: e}}
+              -> Count
+              -> Int
+              -> Int
+              -> Co e Unit
+spawnedGroups all n 0 = pure ()
+spawnedGroups all n k = do
+  Task.spawn (spawnedGroup all n)
+  spawnedGroups all n (k - 1)
+
+fannedOut : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Int -> Co w (Maybe Int)
+fannedOut us n = do
+  count <- countOf n
+  with _ := Task.tasks do
+    spawnedItems count (us * stepsEachMicrosecond) n
+    taken count.done
+    Thread.get count.total
+
+grouped : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+grouped n = do
+  all <- countOf 200
+  with _ := Task.tasks do
+    spawnedGroups all (n / 200) 200
+    taken all.done
+    Thread.get all.left
+
+slept : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+slept n = do
+  count <- countOf n
+  with _ := Task.tasks do
+    spawnedSleepers count n
+    taken count.done
+    Thread.get count.left
+
+yielding : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> Int -> Co e Unit
+yielding 0 = pure ()
+yielding n = do
+  Task.yield
+  yielding (n - 1)
+
+yielded : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+yielded n = do
+  with _ := Task.tasks do
+    Task.spawn (yielding n)
+    yielding n
+    pure n
+
+ran : {w : HFunctor} -> {{th : Thread.thread <: w}} -> String -> Maybe Int -> Co w (Maybe Int)
+ran "named" n = handedByName (fromMaybe 400000 n)
+ran "fanout" n = fannedOut 0 (fromMaybe 200000 n)
+ran "groups" n = grouped (fromMaybe 200000 n)
+ran "fanout1" n = fannedOut 1 (fromMaybe 200000 n)
+ran "fanout10" n = fannedOut 10 (fromMaybe 50000 n)
+ran "yield" n = yielded (fromMaybe 400000 n)
+ran "sleep" n = slept (fromMaybe 20000 n)
+ran _ n = handedOver (fromMaybe 400000 n)
+
+given : List String -> (String, Maybe Int)
+given [way, n] = (way, parseInt n)
+given [way] = (way, Nothing)
+given _ = ("handoff", Nothing)
+
+main : Co (Thread.thread <+> stdio <+> process) Unit
+main = do
+  arguments <- args
+  let (way, n) = given arguments
+  r <- ran way n
+  print (debug r)

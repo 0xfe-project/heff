@@ -17,12 +17,17 @@
 - `heff test`, `heff bench` and `heff run` first make the steps of the project's `build.hf`, so that a module a step writes, such as one extracted by cute, need not be committed and is never an old one (#228).
 - `heff install github.com/0xfe-project/cute@0.6.1` installs a version of a program beside its others, run as `cute@0.6.1` or `cute@0.6` (#240).
 - A function given only some of its arguments no longer runs early where it hands them all on to another: a `panic`, an abandon or an endless loop came before its time (#241).
+- A call made last is one in C also where its function ends by calling a continuation: a thread of cml that waited for 60,000 timers, one after another, overflowed its stack (#242).
+- Tasks stored by a scheduler and run later take as long under 16 handlers as under one, and compile several times faster (#227).
+- A row of `if`s under several handlers, with `recover` or without, takes no more allocations than under none, and no longer takes time to compile that doubles with each `if` (#227).
+- A recursion that runs the rest of itself under one more handler each step compiles: the compiler never finished (#227).
 
 ### Library
 
 - std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
 - std.thread.simulated: what is written on std.thread run in one thread, in an order drawn from a seed, so that an order that breaks it is found and found again: `Simulated.firstFailing 1000 holds c` (#231).
 - cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
+- task: light threads on every core that stop with `Task.park` and go on with `Task.wake`, for writing what threads wait for: cells, channels, answers (#233).
 - frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
 - std.port: `with _ := Port.input (File.open path) do ...` runs a body whose `readStdin` reads the file; `Port.both from to` redirects its output too (#223).
 
