@@ -4,6 +4,7 @@ import heff.compile.fragment as Fragment
 import heff.compile.ir as IR
 import heff.compile.simplify as Simplify
 import heff.compile.specialised as Proved
+import heff.elab.primitive
 import std.ordmap as OrdMap
 import string as String
 
@@ -133,6 +134,10 @@ type Found =
   , next : Int
   , stopped : Bool
   }
+
+bindMaybe : {a b : Type} -> Maybe a -> (a -> Maybe b) -> Maybe b
+bindMaybe (Just x) f = f x
+bindMaybe Nothing f = Nothing
 
 type Rooted = { id : Int, made : Proved.Noted, found : Found }
 
@@ -356,13 +361,6 @@ picked known f t = case asked known [] t of
     Nothing -> None
   Nothing -> None
 
-realised : List Simplify.Item -> Int -> (List IR.Def, Int)
-realised [] s = ([], s)
-realised (Fresh d :: rest) s = let (ds, s2) = realised rest s in (d :: ds, s2)
-realised (Kept _ redo :: rest) s = case redo s of
-  (Just d, s2) -> let (ds, s3) = realised rest s2 in (d :: ds, s3)
-  (Nothing, s2) -> realised rest s2
-
 continued : IR.Expr -> Bool
 continued (EProj _ l _ _) = List.elem l ["malg", "ret", "hmap"]
 continued e = List.any IR.isCont (boundOf e) || not (IR.allParts (\_ p -> not (continued p)) e)
@@ -411,22 +409,6 @@ handled builders (EApp f args) =
   within : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
   within builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
 handled builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
-
-type Reached = { seen : OrdMap.OrdMap String Unit, order : List IR.Def }
-
-reachedFrom : OrdMap.OrdMap String IR.Def -> Reached -> String -> Reached
-reachedFrom concerned r g =
-  if OrdMap.member g r.seen then r
-  else case OrdMap.lookup g concerned of
-    Nothing -> r
-    Just d ->
-      let r2 : Reached =
-        List.foldl
-          (reachedFrom concerned)
-          { r | seen = OrdMap.insert g MkUnit r.seen }
-          (IR.globalsIn d.body)
-      in
-      { r2 | order = d :: r2.order }
 
 rootedAt : OrdMap.OrdMap Int Known -> OrdMap.OrdMap Int Proved.Noted -> Int -> Maybe Rooted
 rootedAt known whole g = case OrdMap.lookup g whole of
@@ -479,23 +461,114 @@ writtenFor known n nameOf r s =
   let (top, s3) = written (Nil, s2) (r.id, r.made) in
   (copied ++ top, s3)
 
-provedRegion : List IR.Def
-             -> OrdMap.OrdMap String IR.Def
-             -> Int
-             -> List String
-             -> List IR.Def
-             -> (List Simplify.Item, Int)
-provedRegion defs all s1 roots region =
-  let sg = Simplify.safeGlobals defs in
+ticketMaker : String
+ticketMaker = "pinned"
+
+type Marks = { builder : Bool, concerned : Bool, root : String }
+
+unmarked : Marks
+unmarked = { builder = False, concerned = False, root = "" }
+
+type Piece =
+  { owner : String
+  , key : String
+  , name : String
+  , item : Simplify.Item
+  , refs : List String
+  , marks : Marks
+  , original : Int -> (Maybe IR.Def, Int)
+  }
+
+judged : OrdMap.OrdMap String Marks -> Piece -> OrdMap.OrdMap String Marks
+judged m p = case p.item of
+  Kept _ _ -> OrdMap.insert p.key p.marks m
+  Fresh d ->
+    OrdMap.insert
+      p.key
+      { builder = handlerBody d.body
+      , concerned =
+          not (List.elem ticketMaker p.refs)
+          && (continued d.body
+              || isSmall d.body
+              || recordBody d.body
+              || List.any
+                (\g -> maybe False (\(k : Marks) -> k.concerned) (OrdMap.lookup g m))
+                p.refs)
+      , root = ""
+      }
+      m
+
+type Whole =
+  { pieces : List Piece
+  , marks : OrdMap.OrdMap String Marks
+  , at : OrdMap.OrdMap String Piece
+  , bodies : OrdMap.OrdMap String (Lazy (Maybe IR.Expr))
+  }
+
+wholeFrom : List Piece -> Whole
+wholeFrom ps =
+  { pieces = ps
+  , marks = List.foldl judged OrdMap.empty ps
+  , at = OrdMap.fromList (List.map (\(p : Piece) -> (p.key, p)) ps)
+  , bodies =
+      OrdMap.fromList
+        (List.map
+           (\(p : Piece) -> (p.key, ~(maybeMap (\(d : IR.Def) -> d.body) (fst (p.original 0)))))
+           ps)
+  }
+
+isConcerned : Whole -> String -> Bool
+isConcerned w g = maybe False (\(k : Marks) -> k.concerned) (OrdMap.lookup g w.marks)
+
+type Ordered = { met : OrdMap.OrdMap String Unit, last : List String }
+
+afterRefs : Whole -> Ordered -> String -> Ordered
+afterRefs w o g =
+  if OrdMap.member g o.met || not (isConcerned w g) then o
+  else case OrdMap.lookup g w.at of
+    Nothing -> o
+    Just p ->
+      let o2 = List.foldl (afterRefs w) { o | met = OrdMap.insert g MkUnit o.met } p.refs in
+      { o2 | last = g :: o2.last }
+
+inOrderOfUse : Whole -> List String
+inOrderOfUse w =
+  List.reverse
+    (List.foldl
+       (\o (p : Piece) -> afterRefs w o p.key)
+       { met = OrdMap.empty, last = [] }
+       w.pieces).last
+
+type Reached = { seen : OrdMap.OrdMap String IR.Def, supply : Int }
+
+reachedFrom : Whole -> Reached -> String -> Reached
+reachedFrom w r g =
+  if OrdMap.member g r.seen || not (isConcerned w g) then r
+  else case maybeMap (\(p : Piece) -> p.original r.supply) (OrdMap.lookup g w.at) of
+    Just (Just d, s) ->
+      List.foldl
+        (reachedFrom w)
+        { seen = OrdMap.insert g d r.seen, supply = s }
+        (IR.globalsIn d.body)
+    _ -> r
+
+type Rewritten = { defs : OrdMap.OrdMap String (List IR.Def), supply : Int }
+
+rewritten : Whole -> List String -> Int -> Rewritten
+rewritten w roots s =
+  let reached = List.foldl (reachedFrom w) { seen = OrdMap.empty, supply = s } roots in
+  let region : List IR.Def = List.mapMaybe (\g -> OrdMap.lookup g reached.seen) (inOrderOfUse w) in
+  let sg =
+    Simplify.safeItems
+      (List.map
+         (\(p : Piece) -> maybe p.item (\d -> Fresh d) (OrdMap.lookup p.key reached.seen))
+         w.pieces)
+  in
   let n =
     Fragment.namesOf
       (Simplify.pureIn sg.safe sg.total)
-      (List.mapMaybe
-         (\(d : IR.Def) -> case d.body of
-          EPrim q -> Just q
-          _ -> Nothing)
-         defs)
-      (\g -> maybeMap (\(d : IR.Def) -> d.body) (OrdMap.lookup g all))
+      (libraryPrims ++ compilerPrims)
+      (\g -> bindMaybe (OrdMap.lookup g w.bodies) force)
       region
   in
   let keyed : List Keyed =
@@ -504,7 +577,7 @@ provedRegion defs all s1 roots region =
   let byId : OrdMap.OrdMap Int IR.Def =
     OrdMap.fromList (List.map (\(k : Keyed) -> (k.id, k.def)) keyed)
   in
-  let whole : OrdMap.OrdMap Int Proved.Noted =
+  let terms : OrdMap.OrdMap Int Proved.Noted =
     OrdMap.fromList
       (List.mapMaybe
          (\(k : Keyed) -> maybeMap (\t -> (k.id, t)) (Fragment.termOf n [] 0 k.def.body))
@@ -513,11 +586,10 @@ provedRegion defs all s1 roots region =
   let safe : Int -> Bool = \g ->
       maybe False (\(d : IR.Def) -> OrdMap.member d.key sg.safe) (OrdMap.lookup g byId)
   in
-  let known = weighed safe whole (List.map (\(k : Keyed) -> k.id) keyed) in
-  let rooted =
-    List.keepIf (\g -> OrdMap.member g whole) (List.map (\r -> Fragment.idOf n ("g:" ^ r)) roots)
+  let known = weighed safe terms (List.map (\(k : Keyed) -> k.id) keyed) in
+  let rooteds : List Rooted =
+    List.mapMaybe (\r -> rootedAt known terms (Fragment.idOf n ("g:" ^ r))) roots
   in
-  let rooteds : List Rooted = List.mapMaybe (rootedAt known whole) rooted in
   let copies : OrdMap.OrdMap Int (Proved.NCopy, Proved.Noted) =
     List.foldl
       (\m (r : Rooted) ->
@@ -526,9 +598,7 @@ provedRegion defs all s1 roots region =
       rooteds
   in
   let right : Bool =
-    List.all
-      (\g -> Proved.rightDef (readiedIn copies) (snd g))
-      (OrdMap.toList whole)
+    List.all (\g -> Proved.rightDef (readiedIn copies) (snd g)) (OrdMap.toList terms)
     && List.all
       (\(r : Rooted) ->
          List.all (\h -> Proved.rightCopy (fst (snd h))) (OrdMap.toList r.found.copies))
@@ -537,60 +607,71 @@ provedRegion defs all s1 roots region =
   let nameOf : Int -> String = \g ->
       maybe (Fragment.globalText n g) (\(d : IR.Def) -> d.name) (OrdMap.lookup g byId)
   in
-  let (changed, s2) =
-    List.foldl
-      (\(m, s) (r : Rooted) ->
-         let (ds, s3) = writtenFor known n nameOf r s in
-         (OrdMap.insert (Fragment.globalText n r.id) ds m, s3))
-      (OrdMap.empty, s1)
+  if not right then { defs = OrdMap.empty, supply = s }
+  else List.foldl
+      (\(m : Rewritten) (r : Rooted) ->
+         let (ds, s2) = writtenFor known n nameOf r m.supply in
+         { defs = OrdMap.insert (Fragment.globalText n r.id) ds m.defs, supply = s2 })
+      { defs = OrdMap.empty, supply = reached.supply }
       rooteds
-  in
-  if not right then (List.map (\d -> Fresh d) defs, s1)
-  else ( List.concatMap
-         (\(d : IR.Def) -> List.map (\c -> Fresh c) (fromMaybe [d] (OrdMap.lookup d.key changed)))
-         defs
-       , s2
-       )
 
-ticketMaker : String
-ticketMaker = "pinned"
+redone : Whole -> String -> String -> Int -> (Maybe IR.Def, Int)
+redone w root key s =
+  let r = rewritten w [root] s in
+  ( List.find (\(d : IR.Def) -> d.key == key) (fromMaybe [] (OrdMap.lookup root r.defs))
+  , r.supply
+  )
 
-provedItems : String -> Int -> List Simplify.Item -> (List Simplify.Item, Int)
-provedItems entry s items =
-  let (defs, s1) = realised items s in
+provedPieces : String -> Int -> List Piece -> (List Piece, Int)
+provedPieces entry s ps =
+  let w = wholeFrom ps in
   let builders : OrdMap.OrdMap String Unit =
     OrdMap.fromList
       (List.mapMaybe
-         (\(d : IR.Def) -> if handlerBody d.body then Just (d.key, MkUnit) else Nothing)
-         defs)
+         (\(k, m) -> if m.builder then Just (k, MkUnit) else Nothing)
+         (OrdMap.toList w.marks))
   in
-  let roots =
-    List.keepIf
-      (\(d : IR.Def) -> not (d.key == entry) && not (isSmall d.body) && handled builders d.body)
-      defs
+  let isRoot : Piece -> Bool = \p -> case p.item of
+    Fresh d ->
+      not (d.key == entry)
+      && isConcerned w d.key
+      && not (isSmall d.body)
+      && handled builders d.body
+    Kept _ _ -> False
   in
-  if List.null roots then (items, s)
-  else let all : OrdMap.OrdMap String IR.Def =
-         OrdMap.fromList (List.map (\(d : IR.Def) -> (d.key, d)) defs)
-       in
-       let concerned : OrdMap.OrdMap String IR.Def =
-         List.foldl
-           (\m (d : IR.Def) ->
-              if not (List.elem ticketMaker (IR.globalsIn d.body))
-                 && (continued d.body
-                     || isSmall d.body
-                     || recordBody d.body
-                     || List.any (\g -> OrdMap.member g m) (IR.globalsIn d.body))
-              then OrdMap.insert d.key d m
-              else m)
-           OrdMap.empty
-           defs
-       in
-       let region =
-         List.reverse
-           (List.foldl
-              (\r (d : IR.Def) -> reachedFrom concerned r d.key)
-              { seen = OrdMap.empty, order = Nil }
-              roots).order
-       in
-       provedRegion defs all s1 (List.map (\(d : IR.Def) -> d.key) roots) region
+  let roots = List.map (\(p : Piece) -> p.key) (List.keepIf isRoot ps) in
+  let done : Rewritten =
+    if List.null roots then { defs = OrdMap.empty, supply = s } else rewritten w roots s
+  in
+  let marked : Piece -> Piece = \p ->
+      { p | marks = fromMaybe unmarked (OrdMap.lookup p.key w.marks) }
+  in
+  let copyOf : Piece -> IR.Def -> Piece = \p d ->
+      { owner = p.owner
+      , key = d.key
+      , name = d.name
+      , item = Fresh d
+      , refs = []
+      , marks = { builder = False, concerned = False, root = p.key }
+      , original = \n -> (Nothing, n)
+      }
+  in
+  let placed : Piece -> List Piece = \p -> case p.item of
+    Kept k redo ->
+      [if p.marks.root == "" then p else { p | item = Kept k (redone w p.marks.root p.key) }]
+    Fresh _ -> case OrdMap.lookup p.key done.defs of
+      Nothing -> [marked p]
+      Just ds ->
+        let others = List.keepIf (\(d : IR.Def) -> not (d.key == p.key)) ds in
+        let q = marked p in
+        List.map (copyOf p) others
+        ++ List.map
+          (\(d : IR.Def) ->
+             { q
+             | item = Fresh d
+             , refs = p.refs ++ List.map (\(c : IR.Def) -> c.key) others
+             , marks = { q.marks | root = p.key }
+             })
+          (List.keepIf (\(d : IR.Def) -> d.key == p.key) ds)
+  in
+  (List.concatMap placed ps, done.supply)
