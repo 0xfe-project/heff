@@ -1,16 +1,282 @@
--- For writing handlers of two computations run in parallel: `Parallel l
--- r k` runs `l` and `r`, and goes on with `k` of their answers.  A
--- higher-order operation: how its computations run is the handler's to
--- say, and the handlers here run them one after the other (`inTurn`,
--- `turns`).  Work computed at once, on the machine's cores, is boc's
--- `parMap`; acts that wait on the world, awaited at once, boc's
--- `awaitAll`.  The types of what runs in parallel are the effect's
+-- Work done at once, on tasks: a pure function of each of many
+-- (`map`), many made one (`reduce`), two computations (`both`).  Import
+-- it by a name, `import parallel as Parallel`.
+--
+-- ```haskell
+-- import array as Array
+-- import co
+-- import parallel as Parallel
+-- import std.io
+-- import std.thread as Thread
+-- import task as Task
+--
+-- collatz : Int -> Int
+-- collatz 1 = 0
+-- collatz n = 1 + collatz (if n % 2 == 0 then n / 2 else 3 * n + 1)
+--
+-- -- | Just (350): the most steps of a number below 100,000
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = do
+--   r <-
+--     with _ := Task.tasks do
+--       steps <- Parallel.map collatz (Array.generate 99999 (\i -> i + 1))
+--       Parallel.reduce max 0 steps
+--   print (debug r)
+-- ```
+--
+-- Operation | What it does
+-- --- | ---
+-- `map f xs` | an array, `f` of each of `xs`
+-- `mapList f xs` | the same of a list
+-- `reduce f z xs` | `z` and the elements made one by `f`, in order
+-- `reduceList f z xs` | the same of a list
+-- `both l r` | what `l` and `r` came to, each run meanwhile
+-- `onTasks a b w` | the handler of `parallel a b` by `both`
+--
+-- Nothing says how big a piece is.  The caller goes through the elements
+-- itself, and every 20 microseconds or so looks whether a worker is idle:
+-- then it gives half of what it has left away, as long as that is worth
+-- waking one for, 200 microseconds or more.  So few elements of little
+-- work cost what they do in a plain `map`.  One call of `f` is never
+-- split.
+--
+-- `f` of `map` and `reduce` is pure, and that of `reduce` associative,
+-- `f x (f y z) == f (f x y) z`: which are made one first is not said.
+-- `z` is put before the first element, once.
+--
+-- An abandon is a task's own: on the caller's side it is the caller's;
+-- on a side given away the caller waits for ever, so that the run ends,
+-- where all wait, and abandons as that side did.  In a run of
+-- `listening`, which has no such end, it goes on without the caller.
+--
+-- In a computation that another effect's operation holds no task can
+-- wait: `map` and `reduce` do all the work themselves there, and `both`
+-- abandons.
+--
+-- The effect `parallel` is for a program that leaves to its handler how
+-- two run: `Parallel l r k` runs `l` and `r`, and goes on with `k` of
+-- their answers, one after the other (`inTurn`, `turns`) or by tasks
+-- (`onTasks`).  The types of what runs in parallel are the effect's
 -- (`parallel a b`): a program that runs other types in parallel too has
 -- another `parallel` in its effect.
 
-module parallel (ParallelF(..), parallel, parallelIn, inOrder, inTurn, turns)
+module parallel
+  ( both
+  , map
+  , mapList
+  , reduce
+  , reduceList
+  , ParallelF(..)
+  , parallel
+  , parallelIn
+  , inOrder
+  , inTurn
+  , turns
+  , onTasks
+  )
 
+import array as Array
+import array.unsafe as Unsafe
 import co
+import std.duration as Duration
+import std.thread as Thread
+import task as Task
+
+-- On tasks
+--------------------------------------------------------------------------------
+
+answered : {b : Type} -> Maybe b -> b
+answered (Just y) = y
+answered Nothing = panic "parallel: woken before this side was done"
+
+-- | What `l` and `r` came to: `l` is a task of its own, so closed, and `r`
+-- | goes on here, with the effects there are here.
+both : {e w : HFunctor}
+     -> {a b : Type}
+     -> {{ts : Task.task w <: e}}
+     -> {{th : Thread.thread <: e}}
+     -> (l : Co (Task.task w <+> Thread.thread <+> w) a)
+     -> (r : Co e b)
+     -> Co e (a, b)
+both l r = do
+  answer <- Thread.newAtomic (Nothing : Maybe b)
+  x <-
+    Task.park (\waker -> do
+      Task.spawn (do
+        x <- l
+        _ <- Task.wake waker x
+        pure ())
+      y <- r
+      Thread.set answer (Just y))
+  y <- Thread.get answer
+  pure (x, answered y)
+
+nanoseconds : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+nanoseconds = do
+  t <- Thread.elapsed
+  pure (Duration.totalNanoseconds t)
+
+stretch : Int
+stretch = 20000
+
+worthGiving : Int
+worthGiving = 200000
+
+sizeMost : Int
+sizeMost = 1024
+
+sizeAfter : Int -> Int -> Int
+sizeAfter size took = min sizeMost (min (size * 2) (max 1 (size * stretch / max 1 took)))
+
+couldGive : Int -> Int -> Int -> Bool
+couldGive left size took =
+  (size == sizeMost || took * 2 >= stretch) && left * took >= size * worthGiving
+
+pieceFrom : {e w : HFunctor}
+          -> {b : Type}
+          -> {{ts : Task.task w <: e}}
+          -> {{th : Thread.thread <: e}}
+          -> (Int -> Int -> Co e b -> Co e b)
+          -> (Int -> Int -> b)
+          -> (b -> b -> b)
+          -> Int
+          -> Int
+          -> Int
+          -> Int
+          -> b
+          -> Co e b
+pieceFrom split part joined from to size since sofar =
+  if from >= to then pure sofar
+  else do
+    let end = min to (from + size)
+    more <- later (\u -> joined sofar (part from end))
+    now <- nanoseconds
+    let took = now - since
+    let next = sizeAfter size took
+    wanted <- if couldGive (to - end) size took then Task.wanted else pure False
+    if wanted
+    then do
+      let middle = end + (to - end + 1) / 2
+      split middle to (pieceFrom split part joined end middle next now more)
+    else pieceFrom split part joined end to next now more
+
+splitOff : {e w : HFunctor}
+         -> {b : Type}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> (Int -> Int -> Co (Task.task w <+> Thread.thread <+> w) b)
+         -> (b -> b -> b)
+         -> Int
+         -> Int
+         -> Co e b
+         -> Co e b
+splitOff piece joined middle to rest = do
+  (after, before) <- both (piece middle to) rest
+  later (\u -> joined before after)
+
+pieceOf : {w : HFunctor}
+        -> {b : Type}
+        -> (Int -> Int -> b)
+        -> (b -> b -> b)
+        -> Int
+        -> Int
+        -> Co (Task.task w <+> Thread.thread <+> w) b
+pieceOf part joined from to = do
+  start <- nanoseconds
+  first <- later (\u -> part from (from + 1))
+  pieceFrom (splitOff (pieceOf part joined) joined) part joined (from + 1) to 1 start first
+
+pieced : {e w : HFunctor}
+       -> {b : Type}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> (Int -> Int -> b)
+       -> (b -> b -> b)
+       -> Int
+       -> b
+       -> Co e b
+pieced part joined n none = do
+  start <- nanoseconds
+  pieceFrom (splitOff (pieceOf part joined) joined) part joined 0 n 1 start none
+
+gathered : {e w : HFunctor}
+         -> {b : Type}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Int
+         -> (Int -> Int -> Array b)
+         -> Co e (Array b)
+gathered n part = pieced part Array.append n Array.empty
+
+listed : {e w : HFunctor}
+       -> {b : Type}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Int
+       -> (Int -> Int -> Array b)
+       -> Co e (List b)
+listed n part = do
+  ys <- gathered n part
+  pure (Array.toList ys)
+
+mapped : {a b : Type} -> (a -> b) -> Array a -> Int -> Int -> Array b
+mapped f xs from to = Array.generate (to - from) (\i -> f (Array.arrayIndex xs (from + i)))
+
+-- | `f`, a pure function, of each element: what `Array.map f xs` is.
+map : {e w : HFunctor}
+    -> {a b : Type}
+    -> {{ts : Task.task w <: e}}
+    -> {{th : Thread.thread <: e}}
+    -> (f : a -> b)
+    -> Array a
+    -> Co e (Array b)
+map f xs = gathered (Array.length xs) (mapped f xs)
+
+reduced : {a : Type} -> (a -> a -> a) -> Array a -> Int -> Int -> a -> a
+reduced f xs from to x =
+  if from < to then reduced f xs (from + 1) to (f x (Unsafe.index from xs)) else x
+
+-- | `Array.foldl f z xs`, for an `f` that is associative.
+reduce : {e w : HFunctor}
+       -> {a : Type}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> (f : a -> a -> a)
+       -> (z : a)
+       -> Array a
+       -> Co e a
+reduce f z xs =
+  pieced
+    (\from to -> reduced f xs (from + 1) to (Unsafe.index from xs))
+    f
+    (Array.length xs)
+    z
+
+-- | [map] of a list.
+mapList : {e w : HFunctor}
+        -> {a b : Type}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> (f : a -> b)
+        -> List a
+        -> Co e (List b)
+mapList f xs =
+  let ys = Array.fromList xs in
+  listed (Array.length ys) (mapped f ys)
+
+-- | [reduce] of a list.
+reduceList : {e w : HFunctor}
+           -> {a : Type}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> (f : a -> a -> a)
+           -> (z : a)
+           -> List a
+           -> Co e a
+reduceList f z xs = reduce f z (Array.fromList xs)
+
+-- The effect
+--------------------------------------------------------------------------------
 
 data ParallelF a b (m : Type -> Type) x = Parallel (m a) (m b) (a -> b -> x)
 
@@ -47,6 +313,15 @@ inOrder (Parallel l r k) = bind l (\y -> bind r (\z -> val (k y z)))
 -- | world left as it is
 inTurn : (a b : Type) -> (e : HFunctor) -> Handler (parallel a b <+> e)
 inTurn a b e = through (parallel a b) e (\p -> inOrder p)
+
+-- | `Parallel` handled by [both], the first side a task of its own, in
+-- | tasks run in the world `w`.
+onTasks : (a b : Type)
+        -> (w : HFunctor)
+        -> Handler (parallel a b <+> (Task.task w <+> Thread.thread <+> w))
+onTasks a b w =
+  through (parallel a b) (Task.task w <+> Thread.thread <+> w) (\p -> case p of
+    Parallel l r k -> bind (both l r) (\(y, z) -> val (k y z)))
 
 runParallel : {a b x : Type} -> ParallelF a b (\y -> y) x -> x
 runParallel (Parallel l r k) = k l r

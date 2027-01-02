@@ -1,0 +1,163 @@
+-- What is done in parallel, held to what is done plainly, as lines: run
+-- on the system's threads, and from many seeds.
+
+module test.node.parallel-program
+
+import array as Array
+import co
+import parallel as Parallel
+import std.thread as Thread
+import string as String
+import task as Task
+
+stirred : Int -> Int -> Int
+stirred 0 x = x
+stirred steps x = stirred (steps - 1) ((x * 1103515245 + 12345) % 2147483648)
+
+uneven : Int -> Int
+uneven k = stirred (if k % 100 == 0 then 50000 else 500) k
+
+numbers : Int -> Array Int
+numbers n = Array.generate n (\i -> i)
+
+type Spanned = (Int, Int, Bool)
+
+spanned : Spanned -> Spanned -> Spanned
+spanned (a, b, whole) (c, d, whole2) = (a, d, whole && whole2 && b == c)
+
+spans : Int -> List Spanned
+spans n = List.map (\k -> (k - 1, k, True)) (List.range 1 n)
+
+agreed : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Int
+       -> Co e Bool
+agreed n = do
+  xs <- later (\u -> numbers n)
+  mapped <- Parallel.map uneven xs
+  listed <- Parallel.mapList uneven (Array.toList xs)
+  whole <- Parallel.reduceList spanned (0, 0, True) (spans n)
+  total <- Parallel.reduce (\x y -> x + y) 7 mapped
+  pure
+      (mapped == Array.map uneven xs
+       && listed == Array.toList mapped
+       && whole == (0, n, True)
+       && total == Array.foldl (\x y -> x + y) 7 mapped)
+
+disagreed : {e w : HFunctor}
+          -> {{ts : Task.task w <: e}}
+          -> {{th : Thread.thread <: e}}
+          -> List Int
+          -> Co e (List Int)
+disagreed [] = pure []
+disagreed (n :: ns) = do
+  ok <- agreed n
+  rest <- disagreed ns
+  pure (if ok then rest else n :: rest)
+
+fibonacci : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> Int
+          -> Co (Task.task w <+> Thread.thread <+> w) Int
+fibonacci 0 = pure 0
+fibonacci 1 = pure 1
+fibonacci n = do
+  (x, y) <- Parallel.both (fibonacci (n - 1)) (fibonacci (n - 2))
+  pure (x + y)
+
+total : {w : HFunctor}
+      -> {{th : Thread.thread <: w}}
+      -> Int
+      -> Int
+      -> Co (Task.task w <+> Thread.thread <+> w) Int
+total 0 n = do
+  ys <- Parallel.map (\k -> uneven k % 2) (numbers n)
+  Parallel.reduce (\x y -> x + y) 0 ys
+total depth n = do
+  (x, y) <- Parallel.both (total (depth - 1) n) (total (depth - 1) n)
+  pure (x + y)
+
+broken : {e : HFunctor} -> {a : Type} -> String -> Co e a
+broken why = later (\u -> abandonWith why)
+
+refused : Int -> Int
+refused k = if k == 4999 then abandonWith "the last one's" else uneven k
+
+endOf : {w : HFunctor}
+      -> {{th : Thread.thread <: w}}
+      -> Co (Task.task w <+> Thread.thread <+> w) Int
+      -> Co w String
+endOf c = do
+  r <- Thread.tried (Task.scheduled c)
+  pure (debug r)
+
+handled : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> Co
+          (Parallel.parallel Int Int <+> (Task.task w <+> Thread.thread <+> w))
+          Int
+        -> Co (Task.task w <+> Thread.thread <+> w) Int
+handled c = handle (Parallel.onTasks Int Int w) c
+
+chosen : {e : HFunctor} -> {{par : Parallel.parallel Int Int <: e}} -> Co e Int
+chosen = do
+  (x, y) <- Parallel.parallelIn (later (\u -> uneven 1 % 2 + 1)) (later (\u -> 40))
+  pure (x + y)
+
+held : {w : HFunctor}
+     -> {{th : Thread.thread <: w}}
+     -> Co (Task.task w <+> Thread.thread <+> w) Int
+held = do
+  r <- Thread.tried (Parallel.map uneven (numbers 5000))
+  pure (Either.fold (\why -> 0) Array.length r)
+
+lines : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (List String)
+lines = do
+  apart <- Task.scheduled (disagreed [0, 1, 2, 3, 7, 1000, 1001, 20000])
+  forked <- Task.scheduled (fibonacci 15)
+  nested <- Task.scheduled (total 3 2000)
+  plain <- later (\u -> 8 * List.sum (List.map (\k -> uneven k % 2) (List.range 0 1999)))
+  left <-
+    endOf (bind (Parallel.both (broken (a := Int) "the left's") (pure 1)) (\p -> pure (snd p)))
+  right <-
+    endOf (bind (Parallel.both (pure 1) (broken (a := Int) "the right's")) (\p -> pure (fst p)))
+  last <- endOf (bind (Parallel.map refused (numbers 5000)) (\ys -> pure (Array.length ys)))
+  by <- Task.scheduled (handled chosen)
+  within <- Task.scheduled held
+  pure
+      [ "not as the plain ones: " ^ debug apart
+      , "both, in both: " ^ debug forked
+      , "maps in both, as the plain one: " ^ debug (nested == Just plain)
+      , "the left abandoned: " ^ left
+      , "the right abandoned: " ^ right
+      , "one of many abandoned: " ^ last
+      , "parallel, by tasks: " ^ debug by
+      , "a map another effect holds: " ^ debug within
+      ]
+
+repeated : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w String
+repeated 0 = pure "each time"
+repeated n = do
+  r <- Task.scheduled (fibonacci 8)
+  apart <- Task.scheduled (disagreed [500])
+  if r == Just 21 && apart == Just [] then repeated (n - 1) else pure (debug (r, apart))
+
+cheap : Int
+cheap = 400000
+
+spread : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Co e Bool
+spread = do
+  xs <- later (\u -> numbers cheap)
+  ys <- Parallel.map (\x -> x + 1) xs
+  total <- Parallel.reduce (\x y -> x + y) 0 ys
+  pure (Array.index (cheap - 1) ys == Just cheap && total == cheap * (cheap + 1) / 2)
+
+seeded : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Maybe Int)
+seeded = Task.scheduled (fibonacci 6)
+
+seededSpread : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Maybe Bool)
+seededSpread = Task.scheduled spread

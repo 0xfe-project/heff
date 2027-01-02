@@ -21,6 +21,8 @@ std.thread, the threads of the system. Which to reach for:
 | an effect whose operations another program does                     | remote                                                                  |
 | threads that hand values to each other, and wait for one of several | cml: `CML.spawn`, `CML.send`, `CML.select [...]`                        |
 | many light threads, and a way of waiting of your own                | task: `Task.spawn`, `Task.park`, `Task.wake`                            |
+| a pure function of each of many, or many made one, in tasks          | `Parallel.map f xs`, `Parallel.reduce f z xs`                           |
+| two computations at once, and both their answers                    | `Parallel.both l r`                                                     |
 | threads of the system, to write a scheduler on                      | std.thread                                                              |
 | values that change with time, shown as they do (a page)             | frp: `FRP.foldp`, `FRP.map`, `FRP.run draw made`                        |
 | a handler of its own for "these two in parallel"                    | parallel                                                                |
@@ -195,6 +197,39 @@ to do, and comes to `Nothing` where every task is parked. A task that
 computes for long without one of these operations keeps its core; let the
 others in with `Task.yield`.
 
+## Work in parallel
+
+`Parallel.map` and `Parallel.reduce` are `Array.map` and `Array.foldl`
+with the work shared among the workers of `Task.tasks`, and come to the
+same. No size of a piece is given: work is given away only while a
+worker is idle.
+
+```haskell
+import array as Array
+import co
+import parallel as Parallel
+import std.io
+import std.thread as Thread
+import task as Task
+
+collatz : Int -> Int
+collatz 1 = 0
+collatz n = 1 + collatz (if n % 2 == 0 then n / 2 else 3 * n + 1)
+
+main : Co (Thread.thread <+> stdio) Unit
+main = do
+  r <-
+    with _ := Task.tasks do
+      steps <- Parallel.map collatz (Array.generate 99999 (\i -> i + 1))
+      Parallel.reduce max 0 steps
+  print (debug r)
+```
+
+`reduce` needs an associative function: which elements are made one
+first differs from run to run. `Parallel.both l r` is for computations,
+which may wait; it spawns a task at each call, about 2 microseconds, so
+a recursion on it stops at pieces worth more than that.
+
 ## Signals
 
 In frp a program is made of signals, values that change with time. A
@@ -323,8 +358,7 @@ main = do
 - generator: random values for check's properties, each shrinking to
   smaller ones. It is no lazy sequence; that is stream.
 - parallel: an operation, `parallelIn l r`, whose handler says how the
-  two run. Its own handlers run them one after the other; work on every
-  core is `parMap`.
+  two run: one after the other (`inTurn`), or as tasks (`onTasks`).
 - remote: an effect shared by a client and a server, each a handler of
   it, its operations sent over a transport (std.remote's HTTP, or a
   page's `fetch`).

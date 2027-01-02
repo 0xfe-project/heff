@@ -77,6 +77,10 @@ const report = (name, once, more = () => "") => {
 const variants = {
   concurrency_handoff: [{ args: ["send"] }, { args: ["select"] }, { args: ["locks"], systemThreads: true }],
   concurrency_fanout: [{ args: ["0"] }, { args: ["1"] }, { args: ["10"] }, { args: ["100"] }],
+  concurrency_parallel: [
+    ...["plain", "map", "list", "reduce"].map((way) => ({ args: [way, "50"] })),
+    ...["map", "uneven", "boc", "unevenboc"].flatMap((way) => ["1000", "10000"].map((ns) => ({ args: [way, ns, "20000"] }))),
+  ],
   concurrency_sockets: [{ args: [], systemThreads: true }],
   concurrency_tasks: [{ args: ["handoff"] }, { args: ["named"] }, { args: ["fanout"] }, { args: ["groups"] }, { args: ["fanout1"] }, { args: ["fanout10"] }, { args: ["yield"] }, { args: ["sleep"] }],
 };

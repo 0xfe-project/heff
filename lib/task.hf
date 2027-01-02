@@ -35,6 +35,7 @@
 -- `scheduled c` | as `tasks`, of a computation `c`
 -- `spawn c` | `c` is a task of its own; this one goes on
 -- `yield` | the other tasks' turns, then this one's again
+-- `wanted` | whether another worker looks for work and this one has none waiting: a task that could spawn some asks it first
 -- `park f` | `f waker` is run, then the task stops until the waker is woken: what it was woken with
 -- `wake waker v` | the task of `waker` goes on with `v`; `False` where it was woken before, and nothing is done
 -- `wakeAfter d waker v` | the same, `d` from now; no thread waits for it
@@ -63,6 +64,7 @@ module task
   , Waker
   , spawn
   , yield
+  , wanted
   , park
   , wake
   , wakeAfter
@@ -166,6 +168,7 @@ data TaskF (w : HFunctor) (m : Type -> Type) x
   = Hosted (Host w -> x)
   | Spawn (Co w (Turn Here)) x
   | Yield x
+  | Wanted (Bool -> x)
   | NewWaker (Some (Making x))
   | Await (Some (Awaiting x))
   | Wake (Some (Waking x))
@@ -180,6 +183,7 @@ taskThen : {w : HFunctor}
 taskThen g (Hosted k) = Hosted (\th -> g (k th))
 taskThen g (Spawn c x) = Spawn c (g x)
 taskThen g (Yield x) = Yield (g x)
+taskThen g (Wanted k) = Wanted (\b -> g (k b))
 taskThen g (NewWaker s) = NewWaker (someThen (makingThen g) s)
 taskThen g (Await s) = Await (someThen (awaitingThen g) s)
 taskThen g (Wake s) = Wake (someThen (wakingThen g) s)
@@ -815,6 +819,24 @@ yieldedBy hd mine go here fuel =
   if fuel > 0 then turnsGiven hd mine go here (fuel - 1)
   else did hd (lookedAround here) (\u -> turnsGiven hd mine go here fuelEach)
 
+anyIdle : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Bool
+anyIdle pool = do
+  searching <- Thread.get pool.searching
+  if searching > 0 then pure True
+  else do
+    sleepers <- Thread.get pool.asleep
+    pure (not (List.null sleepers))
+
+lacking : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
+lacking (Apart pool) = pure False
+lacking (Working pool self others) = do
+  idle <- anyIdle pool
+  if idle
+  then do
+    line <- hasLine self
+    pure (not line)
+  else pure False
+
 -- The handler
 --------------------------------------------------------------------------------
 
@@ -1019,6 +1041,7 @@ tasking hd mine =
         Hosted g -> k (g (MkHost th))
         Spawn c x -> spawnedBy hd mine k c x
         Yield x -> \here fuel -> yieldedBy hd mine (k x) here fuel
+        Wanted g -> \here fuel -> did hd (lacking here) (\b -> goingOn hd mine (k (g b)) here fuel)
         NewWaker s -> s (Go hd.M) (\a o -> madeBy hd k o)
         Await s -> s (Go hd.M) (\a o -> awaitedBy hd mine k o)
         Wake s -> s (Go hd.M) (\a o -> wokenBy hd mine k o)
@@ -1056,6 +1079,11 @@ spawn c =
 -- | The other tasks' turns, then this one's again.
 yield : {e w : HFunctor} -> {{ts : task w <: e}} -> Co e Unit
 yield = op (ts (Yield MkUnit)) val
+
+-- | Whether a worker is idle and this one has no task waiting for it to
+-- | take: what is spawned then is run at once, by that worker.
+wanted : {e w : HFunctor} -> {{ts : task w <: e}} -> Co e Bool
+wanted = op (ts (Wanted (\b -> b))) val
 
 -- | The task stops, once what `f` does with its waker is done, until the
 -- | waker is woken: what it was woken with.

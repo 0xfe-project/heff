@@ -25,6 +25,7 @@
 - std.thread.simulated: what is written on std.thread run in one thread, in an order drawn from a seed, so that an order that breaks it is found and found again: `Simulated.firstFailing 1000 holds c` (#231).
 - cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
 - task: light threads on every core that stop with `Task.park` and go on with `Task.wake`, for writing what threads wait for: cells, channels, answers (#233).
+- parallel: `Parallel.map f xs` and `Parallel.reduce f z xs` share the work among idle cores, and `Parallel.both l r` runs two computations at once; `onTasks` handles the effect `parallel` so (#237).
 - frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
 - std.port: `with _ := Port.input (File.open path) do ...` runs a body whose `readStdin` reads the file; `Port.both from to` redirects its output too (#223).
 
