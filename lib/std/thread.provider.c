@@ -237,17 +237,17 @@ static void th_atomic_let_go(void *x) {
   free(a);
 }
 static V th_get(ThAtomic *a) {
-  V v = atomic_load_explicit(&a->v, memory_order_acquire);
+  V v = atomic_load_explicit(&a->v, memory_order_seq_cst);
   if (!IS_OBJ(v)) return v;
   th_hold(a);
-  v = heff_dup(atomic_load_explicit(&a->v, memory_order_acquire));
+  v = heff_dup(atomic_load_explicit(&a->v, memory_order_seq_cst));
   th_release(a);
   return v;
 }
 static void th_set(ThAtomic *a, V v) {
   v = heff_share(v);
   th_hold(a);
-  V old = atomic_exchange_explicit(&a->v, v, memory_order_acq_rel);
+  V old = atomic_exchange_explicit(&a->v, v, memory_order_seq_cst);
   th_release(a);
   heff_drop(old);
 }
@@ -256,7 +256,7 @@ static int th_cas(ThAtomic *a, V seen, V v) {
   v = heff_share(v);
   th_hold(a);
   V was = seen;
-  int ok = atomic_compare_exchange_strong_explicit(&a->v, &was, v, memory_order_acq_rel, memory_order_acquire);
+  int ok = atomic_compare_exchange_strong_explicit(&a->v, &was, v, memory_order_seq_cst, memory_order_seq_cst);
   th_release(a);
   heff_drop(seen);
   if (ok) heff_drop(was);
@@ -264,18 +264,18 @@ static int th_cas(ThAtomic *a, V seen, V v) {
   return ok;
 }
 static V th_fetch_add(ThAtomic *a, V n) {
-  V old = atomic_load_explicit(&a->v, memory_order_acquire);
+  V old = atomic_load_explicit(&a->v, memory_order_seq_cst);
   for (;;) {
     int64_t sum;
     if (!IS_INT(old) || !IS_INT(n) || __builtin_add_overflow((int64_t)old, (int64_t)n - 1, &sum)) break;
-    if (atomic_compare_exchange_weak_explicit(&a->v, &old, (V)sum, memory_order_acq_rel, memory_order_acquire))
+    if (atomic_compare_exchange_weak_explicit(&a->v, &old, (V)sum, memory_order_seq_cst, memory_order_seq_cst))
       return old;
   }
   th_hold(a);
   for (;;) {
-    old = atomic_load_explicit(&a->v, memory_order_acquire);
+    old = atomic_load_explicit(&a->v, memory_order_seq_cst);
     V sum = heff_share(heff_intAdd(heff_dup(old), heff_dup(n)));
-    if (atomic_compare_exchange_strong_explicit(&a->v, &old, sum, memory_order_acq_rel, memory_order_acquire))
+    if (atomic_compare_exchange_strong_explicit(&a->v, &old, sum, memory_order_seq_cst, memory_order_seq_cst))
       break;
     heff_drop(sum);
   }
