@@ -103,6 +103,7 @@ type St =
   , inlined : Int
   , shallow : Bool
   , tickets : OrdMap.OrdMap String Int
+  , undone : OrdMap.OrdMap String (OrdMap.OrdMap String Unit)
   }
 
 withSafe : String -> St -> St
@@ -2129,10 +2130,51 @@ roundOf g (Just b) = do
     pure (Just b)
 roundOf g Nothing = pure Nothing
 
+shapeKey : IR.Expr -> String
+shapeKey e =
+  let vars = varsInWorklist Nil [e] in
+  Spec.keyIn vars e ^ String.join "" (List.map (\v -> if IR.isCont v then "k" else "v") vars)
+
+called : IR.Expr -> String
+called (EApp (EGlobal g) _) = g
+called (EApp (EProj (EGlobal g) l _ _) _) = g ^ "." ^ l
+called _ = ""
+
+undoneBefore : St -> IR.Expr -> Bool
+undoneBefore s orig = case OrdMap.lookup (called orig) s.undone of
+  Just keys -> OrdMap.member (shapeKey orig) keys
+  Nothing -> False
+
+undoneNow : IR.Expr -> St -> St
+undoneNow orig s =
+  { s
+  | undone =
+      OrdMap.insert
+        (called orig)
+        (OrdMap.insert
+           (shapeKey orig)
+           MkUnit
+           (fromMaybe OrdMap.empty (OrdMap.lookup (called orig) s.undone)))
+        s.undone
+  }
+
+-- | an inlining undone is not tried again on a call alike but for the
+-- | names of its variables
+tryOnce : IR.Expr -> M IR.Expr -> M IR.Expr
+tryOnce orig m = do
+  s <- get
+  if s.shallow then m
+  else if undoneBefore s orig then pure orig
+  else do
+    e <- m
+    st <- get
+    if st.inlined == s.inlined && st.supply /= s.supply then put (undoneNow orig st) else pure MkUnit
+    pure e
+
 -- | a copy called, given something to compute with: inlined, if it
 -- | may be (`knownCopy`) and that makes the code no bigger than a little
 copyCall : SK -> IR.Expr -> String -> List IR.Expr -> M IR.Expr
-copyCall r f g argv = do
+copyCall r f g argv = tryOnce (mkApp f argv) do
   s <- get
   known <- roundOf g (worthIt s.sp argv (knownCopy s g argv))
   mb <- copyIfFueled known
@@ -2636,6 +2678,7 @@ ownSt = \s ->
       , plain = OrdMap.empty
       , sp.count = 0
       , unrolled = OrdMap.empty
+      , undone = OrdMap.empty
       , shallow = False
       }
     )
@@ -2652,6 +2695,7 @@ backTo saved = \s ->
       , sp.count = saved.sp.count
       , sp.off = saved.sp.off
       , unrolled = saved.unrolled
+      , undone = saved.undone
       , inlined = saved.inlined
       , shallow = saved.shallow
       }
@@ -3976,6 +4020,29 @@ matchApplied r s arms argv =
   then pushBound r s arms argv
   else followerPushed r s arms argv
 
+-- judged by what the application comes to, not by the field's size nor
+-- by what was inlined in it (`attemptHeld`)
+fieldApplied : SK
+             -> IR.Expr
+             -> String
+             -> String
+             -> List String
+             -> IR.FieldTy
+             -> List IR.Expr
+             -> M IR.Expr
+fieldApplied r f g l sh t argv = do
+  mb <- known g
+  case mb of
+    Just b ->
+      attemptHeld (clauseBudget argv) (mkApp f argv) (do
+        h <- r.project l sh t b
+        r.applyTo (prunedCopy h argv) argv)
+    Nothing -> do
+      mv <- knownField g l
+      case mv of
+        Just v -> attemptHeld (clauseBudget argv) (mkApp f argv) (r.applyTo v argv)
+        Nothing -> pure (mkApp f argv)
+
 -- | an application of simplified parts
 simplifyApply : SK -> IR.Expr -> List IR.Expr -> M IR.Expr
 simplifyApply r f argv =
@@ -4006,21 +4073,9 @@ simplifyApply r f argv =
       s <- get
       as1 <- handedFields s argv
       e1 <- callOf r f g as1 (OrdMap.lookup g s.defs)
-      specAfter r g as1 e1
-    -- judged by what the application comes to, not by the field's size nor
-    -- by what was inlined in it (`attemptHeld`)
-    EProj (EGlobal g) l sh t -> do
-      mb <- known g
-      case mb of
-        Just b ->
-          attemptHeld (clauseBudget argv) (mkApp f argv) (do
-            h <- r.project l sh t b
-            r.applyTo (prunedCopy h argv) argv)
-        Nothing -> do
-          mv <- knownField g l
-          case mv of
-            Just v -> attemptHeld (clauseBudget argv) (mkApp f argv) (r.applyTo v argv)
-            Nothing -> pure (mkApp f argv)
+      st <- get
+      if st.inlined > s.inlined then pure e1 else specAfter r g as1 e1
+    EProj (EGlobal g) l sh t -> tryOnce (mkApp f argv) (fieldApplied r f g l sh t argv)
     EProj (EApp (EGlobal g) bs) l sh t -> do
       s <- get
       if builtBy s.sp.all (EApp (EGlobal g) bs)
@@ -4824,6 +4879,7 @@ initSt n0 sg kp =
   , inlined = 0
   , shallow = False
   , tickets = OrdMap.empty
+  , undone = OrdMap.empty
   }
 
 -- | each definition, in order, simplified; what is inlined is taken
