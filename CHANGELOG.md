@@ -20,6 +20,7 @@
 - A call made last is one in C also where its function ends by calling a continuation: a thread of cml that waited for 60,000 timers, one after another, overflowed its stack (#242).
 - Tasks stored by a scheduler and run later take as long under 16 handlers as under one, and compile several times faster (#227).
 - A row of `if`s under several handlers, with `recover` or without, takes no more allocations than under none, and no longer takes time to compile that doubles with each `if` (#227).
+- A recursion that runs the rest of itself under one more handler each step compiles: the compiler never finished (#227).
 
 ### Library
 
