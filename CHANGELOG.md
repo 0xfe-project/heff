@@ -30,6 +30,7 @@
 - task: light threads on every core that stop with `Task.park` and go on with `Task.wake`, for writing what threads wait for: cells, channels, answers (#233).
 - frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
 - std.port: `with _ := Port.input (File.open path) do ...` runs a body whose `readStdin` reads the file; `Port.both from to` redirects its output too (#223).
+- boc: `parMap` no longer takes time and memory that grow with the square of the list where the cores are few (#245).
 
 ## 0.9.3
 
