@@ -51,11 +51,9 @@ the evidence in scope that says where `h` is in `e`: in
 `exception FileError <+> e`, `c`'s
 `fx : exception FileError <: exception FileError <+> e` is
 `\p -> InL p`, and its `io` is `\p -> InR (io p)`, through the `io` in
-scope. A place of `h` in the world as it is comes before one through the
-evidence in scope: in a world `state Int <+> e`, as `Pair.run`'s
-computation's, `get` is the first's, whatever `e` has. An effect in no
-place of the world is E0355; in more than one, E0356 (give the evidence
-there); an argument that is no `h <: e`, given `(x := _)`, or a world
+scope. An effect in no place of the world is E0355; in more than one,
+E0356, unless it is [covering](#effects-that-cover-an-outer-one); an
+argument that is no `h <: e`, given `(x := _)`, or a world
 not known where the call is, E0357. The world must be known, not the
 effect's parameters: `state ?s <: state Int <+> e` is found by the one
 leaf `state ?s` fits, which says `s` is `Int`; so a `get` needs no
@@ -73,8 +71,38 @@ A value of `h <: e` is a function, and shows where `h` is in `e`:
 
 `<+>` groups to the left, and `<:` binds looser than it: `h <+> k <+> j`
 is `(h <+> k) <+> j`, and `h <: h <+> k` is `h <: (h <+> k)`. Give it by
-hand only where heff cannot choose: an effect in two places of the
-world.
+hand only where heff cannot choose, or for an outer effect that is
+covered.
+
+### Effects that cover an outer one
+
+An effect is in a world once, unless it is marked `@covering` where it is
+defined:
+
+```haskell
+@covering
+state : (s : Type) -> HFunctor
+```
+
+Of a covering effect in more than one place of the world, the innermost
+is meant: the leftmost, as handlers and `with` add theirs on the left.
+In `Pair.run 1 (Pair.run 2 c)`, `c`'s `get` gives 2, and what is printed
+in a `Port.output` within another goes to the inner file.
+
+- A place of the effect in the world as it is comes before one through
+  the evidence in scope: in `state Int <+> e`, `get` is the first's,
+  whatever `e` has.
+- It covers what is the same as it, parameters too: `state Int` does not
+  cover `state Bool`. Where the parameter is not known and more than one
+  place fits, it is E0356.
+- The outer one is reached by its evidence: `get (ev := \p -> InR (InL p))`.
+
+An effect not marked, such as `boc`, is E0356 in two places, one of them
+through the evidence in scope too: in `boc <+> e` where `boc <: e` is in
+scope. Where nothing in scope says that `e` has it, heff cannot tell.
+
+The library's covering effects are `state`, `exception`, `yielding` and
+`stdio`.
 
 ## Defining an effect
 
