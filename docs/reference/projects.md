@@ -220,10 +220,13 @@ build = do
       "proved"
       { inputs = ["proof"]
       , outputs = ["src/hello/below.hf"]
-      , run = [{ command = "cute", args = ["check", "proof/Below.ct"] }]
+      , run = [{ command = "cute@0.7.4", args = ["check", "proof/Below.ct"] }]
       }
   pure MkUnit
 ```
+
+`cute@0.7.4` is that version of cute, whichever else are installed:
+`heff install github.com/0xfe-project/cute@0.7.4` puts it there.
 
 `heff build` makes every step that needs no program before it checks the
 modules, and `heff test`, `heff bench` and `heff run`, started at the
@@ -265,5 +268,5 @@ The modules of `src/` are checked once the steps that programs need are
 done, so a step can make a module.
 
 A required package's `build.hf` is never run, nor read: requiring a
-package runs none of its code while building. `heff install DIR` does run
-the one at DIR's root, as it runs the build of any project it is given.
+package runs none of its code while building. `heff install` does run
+the one at the root of the project or package it is given.

@@ -1,0 +1,237 @@
+-- `heff install PATH@VERSION`: a version of a package built in a
+-- directory of its own in the heff home, with what its programs ship,
+-- and run from the home's bin/ as `cute@0.6.1`, or as `cute@0.6`, the
+-- newest 0.6 installed.
+module heff.build.versions
+
+import co
+import custodian as Custodian
+import exception
+import heff.build.commands as Commands
+import heff.build.fetch as Fetch
+import heff.build.graph as Graph
+import heff.build.identity as Identity
+import heff.build.project as Project
+import heff.lsp.report as Report
+import heff.util.files as Files
+import heff.util.hostpath as HostPath
+import std.filesystem
+import std.io
+import std.path as Path
+import std.process
+import std.progress as Progress
+import std.reactor as Reactor
+import string as String
+
+fails : {e : HFunctor} -> {{io : stdio <: e}} -> {{sys : process <: e}} -> String -> Co e Unit
+fails why = do
+  printErr ("heff install: " ^ why)
+  exit 1
+
+-- | >>> series "0.6.1"
+-- | "0.6"
+series : String -> String
+series v = String.join "." (List.take 2 (String.split "." v))
+
+-- | >>> isSeries "0.6"
+-- | True
+-- | >>> isSeries "0.6.1"
+-- | False
+-- | >>> isSeries "main"
+-- | False
+isSeries : String -> Bool
+isSeries v = List.length (String.split "." v) == 2 && Project.isVersion (v ^ ".0")
+
+-- | >>> newestIn "0.6" ["0.6.9", "0.6.10", "0.7.0"]
+-- | Just "0.6.10"
+-- | >>> newestIn "0.5" ["0.6.9"]
+-- | Nothing
+newestIn : String -> List String -> Maybe String
+newestIn s vs =
+  List.foldl
+    (\best v ->
+       if Project.isVersion v
+          && series v == s
+          && maybe True (\b -> Project.newer v b) best
+       then Just v
+       else best)
+    Nothing
+    vs
+
+-- | >>> programNamed "cute.exe"
+-- | "cute"
+programNamed : String -> String
+programNamed file =
+  if String.endsWith ".exe" file then String.slice 0 (String.length file - 4) file else file
+
+-- | the text of the file that runs a program of a version, found from
+-- | the bin/ the file is in, so that the home may be moved
+-- | >>> starting Posix "x.org/tool" "0.6.1" "tool"
+-- | "#!/bin/sh\nexec \"${0%/*}/../versions/x.org/tool/0.6.1/bin/tool\" \"$@\"\n"
+starting : Path.Style -> String -> String -> String -> String
+starting Windows path v file =
+  "@\"%~dp0..\\versions\\"
+  ^ HostPath.fromSlashes Windows (path ^ "/" ^ v ^ "/bin/" ^ file)
+  ^ "\" %*\r\n"
+starting _ path v file =
+  "#!/bin/sh\nexec \"${0%/*}/../versions/"
+  ^ path
+  ^ "/"
+  ^ v
+  ^ "/bin/"
+  ^ file
+  ^ "\" \"$@\"\n"
+
+startedAs : Path.Style -> String -> String
+startedAs Windows name = name ^ ".cmd"
+startedAs _ name = name
+
+type Named = { name : String, file : String, version : String }
+
+-- | `cute@0.6.1`, and `cute@0.6` where no newer 0.6 is installed
+namesOf : String -> List String -> String -> List Named
+namesOf v installed file =
+  let at : String -> Named = \which ->
+      { name = programNamed file ^ "@" ^ which, file = file, version = v }
+  in
+  at v
+  :: (if newestIn (series v) installed == Just v then [at (series v)] else Nil)
+
+placed : {e : HFunctor}
+       -> {{io : stdio <: e}}
+       -> {{sys : process <: e}}
+       -> {{disk : filesystem <: e}}
+       -> Path.Style
+       -> String
+       -> String
+       -> List Named
+       -> Co e Unit
+placed st bin path [] = pure MkUnit
+placed st bin path (n :: rest) = do
+  let to = HostPath.join st bin (startedAs st n.name)
+  let fresh = HostPath.join st bin ("." ^ n.name ^ ".new")
+  written <- Files.writeFile fresh (starting st path n.version n.file)
+  runs <- if written then Files.runnable fresh else pure False
+  there <- if runs then Files.replace fresh to else pure False
+  if there
+  then do
+    print ("installed " ^ to)
+    placed st bin path rest
+  else fails ("cannot write " ^ to)
+
+withPrograms : {e : HFunctor}
+             -> {{disk : filesystem <: e}}
+             -> Path.Style
+             -> String
+             -> List String
+             -> Co e (List String)
+withPrograms st versions [] = pure Nil
+withPrograms st versions (v :: rest) = do
+  programs <- Files.readDirectory (HostPath.join st (HostPath.join st versions v) "bin")
+  others <- withPrograms st versions rest
+  pure (maybe others (\_ -> v :: others) programs)
+
+-- | the versions installed: one whose build failed has no programs
+installedOf : {e : HFunctor}
+            -> {{disk : filesystem <: e}}
+            -> Path.Style
+            -> String
+            -> Co e (List String)
+installedOf st versions = do
+  there <- Files.readDirectory versions
+  withPrograms st versions (fromMaybe Nil there)
+
+versionFor : {e : HFunctor}
+           -> {{sys : process <: e}}
+           -> {{prog : Progress.progress <: e}}
+           -> String
+           -> String
+           -> Co e (Either String String)
+versionFor path asked =
+  if Project.isVersion asked then pure (Right asked)
+  else if isSeries asked
+  then do
+    found <- Fetch.newestTag path (\v -> series v == asked)
+    pure (case found of
+      Left why -> Left why
+      Right (Just v) -> Right v
+      Right Nothing -> Left (path ^ " has no version " ^ asked))
+  else pure (Left ("`" ^ asked ^ "` is not a version, such as 0.6.1 or 0.6"))
+
+built : {e : HFunctor}
+      -> {{self : Identity.identity <: e}}
+      -> {{io : stdio <: e}}
+      -> {{sys : process <: e}}
+      -> {{disk : filesystem <: e}}
+      -> {{rep : Report.report <: e}}
+      -> {{prog : Progress.progress <: e}}
+      -> {{rx : Reactor.reactor <: e}}
+      -> {{ex : exception ProcessError <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Path.Style
+      -> String
+      -> String
+      -> String
+      -> Co e Unit
+built st home path v = do
+  let versions = HostPath.join st home (HostPath.fromSlashes st ("versions/" ^ path))
+  let own = HostPath.join st versions v
+  let source = HostPath.join st own "source"
+  let bin = HostPath.join st home "bin"
+  _ <- Files.remove source
+  _ <- Files.makeDirectory own
+  fetching <- Progress.start Progress.root ("fetching " ^ path ^ " " ^ v) 0
+  cloned <- Fetch.versionCloned path v source
+  Progress.end fetching
+  case cloned of
+    Just why -> do
+      _ <- Files.remove source
+      fails why
+    Nothing -> do
+      _ <- setWorkingDir (Path.parse source)
+      Fetch.requiredFetched
+      Graph.installedIn st "." own (\src t -> do
+        _ <- setWorkingDir (Path.parse home)
+        _ <- Files.remove source
+        files <- Files.readDirectory t.bin
+        installed <- installedOf st versions
+        _ <- Files.makeDirectory bin
+        placed
+            st
+            bin
+            path
+            (List.concatMap
+               (namesOf v installed)
+               (List.keepIf
+                  (\n -> not (String.startsWith "." n))
+                  (fromMaybe Nil files)))
+        Commands.onPathHint st bin)
+
+-- | the project in the directory `said` names, or else the version of
+-- | the package it names, `PATH@VERSION`
+installCmd : {e : HFunctor}
+           -> {{self : Identity.identity <: e}}
+           -> {{io : stdio <: e}}
+           -> {{sys : process <: e}}
+           -> {{disk : filesystem <: e}}
+           -> {{rep : Report.report <: e}}
+           -> {{prog : Progress.progress <: e}}
+           -> {{rx : Reactor.reactor <: e}}
+           -> {{ex : exception ProcessError <: e}}
+           -> {{cu : Custodian.custodian <: e}}
+           -> String
+           -> Co e Unit
+installCmd said = do
+  directory <- Files.readDirectory said
+  case (directory, Fetch.specOf said) of
+    (Nothing, (path, Just asked)) -> do
+      st <- Commands.styleNow
+      given <- Commands.heffHome
+      cwd <- Commands.cwdNow
+      v <- versionFor path asked
+      case v of
+        Left why -> fails why
+        Right ver -> case Project.majorMismatch path ver of
+          Just why -> fails (path ^ ": " ^ why)
+          Nothing -> built st (HostPath.join st cwd given) path ver
+    _ -> Graph.installCmd said
