@@ -1,0 +1,849 @@
+-- std.thread's effect with every thread run in one, in an order drawn
+-- from a seed: a library written on std.thread runs unchanged, and an
+-- order that breaks it is found by trying seeds, and found again by the
+-- seed.  Import it by a name, `import std.thread.simulated as Simulated`.
+--
+-- ```haskell
+-- import co
+-- import std.io
+-- import std.thread as Thread
+-- import std.thread.simulated as Simulated
+--
+-- -- | 1 added by a `get` and a `set`, between which another may add
+-- adding : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Thread.Atomic Int -> Co e Unit
+-- adding counter = do
+--   n <- Thread.get counter
+--   Thread.set counter (n + 1)
+--
+-- twice : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e Int
+-- twice = do
+--   counter <- Thread.newAtomic 0
+--   with s := Thread.scope do
+--     _ <- Thread.spawn s (adding counter)
+--     _ <- Thread.spawn s (adding counter)
+--     pure ()
+--   Thread.get counter
+--
+-- isTwo : Simulated.Ending Int -> Bool
+-- isTwo (Finished n) = n == 2
+-- isTwo _ = False
+--
+-- -- | says a seed, and `Finished (1)`
+-- main : Co (Thread.thread <+> stdio) Unit
+-- main = do
+--   found <- Simulated.firstFailing 100 isTwo twice
+--   print (debug found)
+-- ```
+--
+-- After each operation the others may see, the thread that goes on is
+-- drawn from all that can.  A `signal` wakes one drawn from those that
+-- wait, and a mutex let go of is anyone's to lock.  `cores` is 1 to 4, by
+-- the seed.
+--
+-- The clock begins at 0 and is no real one: each `elapsed` takes a
+-- microsecond, and where no thread can go on, it jumps to the first
+-- `waitFor` to run out.  Nothing waits for real.
+--
+-- What is found is an order of the operations, one after another.  What
+-- the machine's memory shows two threads at once is not; nor does a
+-- `wait` here end with no signal.  A computation that an operation of
+-- another effect holds runs to its end by itself: where it must wait for
+-- another thread, it abandons.
+
+module std.thread.simulated (Ending(..), run, firstFailing, instanceDebugEnding)
+
+import co
+import std.ordmap as OrdMap
+import std.random as Random
+import std.thread as Thread
+import string as String
+
+-- | How a run ended: with its answer; abandoned, or stopped for a misuse
+-- | (a mutex locked twice), with why; every thread waiting for another,
+-- | with what each waits for; or still going after `steps` operations.
+data Ending a = Finished a | Abandoned String | Stuck String | Endless
+
+-- | An ending, as the source writes it.
+instance instanceDebugEnding : {a : Type} -> {{shows : Debug a}} -> Debug (Ending a)
+instanceDebugEnding = { debug = written }
+  where
+  written : Ending a -> String
+  written (Finished x) = "Finished (" ^ debug x ^ ")"
+  written (Abandoned why) = "Abandoned (" ^ debug why ^ ")"
+  written (Stuck why) = "Stuck (" ^ debug why ^ ")"
+  written Endless = "Endless"
+
+type Turn (n : Type -> Type) = Unit -> n Unit
+
+Tasked : (Type -> Type) -> Type -> Type
+Tasked n a = (a -> Turn n) -> Turn n
+
+data Waits
+  = Going
+  | ForMutex Int
+  | ForCondition Int (Maybe Int)
+  | ForThread Int
+  | ForCrew Int
+
+type Fiber (n : Type -> Type) =
+  { number : Int
+  , waits : Waits
+  , goOn : Turn n
+  , catchers : List (String -> Turn n)
+  }
+
+type Crewed = { live : Int, failed : Maybe String, cancelled : Bool }
+
+data Halt = Misused String | Locked String | Long
+
+type Machine (n : Type -> Type) =
+  { random : Random.Random
+  , now : Int
+  , made : Int
+  , spawned : Int
+  , left : Int
+  , running : Fiber n
+  , ready : List (Fiber n)
+  , parked : List (Fiber n)
+  , held : OrdMap.OrdMap Int Int
+  , crews : OrdMap.OrdMap Int Crewed
+  , alone : Bool
+  , halted : Maybe Halt
+  }
+
+-- The machine
+--------------------------------------------------------------------------------
+
+noCrew : Crewed
+noCrew = { live = 0, failed = Nothing, cancelled = False }
+
+crewOf : {n : Type -> Type} -> Int -> Machine n -> Crewed
+crewOf w m = OrdMap.lookupOr w noCrew m.crews
+
+withCrew : {n : Type -> Type} -> Int -> (Crewed -> Crewed) -> Machine n -> Machine n
+withCrew w f m = { m | crews = OrdMap.insert w (f (crewOf w m)) m.crews }
+
+joinedBy : Crewed -> Crewed
+joinedBy w = { w | live = w.live + 1 }
+
+leftBy : Maybe String -> Crewed -> Crewed
+leftBy Nothing w = { w | live = w.live - 1 }
+leftBy (Just why) w =
+  { live = w.live - 1, failed = Just (fromMaybe why w.failed), cancelled = True }
+
+going : {n : Type -> Type} -> Fiber n -> Fiber n
+going f = { f | waits = Going }
+
+woken : {n : Type -> Type} -> (Waits -> Bool) -> Machine n -> Machine n
+woken wakes m = case List.partition (\(f : Fiber n) -> wakes f.waits) m.parked of
+  ([], rest) -> m
+  (up, rest) -> { m | ready = List.append (List.map going up) m.ready, parked = rest }
+
+isMutex : Int -> Waits -> Bool
+isMutex mu (ForMutex k) = mu == k
+isMutex mu _ = False
+
+isCondition : Int -> Waits -> Bool
+isCondition cd (ForCondition k until) = cd == k
+isCondition cd _ = False
+
+isThread : Int -> Waits -> Bool
+isThread t (ForThread k) = t == k
+isThread t _ = False
+
+isCrew : Int -> Waits -> Bool
+isCrew w (ForCrew k) = w == k
+isCrew w _ = False
+
+deadline : Waits -> Maybe Int
+deadline (ForCondition cd until) = until
+deadline _ = Nothing
+
+isDue : Int -> Waits -> Bool
+isDue now waits = maybe False (\t -> t <= now) (deadline waits)
+
+clockAt : {n : Type -> Type} -> Int -> Machine n -> Machine n
+clockAt now m = woken (isDue now) { m | now = now }
+
+takenAt : {a : Type} -> Int -> List a -> Maybe (a, List a)
+takenAt i [] = Nothing
+takenAt 0 (x :: xs) = Just (x, xs)
+takenAt i (x :: xs) = case takenAt (i - 1) xs of
+  Just (y, ys) -> Just (y, x :: ys)
+  Nothing -> Nothing
+
+signalled : {n : Type -> Type} -> Int -> Machine n -> Machine n
+signalled cd m = case List.partition (\(f : Fiber n) -> isCondition cd f.waits) m.parked of
+  ([], rest) -> m
+  (waiting, rest) -> case Random.below m.random (List.length waiting) of
+    (i, random) -> case takenAt i waiting of
+      Nothing -> m
+      Just (one, others) ->
+        { m
+        | random = random
+        , ready = going one :: m.ready
+        , parked = List.append others rest
+        }
+
+unheld : {n : Type -> Type} -> Int -> Machine n -> Machine n
+unheld mu m = woken (isMutex mu) { m | held = OrdMap.delete mu m.held }
+
+holds : {n : Type -> Type} -> Int -> Machine n -> Bool
+holds mu m = maybe False (\t -> t == m.running.number) (OrdMap.lookup mu m.held)
+
+waitSaid : OrdMap.OrdMap Int Int -> Waits -> String
+waitSaid held Going = "nothing"
+waitSaid held (ForMutex mu) =
+  "a mutex" ^ maybe "" (\t -> " held by thread " ^ show t) (OrdMap.lookup mu held)
+waitSaid held (ForCondition cd until) = "a condition"
+waitSaid held (ForThread t) = "thread " ^ show t
+waitSaid held (ForCrew w) = "its scope's threads"
+
+stuckSaid : {n : Type -> Type} -> Machine n -> String
+stuckSaid m =
+  String.join
+    ", "
+    (List.map
+       (\(f : Fiber n) -> "thread " ^ show f.number ^ " waits for " ^ waitSaid m.held f.waits)
+       (List.sortOn (\(f : Fiber n) -> f.number) m.parked))
+
+haltedBy : {n : Type -> Type} -> Halt -> Machine n -> Machine n
+haltedBy halt m = { m | halted = Just halt }
+
+drawn : {n : Type -> Type} -> Machine n -> Machine n
+drawn m = case Random.below m.random (List.length m.ready) of
+  (i, random) -> case takenAt i m.ready of
+    Nothing -> m
+    Just (one, others) -> { m | random = random, left = m.left - 1, running = one, ready = others }
+
+chosen : {n : Type -> Type} -> Machine n -> Machine n
+chosen m =
+  if m.left <= 0 then haltedBy Long m
+  else if not (List.null m.ready) then drawn m
+  else case List.minimum (List.mapMaybe (\(f : Fiber n) -> deadline f.waits) m.parked) of
+    Nothing -> haltedBy (Locked (stuckSaid m)) m
+    Just t -> drawn (clockAt (max t m.now) m)
+
+started : {n : Type -> Type} -> Turn n -> Machine n -> Machine n
+started go m = { m | running = { m.running | goOn = go } }
+
+-- Going on
+--------------------------------------------------------------------------------
+
+did : {w : HFunctor} -> {a b : Type} -> (hd : Handler w) -> Co w a -> (a -> hd.M b) -> hd.M b
+did hd c f = hd.bind (handle hd c) f
+
+abandoned : {w : HFunctor} -> {a : Type} -> (hd : Handler w) -> String -> hd.M a
+abandoned hd why = handle hd (later (\u -> abandonWith why))
+
+wentTo : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> (hd : Handler w)
+       -> Thread.Atomic (Machine hd.M)
+       -> Machine hd.M
+       -> hd.M Unit
+wentTo hd sim m =
+  did hd (Thread.set sim m) (\u -> case m.halted of
+    Nothing -> m.running.goOn MkUnit
+    Just halt -> hd.ret MkUnit)
+
+switched : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> Machine hd.M
+         -> hd.M Unit
+switched hd sim m = wentTo hd sim (maybe (chosen m) (\halt -> m) m.halted)
+
+yielding : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> Machine hd.M
+         -> Turn hd.M
+         -> hd.M Unit
+yielding hd sim m go =
+  if m.alone then did hd (Thread.set sim m) go
+  else switched hd sim { m | ready = { m.running | goOn = go } :: m.ready }
+
+waitingElsewhere : String
+waitingElsewhere = "std.thread.simulated: a wait in a computation another effect's operation holds"
+
+parkedFor : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Thread.Atomic (Machine hd.M)
+          -> Machine hd.M
+          -> Waits
+          -> Turn hd.M
+          -> hd.M Unit
+parkedFor hd sim m waits go =
+  if m.alone then abandoned hd waitingElsewhere
+  else switched hd sim { m | parked = { m.running | waits = waits, goOn = go } :: m.parked }
+
+misused : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> String
+        -> hd.M Unit
+misused hd sim why =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       did
+         hd
+         (Thread.set sim (haltedBy (Misused why) m))
+         (\u -> if m.alone then abandoned hd why else hd.ret MkUnit))
+
+foreign : String
+foreign = "std.thread.simulated: what was made outside the run, used in it"
+
+stepped : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> (Machine hd.M -> Machine hd.M)
+        -> Turn hd.M
+        -> Turn hd.M
+stepped hd sim f go u = did hd (Thread.get sim) (\m -> yielding hd sim (f m) go)
+
+seen : {w : HFunctor}
+     -> {a : Type}
+     -> {{th : Thread.thread <: w}}
+     -> (hd : Handler w)
+     -> Thread.Atomic (Machine hd.M)
+     -> Co w a
+     -> (a -> Turn hd.M)
+     -> Turn hd.M
+seen hd sim c k u = did hd c (\v -> did hd (Thread.get sim) (\m -> yielding hd sim m (k v)))
+
+numbered : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> (Int -> Turn hd.M)
+         -> Turn hd.M
+numbered hd sim k u =
+  did hd (Thread.get sim) (\m -> did hd (Thread.set sim { m | made = m.made + 1 }) (k m.made))
+
+-- Mutexes and conditions
+--------------------------------------------------------------------------------
+
+locking : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> Int
+        -> Turn hd.M
+        -> Turn hd.M
+locking hd sim mu go u =
+  did hd (Thread.get sim) (\m -> case OrdMap.lookup mu m.held of
+    Nothing -> yielding hd sim { m | held = OrdMap.insert mu m.running.number m.held } go
+    Just t ->
+      if t == m.running.number
+      then misused hd sim "std.thread: a mutex locked by the thread holding it"
+      else parkedFor hd sim m (ForMutex mu) (locking hd sim mu go))
+
+unlocking : {w : HFunctor}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Thread.Atomic (Machine hd.M)
+          -> Int
+          -> Turn hd.M
+          -> Turn hd.M
+unlocking hd sim mu go u =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       if holds mu m then yielding hd sim (unheld mu m) go
+       else misused hd sim "std.thread: a mutex unlocked by a thread not holding it")
+
+waiting : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> Int
+        -> Int
+        -> Maybe Int
+        -> Turn hd.M
+        -> Turn hd.M
+waiting hd sim cd mu most go u =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       if holds mu m
+       then parkedFor
+           hd
+           sim
+           (unheld mu m)
+           (ForCondition cd (maybe Nothing (\ns -> Just (m.now + max 0 ns)) most))
+           (locking hd sim mu go)
+       else misused hd sim "std.thread: a wait on a mutex the thread does not hold")
+
+-- Threads
+--------------------------------------------------------------------------------
+
+threadEnded : {n : Type -> Type} -> Int -> Int -> Maybe String -> Machine n -> Machine n
+threadEnded t crew why m =
+  let m2 = woken (isThread t) (withCrew crew (leftBy why) m) in
+  if (crewOf crew m2).live == 0 then woken (isCrew crew) m2 else m2
+
+endedAs : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> Int
+        -> Int
+        -> Thread.Atomic (Maybe (Either String a))
+        -> Either String a
+        -> Turn hd.M
+endedAs hd sim t crew cell end u =
+  did
+    hd
+    (Thread.set cell (Just end))
+    (\u ->
+       did
+         hd
+         (Thread.get sim)
+         (\m ->
+            switched
+              hd
+              sim
+              (threadEnded t crew (Either.fold (\why -> Just why) (\v -> Nothing) end) m)))
+
+spawnedBy : {w : HFunctor}
+          -> {x a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Thread.Atomic (Machine hd.M)
+          -> (x -> Turn hd.M)
+          -> Thread.Spawning (Tasked hd.M) x a
+          -> Turn hd.M
+spawnedBy hd sim k (MkSpawning (NumberedCrew crew) body g) = \u ->
+    did
+      hd
+      (Thread.get sim)
+      (\m ->
+         did
+           hd
+           (Thread.newAtomic (Nothing : Maybe (Either String a)))
+           (\cell ->
+              let t = m.spawned + 1 in
+              let ends = endedAs hd sim t crew cell in
+              let fiber : Fiber hd.M =
+                { number = t
+                , waits = Going
+                , goOn = \u -> body (\v -> ends (Right v)) MkUnit
+                , catchers = [\why -> ends (Left why)]
+                }
+              in
+              stepped
+                hd
+                sim
+                (\m -> { withCrew crew joinedBy m | spawned = t, ready = fiber :: m.ready })
+                (k (g (NumberedThread t cell)))
+                MkUnit))
+spawnedBy hd sim k (MkSpawning crew body g) = \u -> misused hd sim foreign
+
+joining : {w : HFunctor}
+        -> {x a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> (x -> Turn hd.M)
+        -> Thread.Joining x a
+        -> Turn hd.M
+joining hd sim k (MkJoining (NumberedThread t cell) g) u =
+  did hd (Thread.get cell) (\end -> case end of
+    Just (Right v) -> stepped hd sim (\m -> m) (k (g v)) MkUnit
+    Just (Left why) -> abandoned hd why
+    Nothing ->
+      did
+        hd
+        (Thread.get sim)
+        (\m ->
+           parkedFor
+             hd
+             sim
+             m
+             (ForThread t)
+             (joining hd sim k (MkJoining (NumberedThread t cell) g))))
+joining hd sim k (MkJoining t g) u = misused hd sim foreign
+
+crewEnding : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Thread.Atomic (Machine hd.M)
+           -> Int
+           -> (Maybe String -> Turn hd.M)
+           -> Turn hd.M
+crewEnding hd sim crew k u =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       let w = crewOf crew m in
+       if w.live == 0 then yielding hd sim m (k w.failed)
+       else parkedFor hd sim m (ForCrew crew) (crewEnding hd sim crew k))
+
+-- What holds a computation
+--------------------------------------------------------------------------------
+
+aloneSet : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> Bool
+         -> Co w Unit
+aloneSet hd sim alone = do
+  m <- Thread.get sim
+  Thread.set sim { m | alone = alone }
+
+answerOf : {w : HFunctor} -> {a : Type} -> Maybe a -> Co w a
+answerOf (Just x) = pure x
+answerOf Nothing = later (\u -> abandonWith waitingElsewhere)
+
+byItself : {w : HFunctor}
+         -> {a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> Tasked hd.M a
+         -> hd.M a
+byItself hd sim c =
+  did
+    hd
+    (Thread.get sim)
+    (\before ->
+       did
+         hd
+         (Thread.newAtomic (Nothing : Maybe a))
+         (\cell ->
+            did
+              hd
+              (aloneSet hd sim True)
+              (\u ->
+                 hd.bind
+                   (c (\x u -> handle hd (Thread.set cell (Just x))) MkUnit)
+                   (\u ->
+                      did
+                        hd
+                        (aloneSet hd sim before.alone)
+                        (\u -> did hd (Thread.get cell) (\r -> handle hd (answerOf r)))))))
+
+triedIn : {w : HFunctor}
+        -> {a : Type}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> (Unit -> hd.M a)
+        -> hd.M (Either String a)
+triedIn hd c = hd.malg (th (Running (Tried (\r use -> use a (MkTrying c (\end -> end))))))
+
+caughtBy : {n : Type -> Type} -> (String -> Turn n) -> Machine n -> Machine n
+caughtBy catcher m = { m | running = { m.running | catchers = catcher :: m.running.catchers } }
+
+uncaught : {n : Type -> Type} -> Machine n -> Machine n
+uncaught m = { m | running = { m.running | catchers = List.drop 1 m.running.catchers } }
+
+tryingBy : {w : HFunctor}
+         -> {x a : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> (x -> Turn hd.M)
+         -> Thread.Trying (Tasked hd.M) x a
+         -> Turn hd.M
+tryingBy hd sim k (MkTrying c g) u =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       if m.alone
+       then hd.bind
+           (triedIn hd (\u -> byItself hd sim (c MkUnit)))
+           (\r -> did hd (aloneSet hd sim True) (k (g r)))
+       else did
+           hd
+           (Thread.set sim (caughtBy (\why -> k (g (Left why))) m))
+           (\u ->
+              c
+                MkUnit
+                (\v u ->
+                   did
+                     hd
+                     (Thread.get sim)
+                     (\m2 -> did hd (Thread.set sim (uncaught m2)) (k (g (Right v)))))
+                MkUnit))
+
+preparedBy : {w : HFunctor}
+           -> {x a : Type}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Thread.Atomic (Machine hd.M)
+           -> (x -> Turn hd.M)
+           -> Thread.Preparing (Tasked hd.M) x a
+           -> Turn hd.M
+preparedBy hd sim k (MkPreparing f g) u =
+  hd.bind
+    (hd.malg
+       (th
+          (Thread.preparing
+             (\i ->
+                did
+                  hd
+                  (Thread.get sim)
+                  (\m ->
+                     let rest = m.running.goOn in
+                     handle hd (Thread.set sim (started (\u -> f i (\v -> rest) MkUnit) m)))))))
+    (\work -> k (g work) MkUnit)
+
+performedBy : {w : HFunctor}
+            -> {x a : Type}
+            -> {{th : Thread.thread <: w}}
+            -> (hd : Handler w)
+            -> Thread.Atomic (Machine hd.M)
+            -> (x -> Turn hd.M)
+            -> Thread.Performing x a
+            -> Turn hd.M
+performedBy hd sim k (MkPerforming work i g) u =
+  did
+    hd
+    (Thread.get sim)
+    (\m ->
+       did
+         hd
+         (Thread.set sim (started (k (g MkUnit)) m))
+         (\u ->
+            did
+              hd
+              (Thread.perform work i)
+              (\u -> did hd (Thread.get sim) (\m2 -> m2.running.goOn MkUnit))))
+
+-- The handler
+--------------------------------------------------------------------------------
+
+microsecond : Int
+microsecond = 1000
+
+sharingBy : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Thread.Atomic (Machine hd.M)
+          -> Int
+          -> (x -> Turn hd.M)
+          -> Thread.SharingF x
+          -> Turn hd.M
+sharingBy hd sim cores k (Join s) = s (Turn hd.M) (\a o -> joining hd sim k o)
+sharingBy hd sim cores k (Perform s) = s (Turn hd.M) (\a o -> performedBy hd sim k o)
+sharingBy hd sim cores k (Cores g) = k (g cores)
+sharingBy hd sim cores k (NewCrew g) = numbered hd sim (\n -> k (g (NumberedCrew n)))
+sharingBy hd sim cores k (EndCrew (NumberedCrew n) g) = crewEnding hd sim n (\why -> k (g why))
+sharingBy hd sim cores k (Cancel (NumberedCrew n) x) =
+  stepped hd sim (withCrew n (\w -> { w | cancelled = True })) (k x)
+sharingBy hd sim cores k (Cancelled (NumberedCrew n) g) = \u ->
+    did hd (Thread.get sim) (\m -> yielding hd sim m (k (g (crewOf n m).cancelled)))
+sharingBy hd sim cores k (NewAtomic s) =
+  s (Turn hd.M) (\a o -> case o of
+    MkMaking v g -> \u -> did hd (Thread.newAtomic v) (\cell -> k (g cell) MkUnit))
+sharingBy hd sim cores k (GetAtomic s) =
+  s (Turn hd.M) (\a o -> case o of
+    MkReading cell g -> seen hd sim (Thread.get cell) (\v -> k (g v)))
+sharingBy hd sim cores k (SetAtomic s) =
+  s (Turn hd.M) (\a o -> case o of
+    MkWriting cell v x -> seen hd sim (Thread.set cell v) (\u -> k x))
+sharingBy hd sim cores k (CasAtomic s) =
+  s (Turn hd.M) (\a o -> case o of
+    MkComparing cell was v g -> seen hd sim (Thread.cas cell was v) (\b -> k (g b)))
+sharingBy hd sim cores k (FetchAdd cell n g) =
+  seen hd sim (Thread.fetchAdd cell n) (\was -> k (g was))
+sharingBy hd sim cores k (NewMutex g) = numbered hd sim (\n -> k (g (NumberedMutex n)))
+sharingBy hd sim cores k (Lock (NumberedMutex mu) x) = locking hd sim mu (k x)
+sharingBy hd sim cores k (Unlock (NumberedMutex mu) x) = unlocking hd sim mu (k x)
+sharingBy hd sim cores k (NewCondition g) = numbered hd sim (\n -> k (g (NumberedCondition n)))
+sharingBy hd sim cores k (Wait (NumberedCondition cd) (NumberedMutex mu) x) =
+  waiting hd sim cd mu Nothing (k x)
+sharingBy hd sim cores k (WaitFor (NumberedCondition cd) (NumberedMutex mu) ns x) =
+  waiting hd sim cd mu (Just ns) (k x)
+sharingBy hd sim cores k (Elapsed g) = \u ->
+    did
+      hd
+      (Thread.get sim)
+      (\m ->
+         let now = m.now + microsecond in
+         yielding hd sim (clockAt now m) (k (g now)))
+sharingBy hd sim cores k (Signal (NumberedCondition cd) x) = stepped hd sim (signalled cd) (k x)
+sharingBy hd sim cores k (Broadcast (NumberedCondition cd) x) =
+  stepped hd sim (woken (isCondition cd)) (k x)
+sharingBy hd sim cores k _ = \u -> misused hd sim foreign
+
+runningBy : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Thread.Atomic (Machine hd.M)
+          -> (x -> Turn hd.M)
+          -> Thread.RunningF (Tasked hd.M) x
+          -> Turn hd.M
+runningBy hd sim k (Spawn s) = s (Turn hd.M) (\a o -> spawnedBy hd sim k o)
+runningBy hd sim k (Tried s) = s (Turn hd.M) (\a o -> tryingBy hd sim k o)
+runningBy hd sim k (Prepare s) = s (Turn hd.M) (\a o -> preparedBy hd sim k o)
+
+taskedFunctor : (Type -> Type) -> RawFunctor
+taskedFunctor n = { f = Tasked n, fmap = \g m k -> m (\x -> k (g x)) }
+
+answerFunctor : {w : HFunctor} -> Handler w -> RawFunctor
+answerFunctor hd = { f = hd.M, fmap = \g m -> hd.bind m (\x -> hd.ret (g x)) }
+
+passedBy : {w : HFunctor}
+         -> {x : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Thread.Atomic (Machine hd.M)
+         -> (x -> Turn hd.M)
+         -> w.f (Tasked hd.M) x
+         -> Turn hd.M
+passedBy hd sim k q u =
+  hd.bind
+    (hd.malg (w.hmap (taskedFunctor hd.M) (answerFunctor hd) (\c -> byItself hd sim c) q))
+    (\x -> stepped hd sim (\m -> m) (k x) MkUnit)
+
+inTurn : {n : Type -> Type} -> {x : Type} -> (x -> Turn n) -> x -> Turn n
+inTurn k x = \u -> k x MkUnit
+
+simulating : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> (hd : Handler w)
+           -> Thread.Atomic (Machine hd.M)
+           -> Int
+           -> Handler (Thread.thread <+> w)
+simulating hd sim cores =
+  { M = Tasked hd.M
+  , ret = \x k -> inTurn (n := hd.M) k x
+  , bind = \m f k -> m (\x -> f x k)
+  , malg = \p k -> case p of
+      InL (Running q) -> runningBy hd sim (inTurn (n := hd.M) k) q
+      InL (Sharing q) -> sharingBy hd sim cores (inTurn (n := hd.M) k) q
+      InR q -> passedBy hd sim (inTurn (n := hd.M) k) q
+  }
+
+-- Running
+--------------------------------------------------------------------------------
+
+running : {w : HFunctor}
+        -> {{th : Thread.thread <: w}}
+        -> (hd : Handler w)
+        -> Thread.Atomic (Machine hd.M)
+        -> Turn hd.M
+        -> hd.M Unit
+running hd sim go =
+  hd.bind (triedIn hd go) (\r -> case r of
+    Right u -> hd.ret MkUnit
+    Left why ->
+      did hd (Thread.get sim) (\m -> case (m.halted, m.running.catchers) of
+        (Nothing, catcher :: rest) ->
+          did
+            hd
+            (Thread.set sim { uncaught m | alone = False })
+            (\u -> running hd sim (catcher why))
+        _ -> hd.ret MkUnit))
+
+beginning : {n : Type -> Type} -> Int -> Random.Random -> (Unit -> n Unit) -> Machine n
+beginning steps random nothing =
+  { random = random
+  , now = 0
+  , made = 0
+  , spawned = 0
+  , left = steps
+  , running = { number = 0, waits = Going, goOn = nothing, catchers = [] }
+  , ready = []
+  , parked = []
+  , held = OrdMap.empty
+  , crews = OrdMap.empty
+  , alone = False
+  , halted = Nothing
+  }
+
+endingOf : {n : Type -> Type} -> {a : Type} -> Machine n -> Maybe (Either String a) -> Ending a
+endingOf m (Just (Right v)) = Finished v
+endingOf m (Just (Left why)) = Abandoned why
+endingOf m Nothing = case m.halted of
+  Just (Misused why) -> Abandoned why
+  Just (Locked why) -> Stuck why
+  _ -> Endless
+
+simulated : {w : HFunctor}
+          -> {a : Type}
+          -> {{th : Thread.thread <: w}}
+          -> (hd : Handler w)
+          -> Int
+          -> Int
+          -> Co (Thread.thread <+> w) a
+          -> hd.M (Ending a)
+simulated hd steps seed c = case Random.between (Random.seeded seed) 1 4 of
+  (cores, random) ->
+    did
+      hd
+      (Thread.newAtomic (beginning steps random (\u -> hd.ret MkUnit)))
+      (\sim ->
+         did
+           hd
+           (Thread.newAtomic (Nothing : Maybe (Either String a)))
+           (\answer ->
+              let ends : Either String a -> Turn hd.M = \end u ->
+                  handle hd (Thread.set answer (Just end))
+              in
+              let go : Turn hd.M = \u ->
+                  handle (simulating hd sim cores) c (\v -> ends (Right v)) MkUnit
+              in
+              did
+                hd
+                (Thread.get sim)
+                (\m ->
+                   did
+                     hd
+                     (Thread.set sim (caughtBy (\why -> ends (Left why)) m))
+                     (\u ->
+                        hd.bind
+                          (running hd sim go)
+                          (\u ->
+                             did
+                               hd
+                               (Thread.get sim)
+                               (\m ->
+                                  did hd (Thread.get answer) (\end -> hd.ret (endingOf m end))))))))
+
+-- | `c` run, its threads in one, in the order the seed gives: the same
+-- | each time.
+run : {w : HFunctor}
+    -> {a : Type}
+    -> {{th : Thread.thread <: w}}
+    -> {steps : Int := 1000000}
+    -> Int
+    -> Co (Thread.thread <+> w) a
+    -> Co w (Ending a)
+run seed c = \hd r k -> hd.bind (simulated hd steps seed c) k
+
+-- | `c` run from the seeds 1 to `n`: the first whose ending is not one
+-- | that `holds`, and that ending; `Nothing` where each holds.
+firstFailing : {w : HFunctor}
+             -> {a : Type}
+             -> {{th : Thread.thread <: w}}
+             -> {steps : Int := 1000000}
+             -> Int
+             -> (Ending a -> Bool)
+             -> Co (Thread.thread <+> w) a
+             -> Co w (Maybe (Int, Ending a))
+firstFailing n holds c = from 1
+  where
+  from : Int -> Co w (Maybe (Int, Ending a))
+  from seed =
+    if seed > n then pure Nothing
+    else do
+      end <- run (steps := steps) seed c
+      if holds end then from (seed + 1) else pure (Just (seed, end))

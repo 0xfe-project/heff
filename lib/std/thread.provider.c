@@ -103,8 +103,18 @@ static void th_thread_let_go(void *x) {
   free(t);
 }
 
-#define TH_CREW(v) ((ThCrew *)heff_foreign_ptr(v))
-#define TH_THREAD(v) ((ThThread *)heff_foreign_ptr(v))
+static V th_host(V v, uint32_t tag) {
+  if (heff_tag_of(v) != tag) heff_fail("std.thread: what a simulation made, used outside it");
+  return heff_field(v, 0);
+}
+
+static V th_hosted(uint32_t tag, void *p, void (*let_go)(void *)) {
+  V x = heff_foreign(p, let_go);
+  return heff_tag(tag, 1, &x);
+}
+
+#define TH_CREW(v) ((ThCrew *)heff_foreign_ptr(th_host(v, TAG_SystemCrew)))
+#define TH_THREAD(v) ((ThThread *)heff_foreign_ptr(th_host(v, TAG_SystemThread)))
 
 static V th_answered(V self, V *a) {
   V *at = (V *)(intptr_t)INT_OF(heff_env(self)[0]);
@@ -153,7 +163,7 @@ static V th_spawn(V crew, V c) {
   t->done = 0;
   t->answer = 0;
   t->why = NULL;
-  V thread = heff_share(heff_foreign(t, th_thread_let_go));
+  V thread = heff_share(th_hosted(TAG_SystemThread, t, th_thread_let_go));
   ThStart *s = heff_alloc(sizeof(ThStart));
   s->thread = heff_dup(thread);
   s->crew = heff_share(crew);
@@ -307,8 +317,8 @@ static void th_condition_let_go(void *x) {
   free(x);
 }
 
-#define TH_MUTEX(v) ((pthread_mutex_t *)heff_foreign_ptr(v))
-#define TH_CONDITION(v) ((pthread_cond_t *)heff_foreign_ptr(v))
+#define TH_MUTEX(v) ((pthread_mutex_t *)heff_foreign_ptr(th_host(v, TAG_SystemMutex)))
+#define TH_CONDITION(v) ((pthread_cond_t *)heff_foreign_ptr(th_host(v, TAG_SystemCondition)))
 #define TH_LOCK_SPINS 100
 
 static void th_relax(void) {
@@ -475,7 +485,7 @@ static V heff_provider_thread(V p, V k) {
   case TAG_NewCrew: {
     V g = heff_dup(heff_field(p, 0));
     heff_drop(p);
-    x = heff_answer(g, heff_foreign(th_crew(), th_crew_let_go));
+    x = heff_answer(g, th_hosted(TAG_SystemCrew, th_crew(), th_crew_let_go));
     break;
   }
   case TAG_EndCrew: {
@@ -538,13 +548,13 @@ static V heff_provider_thread(V p, V k) {
   case TAG_NewMutex: {
     V g = heff_dup(heff_field(p, 0));
     heff_drop(p);
-    x = heff_answer(g, heff_foreign(th_mutex(), th_mutex_let_go));
+    x = heff_answer(g, th_hosted(TAG_SystemMutex, th_mutex(), th_mutex_let_go));
     break;
   }
   case TAG_NewCondition: {
     V g = heff_dup(heff_field(p, 0));
     heff_drop(p);
-    x = heff_answer(g, heff_foreign(th_condition(), th_condition_let_go));
+    x = heff_answer(g, th_hosted(TAG_SystemCondition, th_condition(), th_condition_let_go));
     break;
   }
   case TAG_Lock: {
