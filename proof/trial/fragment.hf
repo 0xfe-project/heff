@@ -23,6 +23,8 @@ type Names =
   { ids : OrdMap.OrdMap String Int
   , things : OrdMap.OrdMap Int Thing
   , arities : OrdMap.OrdMap String Int
+  , steady : IR.Expr -> Bool
+  , bodyOf : String -> Maybe IR.Expr
   }
 
 bind : {a b : Type} -> Maybe a -> (a -> Maybe b) -> Maybe b
@@ -103,8 +105,8 @@ named n (k, t) = case OrdMap.lookup k n.ids of
     let i = OrdMap.size n.ids in
     { n | ids = OrdMap.insert k i n.ids, things = OrdMap.insert i t n.things }
 
-namesOf : List IR.Def -> Names
-namesOf defs =
+namesOf : (IR.Expr -> Bool) -> List Prim -> (String -> Maybe IR.Expr) -> List IR.Def -> Names
+namesOf steady primitives bodyOf defs =
   List.foldl
     named
     (List.foldl
@@ -116,12 +118,15 @@ namesOf defs =
              (List.map
                 (\(d : IR.Def) -> (d.key, List.length (fst (Simplify.flattenLambdas d.body))))
                 defs)
+       , steady = steady
+       , bodyOf = bodyOf
        }
        (("not", TNot)
         :: ("stop", TGlobal "?")
         :: ("abandon", TStop)
         :: (tagKey "True" 0, TTag "True" 0 [])
-        :: List.map (\i -> ("l:" ^ place i, TLabel (place i) [] FtAny)) (List.range 0 60)))
+        :: List.map (\q -> (literalKey (EPrim q), TLiteral (EPrim q))) primitives
+        ++ List.map (\i -> ("l:" ^ place i, TLabel (place i) [] FtAny)) (List.range 0 60)))
     (List.concatMap (\(d : IR.Def) -> ("g:" ^ d.key, TGlobal d.key) :: thingsIn [d.body] []) defs)
 
 idOf : Names -> String -> Int
@@ -160,11 +165,11 @@ partly lacking f args =
          (List.map (shifted lacking) args
           ++ List.map (\i -> Var_ (lacking - 1 - i)) (List.range 0 (lacking - 1))))
 
-inOrder : Int -> Proved.Term -> List Proved.Term -> Proved.Term
-inOrder lacking f args =
+inOrder : Bool -> Int -> Proved.Term -> List Proved.Term -> Proved.Term
+inOrder steady lacking f args =
   if List.all Proved.done args then partly lacking f args
-  else if Proved.done f then given f args []
-  else Bind_ f (inOrder lacking (Var_ 0) (List.map Proved.weak args))
+  else if steady || Proved.done f then given f args []
+  else Bind_ f (inOrder True lacking (Var_ 0) (List.map Proved.weak args))
   where
   given : Proved.Term -> List Proved.Term -> List Proved.Term -> Proved.Term
   given g [] out = partly lacking g (List.reverse out)
@@ -179,11 +184,31 @@ takes n (EGlobal g) = fromMaybe 0 (OrdMap.lookup g n.arities)
 takes n (EPrim p) = primArity p
 takes n _ = 0
 
+asPrimitive : Names -> IR.Expr -> IR.Expr
+asPrimitive n (EGlobal g) = case n.bodyOf g of
+  Just (EPrim p) -> EPrim p
+  _ -> EGlobal g
+asPrimitive n e = e
+
+method : Names -> String -> List IR.Expr -> Maybe IR.Expr
+method n m [EGlobal i] = case (n.bodyOf m, n.bodyOf i) of
+  (Just (ELam [_] (EProj (EVar _) l _ _)), Just (ERecord fs _)) ->
+    maybeMap (asPrimitive n) (List.lookup l fs)
+  _ -> Nothing
+method n m args = Nothing
+
 gathered : Names -> IR.Expr -> List IR.Expr -> (IR.Expr, List IR.Expr)
 gathered n (EApp g before) args =
-  let (h, all) = gathered n g before in
+  let (h, all) : (IR.Expr, List IR.Expr) =
+    (let (h0, all0) = gathered n g before in
+     case h0 of
+     EGlobal m -> case method n m all0 of
+       Just e -> (e, [])
+       Nothing -> (h0, all0)
+     _ -> (h0, all0))
+  in
   if List.length all < takes n h then (h, all ++ args) else (EApp h all, args)
-gathered n f args = (f, args)
+gathered n f args = (asPrimitive n f, args)
 
 mutual
   termOf : Names -> Scope -> Int -> IR.Expr -> Maybe Proved.Term
@@ -204,7 +229,7 @@ mutual
     do
     h2 <- termOf n sc d h
     all2 <- termsOf n sc d all
-    pure (inOrder (takes n h - List.length all) h2 all2)
+    pure (inOrder (n.steady h) (takes n h - List.length all) h2 all2)
   termOf n sc d (ELet x a b) = do
     a2 <- termOf n sc d a
     b2 <- termOf n (inScope [x] d sc) (d + 1) b
