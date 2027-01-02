@@ -11,6 +11,7 @@ title: Commands
 | `heff test [FILE...]`                                | check doc tests and watches, and run tests; no FILE: `src/` and `test/`                                                            |
 | `heff bench [FILE...]`                               | run benchmarks; no FILE: `bench/`                                                                                                  |
 | `heff install [DIR]`                                 | build the project to run fastest, into `~/.heff/bin/`                                                                              |
+| `heff install PATH@VERSION`                          | a version of a package, into `~/.heff/bin/NAME@VERSION`                                                                            |
 | `heff get [PATH[@VERSION]]`                          | fetch the packages required; with PATH, require it first: at VERSION, a branch's or a commit's pseudo-version, else its newest     |
 | `heff publish VERSION`                               | check the project, tag it `vVERSION`, and push the tag                                                                             |
 | `heff dev [APP...]`                                  | build and run the project, again at each change                                                                                    |
@@ -49,8 +50,14 @@ addition to what was typed, except for `heff` alone.
   and what they need, then runs the commands named, in order. A
   command's exit status is heff's. See
   [Other parts](6429c506-74e1-4500-a140-e764f48fe926#other-parts).
-- `heff install DIR` runs the `build.hf` at DIR's root, if it has one:
-  install a project you trust.
+- `heff install PATH@VERSION` installs a version of a package beside its
+  other versions, each with what it ships:
+  `heff install github.com/0xfe-project/cute@0.6.1` is run as
+  `cute@0.6.1`, and as `cute@0.6` while it is the newest 0.6 installed.
+  `@0.6` installs the newest 0.6. `cute` alone is what
+  `heff install DIR` put there. They are in `~/.heff/versions/`.
+- `heff install` runs the `build.hf` at the project's root, if it has
+  one: install what you trust.
 - `heff run` builds again only what changed, so a second run costs a
   check and a link.
 - The runtime's C is compiled once for all programs of the same needs;
@@ -98,7 +105,7 @@ examples. What the module claim does not list has no entry.
 - A module that does not check has no page; its errors are said, and
   `heff doc` fails.
 
-The site's [API pages](https://dannypsnl.github.io/heff/api/) are
+The site's [API pages](https://0xfe-project.github.io/heff/docs/api/) are
 `heff doc lib --out docs/api` (`make api`), made each time the site is
 published.
 

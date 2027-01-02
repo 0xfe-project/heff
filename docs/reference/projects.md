@@ -206,6 +206,35 @@ build = do
 A program is either here or has its own `app/NAME/build.hf`, not both;
 those that have one are built beside what is described here.
 
+### A module a step writes
+
+A step may write a module of the project, which then need not be kept in
+git. Here [cute](https://github.com/0xfe-project/cute) extracts it from a
+function proved correct:
+
+```haskell
+build : Co builder Unit
+build = do
+  _ <-
+    step
+      "proved"
+      { inputs = ["proof"]
+      , outputs = ["src/hello/below.hf"]
+      , run = [{ command = "cute@0.7.4", args = ["check", "proof/Below.ct"] }]
+      }
+  pure MkUnit
+```
+
+`cute@0.7.4` is that version of cute, whichever else are installed:
+`heff install github.com/0xfe-project/cute@0.7.4` puts it there.
+
+`heff build` makes every step that needs no program before it checks the
+modules, and `heff test`, `heff bench` and `heff run`, started at the
+project's root, make the same steps first. What the steps say then goes
+to the error stream. A step that itself runs `heff run`, `heff test` or
+`heff bench` in the project makes none of them again. `heff check` and
+editors run no step: they read the module as it was last written.
+
 ### When a step runs again
 
 A step is passed over while all of these are as they were when it last
@@ -240,5 +269,5 @@ The modules of `src/` are checked once the steps that programs need are
 done, so a step can make a module.
 
 A required package's `build.hf` is never run, nor read: requiring a
-package runs none of its code while building. `heff install DIR` does run
-the one at DIR's root, as it runs the build of any project it is given.
+package runs none of its code while building. `heff install` does run
+the one at the root of the project or package it is given.

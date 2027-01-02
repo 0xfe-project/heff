@@ -14,6 +14,8 @@
 - A program that uses boc builds for Windows (#221).
 - What a `with` holds is no longer released before the last thing its body does, where the body ends in a throw: `Port.output` closed its file before the last write, which failed with `EBADF` (#224).
 - An effect marked `@covering` covers an outer one of its own: `state`, `exception`, `yielding` and `stdio` are, so a `Port.output` within another needs no evidence written. Any other effect is in a world once, and `boc <+> e` where `e` has `boc` too is now E0356 (#226, #222).
+- `heff test`, `heff bench` and `heff run` first make the steps of the project's `build.hf`, so that a module a step writes, such as one extracted by cute, need not be committed and is never an old one (#228).
+- `heff install github.com/0xfe-project/cute@0.6.1` installs a version of a program beside its others, run as `cute@0.6.1` or `cute@0.6` (#240).
 
 ### Library
 

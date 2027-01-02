@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
-import { base } from './src/site.mjs';
+import { base, version } from './src/site.mjs';
 
 const heff = JSON.parse(
   readFileSync(new URL('../editors/vscode/syntaxes/heff.tmLanguage.json', import.meta.url), 'utf8'),
@@ -22,10 +22,12 @@ function aside(node) {
 }
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const site = 'https://dannypsnl.github.io/heff/';
+const sites = ['https://0xfe-project.github.io/heff/docs/', 'https://dannypsnl.github.io/heff/'];
 const codeFile = new URL('./api/code.json', import.meta.url);
 const code = existsSync(codeFile) ? JSON.parse(readFileSync(codeFile, 'utf8')) : {};
 const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const moved = { '2ad507b6-503b-54b3-a370-0183abd8824c': 'std.http.server' };
+const unknown = [];
 function pagesByUuid() {
   const found = new Map();
   for (const file of globSync(['index.md', 'tutorial/**/*.md', 'reference/**/*.md', 'api/**/*.md'], { cwd: root })) {
@@ -37,16 +39,32 @@ function pagesByUuid() {
     if (found.has(uuid)) throw new Error(`${page}: uuid ${uuid} is already ${found.get(uuid).page}'s`);
     found.set(uuid, { page, title });
   }
+  for (const [uuid, title] of Object.entries(moved)) {
+    const now = [...found.values()].find((each) => each.title === title);
+    if (now && !found.has(uuid)) found.set(uuid, now);
+  }
   return found;
 }
+const everyLinkKnown = {
+  name: 'every-link-known',
+  hooks: {
+    'astro:build:done': () => {
+      if (version === 'dev' && unknown.length) throw new Error(unknown.join('\n'));
+    },
+  },
+};
 function pageUrl(known, file, dir, url) {
   const byUuid = new RegExp(`^(${uuidPattern})(#.*)?$`).exec(url);
   if (byUuid) {
     const target = known.get(byUuid[1]);
-    if (!target) throw new Error(`${file}: no page has the uuid ${byUuid[1]}`);
+    if (!target) {
+      unknown.push(`${file}: no page has the uuid ${byUuid[1]}`);
+      return base;
+    }
     return pageUrl(known, file, '.', `${target.page}${byUuid[2] ?? ''}`);
   }
-  if (url.startsWith(site)) return `${base}/${url.slice(site.length)}`;
+  const site = sites.find((each) => url.startsWith(each));
+  if (site) return `${base}/${url.slice(site.length)}`;
   const page = !url.includes(':') && /^([\w./-]+?)(\/?index)?\.md(#.*)?$/.exec(url);
   if (!page) return url;
   const to = path.posix.normalize(path.posix.join(dir, page[1]));
@@ -91,7 +109,7 @@ function pages() {
       if (node.type === 'link') {
         node.url = pageUrl(known, file.path, dir, node.url);
         if (node.data?.mention) {
-          const target = known.get(node.data.mention);
+          const target = known.get(node.data.mention) ?? { page: '', title: node.data.mention };
           node.children = [{ type: target.page.startsWith('api/') ? 'inlineCode' : 'text', value: target.title }];
         }
       }
@@ -103,12 +121,14 @@ function pages() {
 }
 
 export default defineConfig({
-  site: 'https://dannypsnl.github.io',
+  site: 'https://0xfe-project.github.io',
   base,
   markdown: { remarkPlugins: [pages] },
   integrations: [
+    everyLinkKnown,
     starlight({
       title: 'heff',
+      social: [{ icon: 'github', label: 'heff on GitHub', href: 'https://github.com/0xfe-project/heff' }],
       customCss: ['./src/theme.css', './src/heff-code.css'],
       head: [
         { tag: 'script', content: readFileSync(new URL('./src/heff-code.js', import.meta.url), 'utf8') },
