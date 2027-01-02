@@ -16,7 +16,7 @@ compiler as a library, in a directory each by what they are for:
 
 The program `heff` is `app/heff/main.hf`, which reads the command line
 and gives the commands the world they run in.  The library it ships
-with is `lib/` (its [API](https://dannypsnl.github.io/heff/api/)).
+with is `lib/` (its [API](https://0xfe-project.github.io/heff/docs/api/)).
 
 ## Building
 
@@ -144,7 +144,7 @@ those it is put with too, some ten seconds, the first time.  `make sanitize` (`H
 test/backends.hf`) builds the backends' C programs under
 AddressSanitizer, and `make tsan` (`HEFF_TSAN=1`) runs the tests of
 boc's threads under ThreadSanitizer too (see
-[boc](https://dannypsnl.github.io/heff/api/boc/)).  Among the tests, the golden ones hold the
+[boc](https://0xfe-project.github.io/heff/docs/api/boc/)).  Among the tests, the golden ones hold the
 output of `check`, `explain`, `eval` and `type-at` on the library and
 test files (`heff test test/golden.hf`, `--run golden/nbe` for those
 of `test/nbe`); after an intended change, update them with `make golden`
