@@ -1,0 +1,444 @@
+-- What tasks do, as lines: run on the system's threads, in a page, and
+-- from many seeds.
+
+module test.node.task-program
+
+import co
+import exception
+import state as State
+import std.duration as Duration
+import std.thread as Thread
+import string as String
+import task as Task
+
+data Cell a = Vacant | Full a | Wanted (Task.Waker a)
+
+given : {e w : HFunctor}
+      -> {a : Type}
+      -> {{ts : Task.task w <: e}}
+      -> Task.Waker a
+      -> a
+      -> Co e Unit
+given waker v = do
+  _ <- Task.wake waker v
+  pure ()
+
+put : {e w : HFunctor}
+    -> {a : Type}
+    -> {{ts : Task.task w <: e}}
+    -> {{th : Thread.thread <: e}}
+    -> Thread.Atomic (Cell a)
+    -> a
+    -> Co e Unit
+put cell v = do
+  was <- Thread.get cell
+  ok <-
+    Thread.cas cell was (case was of
+      Wanted waker -> Vacant
+      _ -> Full v)
+  case was of
+    Wanted waker -> if ok then given waker v else put cell v
+    _ -> if ok then pure () else put cell v
+
+lodged : {e w : HFunctor}
+       -> {a : Type}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic (Cell a)
+       -> Task.Waker a
+       -> Co e Unit
+lodged cell waker = do
+  was <- Thread.get cell
+  ok <-
+    Thread.cas cell was (case was of
+      Full v -> Vacant
+      _ -> Wanted waker)
+  case was of
+    Full v -> if ok then given waker v else lodged cell waker
+    _ -> if ok then pure () else lodged cell waker
+
+take : {e w : HFunctor}
+     -> {a : Type}
+     -> {{ts : Task.task w <: e}}
+     -> {{th : Thread.thread <: e}}
+     -> Thread.Atomic (Cell a)
+     -> Co e a
+take cell = Task.park (lodged cell)
+
+cellOf : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Co e (Thread.Atomic (Cell Int))
+cellOf = Thread.newAtomic Vacant
+
+answering : {e w : HFunctor}
+          -> {{ts : Task.task w <: e}}
+          -> {{th : Thread.thread <: e}}
+          -> Thread.Atomic (Cell Int)
+          -> Thread.Atomic (Cell Int)
+          -> Co e Unit
+answering asks answers = do
+  x <- take asks
+  put answers (x + 1)
+  answering asks answers
+
+asking : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic (Cell Int)
+       -> Thread.Atomic (Cell Int)
+       -> Int
+       -> Int
+       -> Co e Int
+asking asks answers 0 x = pure x
+asking asks answers n x = do
+  put asks x
+  y <- take answers
+  asking asks answers (n - 1) y
+
+handedOver : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Int
+           -> Co e Int
+handedOver n = do
+  asks <- cellOf
+  answers <- cellOf
+  Task.spawn (answering asks answers)
+  asking asks answers n 0
+
+adding : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic Int
+       -> Thread.Atomic Int
+       -> Thread.Atomic (Cell Int)
+       -> Int
+       -> Co e Unit
+adding total left done k = do
+  _ <- Thread.fetchAdd total k
+  before <- Thread.fetchAdd left (0 - 1)
+  if before == 1 then put done 0 else pure ()
+
+spawning : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> Thread.Atomic Int
+         -> Thread.Atomic Int
+         -> Thread.Atomic (Cell Int)
+         -> Int
+         -> Co e Unit
+spawning total left done 0 = pure ()
+spawning total left done k = do
+  Task.spawn (adding total left done k)
+  spawning total left done (k - 1)
+
+summed : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Int
+       -> Co e Int
+summed n = do
+  total <- Thread.newAtomic 0
+  left <- Thread.newAtomic n
+  done <- cellOf
+  spawning total left done n
+  _ <- take done
+  Thread.get total
+
+wokenTwice : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Co e (Int, Bool, Bool)
+wokenTwice = do
+  wakes <- Thread.newAtomic (False, False)
+  v <-
+    Task.park (\waker -> do
+      first <- Task.wake waker 1
+      second <- Task.wake waker 2
+      Thread.set wakes (first, second))
+  (first, second) <- Thread.get wakes
+  pure (v, first, second)
+
+untilSet : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Thread.Atomic Bool
+         -> Co e Unit
+untilSet flag = do
+  set <- Thread.get flag
+  if set then pure ()
+  else do
+    Task.yield
+    untilSet flag
+
+sleptThen : {e w : HFunctor}
+          -> {{ts : Task.task w <: e}}
+          -> {{th : Thread.thread <: e}}
+          -> Duration.Duration
+          -> Thread.Atomic Bool
+          -> Co e Unit
+sleptThen d flag = do
+  Task.sleep d
+  Thread.set flag True
+
+yieldingMeanwhile : {e w : HFunctor}
+                  -> {{ts : Task.task w <: e}}
+                  -> {{th : Thread.thread <: e}}
+                  -> Co e Unit
+yieldingMeanwhile = do
+  flag <- Thread.newAtomic False
+  Task.spawn (Thread.set flag True)
+  untilSet flag
+
+rungMeanwhile : {e w : HFunctor}
+              -> {{ts : Task.task w <: e}}
+              -> {{th : Thread.thread <: e}}
+              -> Co e Unit
+rungMeanwhile = do
+  rung <- Thread.newAtomic False
+  Task.spawn (sleptThen (Duration.milliseconds 1) rung)
+  untilSet rung
+
+forever : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Atomic (Cell Int)
+        -> Thread.Atomic (Cell Int)
+        -> Co e Unit
+forever asks answers = do
+  put asks 0
+  _ <- take answers
+  forever asks answers
+
+handingMeanwhile : {e w : HFunctor}
+                 -> {{ts : Task.task w <: e}}
+                 -> {{th : Thread.thread <: e}}
+                 -> Co e Unit
+handingMeanwhile = do
+  asks <- cellOf
+  answers <- cellOf
+  Task.spawn (answering asks answers)
+  Task.spawn (forever asks answers)
+  done <- cellOf
+  Task.spawn (put done 1)
+  _ <- take done
+  pure ()
+
+sleeper : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Atomic (List Int)
+        -> Thread.Atomic (Cell Int)
+        -> Int
+        -> Co e Unit
+sleeper woken done ms = do
+  Task.sleep (Duration.milliseconds ms)
+  before <- Thread.get woken
+  Thread.set woken (ms :: before)
+  if ms == 200 then put done ms else pure ()
+
+sleeping : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Co e (List Int)
+sleeping = do
+  woken <- Thread.newAtomic ([] : List Int)
+  done <- cellOf
+  Task.spawn (sleeper woken done 200)
+  Task.spawn (sleeper woken done 1)
+  Task.spawn (sleeper woken done 100)
+  _ <- take done
+  Thread.get woken
+
+counting : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> {{st : State.state Int <: e}}
+         -> Thread.Atomic (Cell Int)
+         -> Thread.Atomic (Cell Int)
+         -> Int
+         -> Co e Int
+counting asks answers 0 = State.get
+counting asks answers n = do
+  x <- State.get
+  put asks x
+  y <- take answers
+  State.put y
+  counting asks answers (n - 1)
+
+handedUnderState : {e w : HFunctor}
+                 -> {{ts : Task.task w <: e}}
+                 -> {{th : Thread.thread <: e}}
+                 -> Int
+                 -> Co e Int
+handedUnderState n = do
+  asks <- cellOf
+  answers <- cellOf
+  Task.spawn (answering asks answers)
+  (x, last) <- Pair.run 0 (counting asks answers n)
+  pure x
+
+shownBy : {e : HFunctor} -> {{ex : exception String <: e}} -> Int -> Co e Int
+shownBy n = if n > 1 then throw "past one" else pure n
+
+thrownThrough : {e w : HFunctor}
+              -> {{ts : Task.task w <: e}}
+              -> {{th : Thread.thread <: e}}
+              -> Co e (Either String Int)
+thrownThrough = do
+  cell <- cellOf
+  Task.spawn (put cell 2)
+  Either.run String do
+    x <- take cell
+    shownBy x
+
+heldPark : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Co e String
+heldPark = do
+  r <- Thread.tried (Task.park (\(waker : Task.Waker Int) -> pure ()))
+  pure (Either.fold (\why -> why) show r)
+
+within : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Co e (List String)
+within = do
+  handed <- handedOver 1000
+  layered <- handedUnderState 1000
+  sum <- summed 500
+  (v, first, second) <- wokenTwice
+  yieldingMeanwhile
+  woken <- sleeping
+  thrown <- thrownThrough
+  held <- heldPark
+  pure
+      [ "handed over: " ^ show handed
+      , "under a state: " ^ show layered
+      , "summed by 500: " ^ show sum
+      , "woken before it stopped: " ^ show v ^ ", again: " ^ debug (first, second)
+      , "another, while one yields: yes"
+      , "slept, the last first: " ^ String.join " " (List.map show woken)
+      , "thrown after a park: " ^ debug thrown
+      , "a park another effect holds: " ^ held
+      ]
+
+broken : {e : HFunctor} -> {a : Type} -> String -> Co e a
+broken why = later (\u -> abandonWith why)
+
+leftBehind : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Co e Int
+leftBehind = do
+  Task.spawn (Task.sleep (Duration.seconds 3600))
+  Task.spawn (Task.park (\(waker : Task.Waker Unit) -> pure ()))
+  pure 1
+
+failing : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> {{th : Thread.thread <: e}} -> Co e Int
+failing = do
+  Task.spawn (broken "the task's")
+  Task.sleep (Duration.milliseconds 1)
+  pure 1
+
+wakenOutside : {w : HFunctor}
+             -> {{th : Thread.thread <: w}}
+             -> Thread.Atomic (Cell Int)
+             -> Co w Unit
+wakenOutside cell = do
+  was <- Thread.get cell
+  case was of
+    Wanted waker -> do
+      _ <- Task.wakeOutside waker 7
+      pure ()
+    _ -> wakenOutside cell
+
+fed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w Int
+fed = do
+  cell <- cellOf
+  with s := Thread.scope do
+    _ <- Thread.spawn s (wakenOutside cell)
+    with _ := Task.listening do
+      take cell
+
+lines : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (List String)
+lines = do
+  first <-
+    with _ := Task.tasks do
+      within
+  handing <-
+    with _ := Task.tasks do
+      handingMeanwhile
+  waiting <-
+    with _ := Task.tasks do
+      Task.park (\(waker : Task.Waker Int) -> pure ())
+  left <-
+    with _ := Task.tasks do
+      leftBehind
+  outside <- fed
+  failed <- Thread.tried do
+    with _ := Task.tasks do
+      failing
+  ended <- Thread.tried do
+    with _ := Task.tasks do
+      (broken (a := Int) "the first's")
+  pure
+      (List.append
+         (fromMaybe ["every task waiting"] first)
+         [ "another, while two wake each other: " ^ debug handing
+         , "all waiting: " ^ debug waiting
+         , "the first ends before the others: " ^ debug left
+         , "woken from outside: " ^ show outside
+         , "a task failed: " ^ debug failed
+         , "the first failed: " ^ debug ended
+         ])
+
+rounds : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w (Maybe Int)
+rounds n = do
+  with _ := Task.tasks do
+    handedUnderState n
+
+rung : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w String
+rung = do
+  r <-
+    with _ := Task.tasks do
+      rungMeanwhile
+  pure ("a timer, while one yields: " ^ debug r)
+
+short : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Int, Maybe Int, Maybe Int)
+short = do
+  outside <- fed
+  sum <-
+    with _ := Task.tasks do
+      summed 40
+  handed <- rounds 10
+  pure (outside, sum, handed)
+
+repeated : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w String
+repeated 0 = pure "each time"
+repeated n = do
+  r <- short
+  if r == (7, Just 820, Just 10) then repeated (n - 1) else pure (debug r)
+
+type Mixed = (Int, Int, (Int, Bool, Bool), List Int)
+
+mixed : {e w : HFunctor} -> {{ts : Task.task w <: e}} -> {{th : Thread.thread <: e}} -> Co e Mixed
+mixed = do
+  handed <- handedOver 20
+  sum <- summed 40
+  twice <- wokenTwice
+  yieldingMeanwhile
+  woken <- sleeping
+  pure (handed, sum, twice, woken)
+
+seeded : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Int, Maybe Mixed, Maybe Int)
+seeded = do
+  outside <- fed
+  together <-
+    with _ := Task.tasks do
+      mixed
+  waiting <-
+    with _ := Task.tasks do
+      Task.park (\(waker : Task.Waker Int) -> pure ())
+  pure (outside, together, waiting)
+
+seededSaid : (Int, Maybe Mixed, Maybe Int)
+seededSaid = (7, Just (20, 820, (1, True, False), [200, 100, 1]), Nothing)

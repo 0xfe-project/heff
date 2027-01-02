@@ -1,0 +1,139 @@
+-- One exchange of two tasks, then a task woken by a thread outside, each
+-- from a thousand seeds: the first of them that fails.  The tests run it on the tasks, and on a copy of them with
+-- a wake-up lost.
+
+module test.node.task-pinged
+
+import co
+import std.io
+import std.thread as Thread
+import std.thread.simulated as Simulated
+import task as Task
+
+data Cell = Bare | Full Int | Wanted (Task.Waker Int)
+
+put : {e w : HFunctor}
+    -> {{ts : Task.task w <: e}}
+    -> {{th : Thread.thread <: e}}
+    -> Thread.Atomic Cell
+    -> Int
+    -> Co e Unit
+put cell v = do
+  was <- Thread.get cell
+  case was of
+    Wanted waker -> do
+      ok <- Thread.cas cell was Bare
+      if ok
+      then do
+        _ <- Task.wake waker v
+        pure ()
+      else put cell v
+    _ -> do
+      ok <- Thread.cas cell was (Full v)
+      if ok then pure () else put cell v
+
+takenOr : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Atomic Cell
+        -> Task.Waker Int
+        -> Co e Unit
+takenOr cell waker = do
+  was <- Thread.get cell
+  ok <-
+    Thread.cas cell was (case was of
+      Full v -> Bare
+      _ -> Wanted waker)
+  case was of
+    Full v ->
+      if ok
+      then do
+        _ <- Task.wake waker v
+        pure ()
+      else takenOr cell waker
+    _ -> if ok then pure () else takenOr cell waker
+
+take : {e w : HFunctor}
+     -> {{ts : Task.task w <: e}}
+     -> {{th : Thread.thread <: e}}
+     -> Thread.Atomic Cell
+     -> Co e Int
+take cell = Task.park (takenOr cell)
+
+answering : {e w : HFunctor}
+          -> {{ts : Task.task w <: e}}
+          -> {{th : Thread.thread <: e}}
+          -> Thread.Atomic Cell
+          -> Thread.Atomic Cell
+          -> Co e Unit
+answering asks answers = do
+  x <- take asks
+  put answers (x + 1)
+
+pinged : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Maybe Int)
+pinged = do
+  asks <- Thread.newAtomic Bare
+  answers <- Thread.newAtomic Bare
+  with _ := Task.tasks do
+    Task.spawn (answering asks answers)
+    put asks 0
+    take answers
+
+lingered : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Thread.Atomic Cell -> Int -> Co w Unit
+lingered cell 0 = pure ()
+lingered cell n = do
+  _ <- Thread.get cell
+  lingered cell (n - 1)
+
+wakenOutside : {w : HFunctor}
+             -> {{th : Thread.thread <: w}}
+             -> Thread.Atomic Cell
+             -> Int
+             -> Co w Unit
+wakenOutside cell 0 = pure ()
+wakenOutside cell n = do
+  was <- Thread.get cell
+  case was of
+    Wanted waker -> do
+      Thread.set cell Bare
+      lingered cell (n * 20)
+      _ <- Task.wakeOutside waker 1
+      wakenOutside cell (n - 1)
+    _ -> wakenOutside cell n
+
+takenTimes : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Thread.Atomic Cell
+           -> Int
+           -> Co e Int
+takenTimes cell 1 = take cell
+takenTimes cell n = do
+  _ <- take cell
+  takenTimes cell (n - 1)
+
+fed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Co w (Maybe Int)
+fed = do
+  cell <- Thread.newAtomic Bare
+  with s := Thread.scope do
+    _ <- Thread.spawn s (wakenOutside cell 6)
+    r <-
+      with _ := Task.listening do
+        takenTimes cell 6
+    pure (Just r)
+
+isOne : Simulated.Ending (Maybe Int) -> Bool
+isOne (Finished (Just 1)) = True
+isOne _ = False
+
+said : Maybe (Int, Simulated.Ending (Maybe Int)) -> String
+said (Just (seed, Stuck why)) = "a seed by which every thread waits"
+said (Just (seed, end)) = debug end
+said Nothing = "every seed"
+
+main : Co (stdio <+> Thread.thread) Unit
+main = do
+  exchanged <- Simulated.firstFailing 1000 isOne pinged
+  print (said exchanged)
+  woken <- Simulated.firstFailing 1000 isOne fed
+  print (said woken)
