@@ -206,6 +206,31 @@ build = do
 A program is either here or has its own `app/NAME/build.hf`, not both;
 those that have one are built beside what is described here.
 
+### A module a step writes
+
+A step may write a module of the project, which then need not be kept in
+git. Here [cute](https://github.com/0xfe-project/cute) extracts it from a
+function proved correct:
+
+```haskell
+build : Co builder Unit
+build = do
+  _ <-
+    step
+      "proved"
+      { inputs = ["proof"]
+      , outputs = ["src/hello/below.hf"]
+      , run = [{ command = "cute", args = ["check", "proof/Below.ct"] }]
+      }
+  pure MkUnit
+```
+
+`heff build` makes every step that needs no program before it checks the
+modules, and `heff test`, `heff bench` and `heff run`, started at the
+project's root, make the same steps first. What the steps say then goes
+to the error stream. `heff check` and editors run no step: they read the
+module as it was last written.
+
 ### When a step runs again
 
 A step is passed over while all of these are as they were when it last

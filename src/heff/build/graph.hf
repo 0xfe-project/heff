@@ -41,6 +41,7 @@ type Making =
   , heff : String
   , root : String
   , fast : Bool
+  , aside : Bool
   , most : Int
   , task : Progress.Task
   , group : Reactor.Group Ended
@@ -59,19 +60,14 @@ partName p = p.name
 needsProgram : List Described.Part -> Described.Part -> Bool
 needsProgram parts p = List.any Described.isProgram (Described.needing parts p.needs)
 
--- | what the programs need made before the modules are checked, a module
--- | of theirs perhaps among it: the steps that wait for no program
-beforeCheck : List Described.Part -> List String
-beforeCheck parts =
-  List.map
-    partName
-    (List.keepIf
-       (\p -> not (Described.isProgram p) && not (needsProgram parts p))
-       (Described.needing
-          parts
-          (List.concatMap
-             (\(p : Described.Part) -> p.needs)
-             (List.keepIf Described.isProgram parts))))
+isStep : Described.Part -> Bool
+isStep p = case p.made of
+  AStep _ -> True
+  _ -> False
+
+-- | a module of the project may be one a step writes
+beforeCheck : List Described.Part -> List Described.Part
+beforeCheck parts = List.keepIf (\p -> isStep p && not (needsProgram parts p)) parts
 
 nodeOf : Described.Part -> Maybe Node
 nodeOf p = case p.made of
@@ -83,7 +79,7 @@ nodesOf : List Described.Part -> Bool -> List Node
 nodesOf parts checked =
   List.append
     (if checked
-     then [{ name = checkName, needs = beforeCheck parts, act = Checks }]
+     then [{ name = checkName, needs = List.map partName (beforeCheck parts), act = Checks }]
      else Nil)
     (List.mapMaybe nodeOf parts)
 
@@ -92,10 +88,11 @@ nodeSaid n = if n.name == checkName then "checking modules" else n.name
 
 outputSaid : {e : HFunctor}
            -> {{io : stdio <: e}}
+           -> Making
            -> Steps.Said
            -> Co e Unit
-outputSaid said = do
-  write said.out
+outputSaid m said = do
+  if m.aside then writeErr said.out else write said.out
   writeErr said.err
 
 stepMade : {e : HFunctor}
@@ -120,10 +117,10 @@ stepMade m needs name s = do
       if same then pure (Just key)
       else do
         said <- Steps.made m.st name key s
-        outputSaid said
+        outputSaid m said
         if said.ok
         then do
-          print ("made " ^ name)
+          outputSaid m { ok = True, out = "made " ^ name ^ "\n", err = "" }
           pure (Just key)
         else pure Nothing
 
@@ -137,7 +134,7 @@ heffRan : {e : HFunctor}
         -> Co e Bool
 heffRan m argv = do
   r <- Steps.ranOne { command = m.heff, args = argv }
-  outputSaid { ok = True, out = r.out, err = Commands.ranErr r }
+  outputSaid m { ok = True, out = r.out, err = Commands.ranErr r }
   pure (succeeded r)
 
 programPlace : Path.Style -> String -> Project.Build -> String
@@ -257,10 +254,11 @@ runGraph : {e : HFunctor}
          -> Path.Style
          -> String
          -> Bool
+         -> Bool
          -> List Node
          -> Co e Unit
          -> Co e Unit
-runGraph st cmd fast nodes next = do
+runGraph st cmd fast aside nodes next = do
   self <- Commands.selfPath
   real <- Files.realPath self
   root <- Commands.cwdNow
@@ -272,6 +270,7 @@ runGraph st cmd fast nodes next = do
     , heff = Either.fold (\_ -> self) Path.render real
     , root = root
     , fast = fast
+    , aside = aside
     , most = most
     , task = task
     , group = g
@@ -290,6 +289,20 @@ hasBuild = isFile (Path.parse Describing.file)
 
 programPart : Commands.App -> Described.Part
 programPart a = { name = a.name, needs = Nil, made = AProgram a.build }
+
+rightly : {e : HFunctor}
+        -> {{io : stdio <: e}}
+        -> {{sys : process <: e}}
+        -> Path.Style
+        -> String
+        -> List Described.Part
+        -> Co e Unit
+        -> Co e Unit
+rightly st cmd parts next = case Described.wrongs st parts of
+  [] -> next
+  whys -> do
+    _ <- Commands.printErrs "heff: build.hf" whys 0
+    Commands.nothingBuilt cmd (Commands.errorsSaid (List.length whys) ^ " in build.hf")
 
 -- | what is built here: what the root build.hf describes, then the
 -- | programs an app/NAME/build.hf says; one wrong ends heff
@@ -312,13 +325,35 @@ partsThen st cmd next =
     then Commands.nothingBuilt
         cmd
         (Commands.errorsSaid apps.bad ^ " in the programs' build.hf")
-    else case Described.wrongs st parts of
-      [] -> next parts
-      whys -> do
-        _ <- Commands.printErrs "heff: build.hf" whys 0
-        Commands.nothingBuilt
-            cmd
-            (Commands.errorsSaid (List.length whys) ^ " in build.hf"))
+    else rightly st cmd parts (next parts))
+
+-- | the steps a module of the project may be written by, made before
+-- | `next` runs its code: what they say goes to the error stream, the
+-- | output being `next`'s
+prepared : {e : HFunctor}
+         -> {{self : Identity.identity <: e}}
+         -> {{io : stdio <: e}}
+         -> {{sys : process <: e}}
+         -> {{disk : filesystem <: e}}
+         -> {{rep : Report.report <: e}}
+         -> {{prog : Progress.progress <: e}}
+         -> {{rx : Reactor.reactor <: e}}
+         -> {{ex : exception ProcessError <: e}}
+         -> {{cu : Custodian.custodian <: e}}
+         -> String
+         -> Co e Unit
+         -> Co e Unit
+prepared cmd next = do
+  there <- hasBuild
+  st <- Commands.styleNow
+  if there
+  then Describing.described
+      st
+      (\d ->
+         rightly st cmd d.parts (case beforeCheck d.parts of
+           [] -> next
+           steps -> runGraph st cmd False True (nodesOf steps False) next))
+  else next
 
 appsAmong : List Described.Part -> List Commands.App
 appsAmong parts =
@@ -466,6 +501,7 @@ buildParts st names parts = case unknownName parts names of
         st
         "build"
         False
+        False
         (nodesOf chosen (List.null names || List.any Described.isProgram chosen))
         (shipsThere
            st
@@ -582,6 +618,7 @@ installParts st dir t done parts = case appsAmong parts of
       st
       "install"
       True
+      False
       (nodesOf parts True)
       (shipsThere
          st
