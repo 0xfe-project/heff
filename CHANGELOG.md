@@ -17,6 +17,7 @@
 - `heff test`, `heff bench` and `heff run` first make the steps of the project's `build.hf`, so that a module a step writes, such as one extracted by cute, need not be committed and is never an old one (#228).
 - `heff install github.com/0xfe-project/cute@0.6.1` installs a version of a program beside its others, run as `cute@0.6.1` or `cute@0.6` (#240).
 - A function given only some of its arguments no longer runs early where it hands them all on to another: a `panic`, an abandon or an endless loop came before its time (#241).
+- A call made last is one in C also where its function ends by calling a continuation: a thread of cml that waited for 60,000 timers, one after another, overflowed its stack (#242).
 
 ### Library
 
