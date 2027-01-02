@@ -7,7 +7,7 @@ import heff.compile.specialised as Proved
 import std.ordmap as OrdMap
 import string as String
 
-type Known = { body : Proved.Term, inlined : Bool, copied : Int, telling : Bool }
+type Known = { body : Proved.Noted, inlined : Bool, copied : Int, telling : Bool }
 
 type Keyed = { id : Int, def : IR.Def }
 
@@ -29,9 +29,6 @@ selectedMost = 4000
 copiedMost : Int
 copiedMost = 12000
 
-keyMost : Int
-keyMost = 100000
-
 nestedMost : Int
 nestedMost = 12
 
@@ -44,33 +41,33 @@ madeMost = 100000
 fuel : Int
 fuel = 4000
 
-arity : Proved.Term -> Int
-arity (Lam_ b) = 1 + arity b
+arity : Proved.Noted -> Int
+arity (Nlam _ _ b) = 1 + arity b
 arity _ = 0
 
-tells : Proved.Term -> Bool
-tells (Lam_ _) = True
-tells (Field_ _ _ _) = True
+tells : Proved.Noted -> Bool
+tells (Nlam _ _ _) = True
+tells (Nfield _ _ _ _) = True
 tells _ = False
 
-isRecord : Proved.Term -> Bool
-isRecord (Field_ _ _ _) = True
+isRecord : Proved.Noted -> Bool
+isRecord (Nfield _ _ _ _) = True
 isRecord _ = False
 
-buildsRecord : Proved.Term -> Bool
-buildsRecord (Lam_ b) = buildsRecord b
+buildsRecord : Proved.Noted -> Bool
+buildsRecord (Nlam _ _ b) = buildsRecord b
 buildsRecord b = isRecord b
 
-givesRecord : Proved.Term -> Bool
+givesRecord : Proved.Noted -> Bool
 givesRecord t = case t of
-  App_ _ (Field_ _ _ _) -> True
-  App_ f a -> givesRecord f || givesRecord a
-  Lam_ b -> givesRecord b
-  Bind_ a b -> givesRecord a || givesRecord b
-  Branch _ s y n -> givesRecord s || givesRecord y || givesRecord n
+  Napp _ (Nfield _ _ _ _) -> True
+  Napp f a -> givesRecord f || givesRecord a
+  Nlam _ _ b -> givesRecord b
+  Nbind _ a b -> givesRecord a || givesRecord b
+  Nbranch _ _ s y n -> givesRecord s || givesRecord y || givesRecord n
   _ -> False
 
-mostFor : Proved.Term -> Int
+mostFor : Proved.Noted -> Int
 mostFor b =
   if isRecord b then selectedMost
   else if buildsRecord b || givesRecord b then buildingMost
@@ -78,7 +75,7 @@ mostFor b =
 
 type Weighed = { sizes : OrdMap.OrdMap Int Int, known : OrdMap.OrdMap Int Known }
 
-weighed : (Int -> Bool) -> OrdMap.OrdMap Int Proved.Term -> List Int -> OrdMap.OrdMap Int Known
+weighed : (Int -> Bool) -> OrdMap.OrdMap Int Proved.Noted -> List Int -> OrdMap.OrdMap Int Known
 weighed safe bodies order =
   (List.foldl weigh { sizes = OrdMap.empty, known = OrdMap.empty } order).known
   where
@@ -110,15 +107,15 @@ firstCopy : Int
 firstCopy = 100000000
 
 type Found =
-  { copies : OrdMap.OrdMap Int Proved.Copy
-  , keys : OrdMap.OrdMap String Int
-  , refused : OrdMap.OrdMap String Unit
-  , made : OrdMap.OrdMap Int Proved.Term
+  { copies : OrdMap.OrdMap Int Proved.NCopy
+  , keys : OrdMap.OrdMap Int Int
+  , refused : OrdMap.OrdMap Int Unit
+  , made : OrdMap.OrdMap Int Proved.Noted
   , budget : Int
   , next : Int
   }
 
-type Fused = { made : OrdMap.OrdMap Int Proved.Term, found : Found }
+type Fused = { made : OrdMap.OrdMap Int Proved.Noted, found : Found }
 
 foundWithin : Int -> Found
 foundWithin n =
@@ -130,72 +127,69 @@ foundWithin n =
   , next = firstCopy
   }
 
-sizeIn : Proved.Term -> Int
+sizeIn : Proved.Noted -> Int
 sizeIn t = Fragment.sizeOf t 0
 
-type Asked = { key : String, copy : Proved.Copy, actuals : List Proved.Term }
+type Asked = { key : Int, copy : Unit -> Proved.NCopy, actuals : List Proved.Noted }
 
-unwound : Proved.Term -> List Proved.Around -> (Proved.Term, List Proved.Around)
+unwound : Proved.Noted -> List Proved.Surround -> (Proved.Noted, List Proved.Surround)
 unwound t acc = case t of
-  App_ f a -> unwound f (Given a :: acc)
-  Bind_ a b -> unwound a (ThenIn b :: acc)
-  Proj l r -> unwound r (PartOf l :: acc)
-  Branch u s y n -> unwound s (ChosenBy u y n :: acc)
+  Napp f a -> unwound f (Ngiven a :: acc)
+  Nbind x a b -> unwound a (NthenIn x b :: acc)
+  Nproj l x r -> unwound r (NpartOf l x :: acc)
+  Nbranch u x s y n -> unwound s (NchosenBy u x y n :: acc)
   _ -> (t, acc)
 
-headOf : Proved.Term -> Int
+headOf : Proved.Noted -> Int
 headOf t = case t of
-  App_ f _ -> headOf f
-  Bind_ a _ -> headOf a
-  Proj _ r -> headOf r
-  Glob g -> g
+  Napp f _ -> headOf f
+  Nbind _ a _ -> headOf a
+  Nproj _ _ r -> headOf r
+  Nglob g -> g
   _ -> 0 - 1
 
 argsFirst : Int
-          -> List Proved.Around
-          -> List Proved.Term
-          -> (List Proved.Term, List Proved.Around)
-argsFirst k (Given a :: rest) out =
-  if k > 0 then argsFirst (k - 1) rest (a :: out) else (out, Given a :: rest)
+          -> List Proved.Surround
+          -> List Proved.Noted
+          -> (List Proved.Noted, List Proved.Surround)
+argsFirst k (Ngiven a :: rest) out =
+  if k > 0 then argsFirst (k - 1) rest (a :: out) else (out, Ngiven a :: rest)
 argsFirst k rest out = (out, rest)
 
-calls : Proved.Term -> Bool
+calls : Proved.Noted -> Bool
 calls b = case unwound b [] of
-  (Var_ i, _ :: _) -> i == 0
+  (Nvar i, _ :: _) -> i == 0
   _ -> False
 
-worth : Proved.Around -> Bool
-worth (Given a) = Proved.done a
-worth (ThenIn b) = calls b
-worth (PartOf _) = True
-worth (ChosenBy _ _ _) = False
+worth : Proved.Surround -> Bool
+worth (Ngiven a) = Proved.nfinished a
+worth (NthenIn _ b) = calls b
+worth (NpartOf _ _) = True
+worth (NchosenBy _ _ _ _) = False
 
-taken : List Proved.Around -> Bool
+taken : List Proved.Surround -> Bool
 taken around = List.all worth around
 
 position : Int -> List Int -> Int -> Int
 position x [] i = i
 position x (y :: ys) i = if x == y then i else position x ys (i + 1)
 
-renamed : List Int -> Proved.Term -> Proved.Term
-renamed free t = Proved.ren ~(\i -> position i free 0) t
+renamed : List Int -> Int -> Proved.Noted -> Proved.Noted
+renamed free d t = Proved.put ~(\i -> Nvar (position i free 0)) (\j -> List.length free) d t
 
-renamedUnder : List Int -> Proved.Term -> Proved.Term
-renamedUnder free t = Proved.ren ~(\i -> if i == 0 then 0 else 1 + position (i - 1) free 0) t
-
-renamedAround : List Int -> Proved.Around -> Proved.Around
+renamedAround : List Int -> Proved.Surround -> Proved.Surround
 renamedAround free x = case x of
-  Given a -> Given (renamed free a)
-  ThenIn b -> ThenIn (renamedUnder free b)
-  PartOf l -> PartOf l
-  ChosenBy u y n -> ChosenBy u (renamedUnder free y) (renamed free n)
+  Ngiven a -> Ngiven (renamed free 0 a)
+  NthenIn m b -> NthenIn m (renamed free 1 b)
+  NpartOf l m -> NpartOf l m
+  NchosenBy u m y n -> NchosenBy u m (renamed free 1 y) (renamed free 0 n)
 
-telling : OrdMap.OrdMap Int Known -> Proved.Term -> Bool
-telling known (Glob g) = maybe False (\(k : Known) -> k.telling) (OrdMap.lookup g known)
+telling : OrdMap.OrdMap Int Known -> Proved.Noted -> Bool
+telling known (Nglob g) = maybe False (\(k : Known) -> k.telling) (OrdMap.lookup g known)
 telling known a = tells a
 
-asked : OrdMap.OrdMap Int Known -> Proved.Term -> Maybe Asked
-asked known t = case OrdMap.lookup (headOf t) known of
+asked : OrdMap.OrdMap Int Known -> List Int -> Proved.Noted -> Maybe Asked
+asked known marks t = case OrdMap.lookup (headOf t) known of
   Nothing -> Nothing
   Just k ->
     if k.copied <= 0 then Nothing
@@ -203,111 +197,120 @@ asked known t = case OrdMap.lookup (headOf t) known of
          let tellsOutside : Bool =
            List.any
              (\x -> case x of
-              Given a -> telling known a
+              Ngiven a -> telling known a
               _ -> False)
              outside
          in
          if List.null backwards
-            || not (List.all Proved.done backwards)
+            || not (List.all Proved.nfinished backwards)
             || not (taken outside)
             || not (List.any (telling known) backwards || tellsOutside)
          then Nothing
-         else let free : List Int =
+         else let whole = Proved.nwrapped outside Nbare in
+              let free : List Int =
                 List.map
                   fst
                   (OrdMap.toList
                      (Fragment.freeIn
                         0
-                        (Proved.wrapped outside Bare)
+                        whole
                         (List.foldl (\acc x -> Fragment.freeIn 0 x acc) OrdMap.empty backwards)))
               in
-              let around = List.map (renamedAround free) outside in
-              let size =
-                List.foldl
-                  (\n a -> Fragment.sizeOf a n)
-                  (Fragment.sizeOf (Proved.wrapped outside Bare) 0)
-                  backwards
-              in
-              if size > keyMost then Nothing
-              else case List.map (renamed free) backwards of
-                [] -> Nothing
-                last :: before ->
-                  Just
-                    { key =
-                        debug (headOf t)
-                        ^ ":"
-                        ^ String.join "|" (List.map Fragment.textOf (last :: before))
-                        ^ "@"
-                        ^ Fragment.textOf (Proved.wrapped around Bare)
-                    , copy =
+              let at : Int -> Int = \i -> position i free 0 in
+              case backwards of
+              [] -> Nothing
+              last :: before ->
+                Just
+                  { key =
+                      Fragment.hashOnto
+                        at
+                        0
+                        whole
+                        (List.foldl
+                           (\h a -> Fragment.hashOnto at 0 a (Fragment.mixed h 99))
+                           (headOf t)
+                           backwards)
+                  , copy = \_ ->
                         { original = headOf t
-                        , last = last
-                        , before = before
-                        , around = around
+                        , last = renamed free 0 last
+                        , before = List.map (renamed free 0) before
+                        , around = List.map (renamedAround free) outside
                         , extra = if List.null free then 0 else List.length free - 1
+                        , marks = List.map (\i -> fromMaybe 0 (List.index i marks)) free
                         }
-                    , actuals = if List.null free then [Bare] else List.map (\i -> Var_ i) free
-                    }
+                  , actuals = if List.null free then [Nbare] else List.map (\i -> Nvar i) free
+                  }
 
-defsIn : OrdMap.OrdMap Int Known -> Int -> Proved.Maybe_ Proved.Term
+defsIn : OrdMap.OrdMap Int Known -> Int -> Proved.Maybe_ Proved.Noted
 defsIn known g = maybe None (\(k : Known) -> Some k.body) (OrdMap.lookup g known)
 
 inlines : OrdMap.OrdMap Int Known -> Int -> Bool
 inlines known g = maybe False (\(k : Known) -> k.inlined) (OrdMap.lookup g known)
 
-fusedIn : OrdMap.OrdMap Int Known -> Proved.Term -> Proved.Term
-fusedIn known t = Proved.fuse ~(Proved.inlining (inlines known) (defsIn known)) fuel fuel t
+fusedIn : OrdMap.OrdMap Int Known -> Proved.Noted -> Proved.Noted
+fusedIn known t = Proved.nfuse (\g -> if inlines known g then defsIn known g else None) fuel fuel t
 
 spendable : Int
 spendable = 1000000
 
 mutual
-  seek : OrdMap.OrdMap Int Known -> List Int -> Int -> Proved.Term -> Found -> Found
-  seek known above most t f = case asked known t of
+  seek : OrdMap.OrdMap Int Known -> List Int -> List Int -> Int -> Proved.Noted -> Found -> Found
+  seek known marks above most t f = case asked known marks t of
     Just a ->
       if OrdMap.member a.key f.keys
          || OrdMap.member a.key f.refused
          || f.next >= most
          || f.budget <= 0
-         || List.length (List.keepIf (\g -> g == a.copy.original) above) >= nestedMost
+         || List.length (List.keepIf (\g -> g == headOf t) above) >= nestedMost
       then f
       else let h = f.next in
+           let c = a.copy MkUnit in
            let f2 : Found =
              { f
-             | copies = OrdMap.insert h a.copy f.copies
+             | copies = OrdMap.insert h c f.copies
              , keys = OrdMap.insert a.key h f.keys
              , next = h + 1
              }
            in
-           case Proved.ready (defsIn known) (\i -> if i == h then Some a.copy else None) h of
-           Some (c, b) ->
-             let made = fusedIn known (Proved.instanceOf c b) in
+           case Proved.nready (defsIn known) (\i -> if i == h then Some c else None) h of
+           Some (_, b) ->
+             let made = fusedIn known (Proved.ninstanceOf c b) in
              let size = sizeIn made in
              if size > madeMost
              then { f | refused = OrdMap.insert a.key MkUnit f.refused, budget = f.budget - size }
              else seek
                  known
-                 (a.copy.original :: above)
+                 c.marks
+                 (c.original :: above)
                  most
                  made
                  { f2 | budget = f2.budget - size, made = OrdMap.insert h made f2.made }
            None -> f
-    Nothing -> deeper known above most t f
+    Nothing -> deeper known marks above most t f
 
-  deeper : OrdMap.OrdMap Int Known -> List Int -> Int -> Proved.Term -> Found -> Found
-  deeper known above most t f = case t of
-    Lam_ b -> seek known above most b f
-    App_ g a -> seek known above most a (seek known above most g f)
-    Bind_ a b -> seek known above most b (seek known above most a f)
-    Field_ _ a r -> seek known above most r (seek known above most a f)
-    Proj _ r -> seek known above most r f
-    Tag_ _ r -> seek known above most r f
-    Native _ r -> seek known above most r f
-    Branch _ s y n -> seek known above most n (seek known above most y (seek known above most s f))
+  deeper : OrdMap.OrdMap Int Known
+         -> List Int
+         -> List Int
+         -> Int
+         -> Proved.Noted
+         -> Found
+         -> Found
+  deeper known marks above most t f =
+    let under : Int -> Proved.Noted -> Found -> Found = \x -> seek known (x :: marks) above most in
+    let on : Proved.Noted -> Found -> Found = seek known marks above most in
+    case t of
+    Nlam x _ b -> under x b f
+    Napp g a -> on a (on g f)
+    Nbind x a b -> under x b (on a f)
+    Nfield _ _ a r -> on r (on a f)
+    Nproj _ _ r -> on r f
+    Ntag _ _ r -> on r f
+    Nnative _ r -> on r f
+    Nbranch _ _ s y n -> on n (under 0 y (on s f))
     _ -> f
 
-picked : OrdMap.OrdMap Int Known -> Found -> Proved.Term -> Proved.Maybe_ (Int, List Proved.Term)
-picked known f t = case asked known t of
+picked : OrdMap.OrdMap Int Known -> Found -> Proved.Noted -> Proved.Maybe_ (Int, List Proved.Noted)
+picked known f t = case asked known [] t of
   Just a -> case OrdMap.lookup a.key f.keys of
     Just h -> Some (h, a.actuals)
     Nothing -> None
@@ -321,7 +324,7 @@ realised (Kept _ redo :: rest) s = case redo s of
   (Nothing, s2) -> realised rest s2
 
 originalIn : Found -> Int -> Int
-originalIn f h = maybe h (\(c : Proved.Copy) -> c.original) (OrdMap.lookup h f.copies)
+originalIn f h = maybe h (\(c : Proved.NCopy) -> c.original) (OrdMap.lookup h f.copies)
 
 continued : IR.Expr -> Bool
 continued (EProj _ l _ _) = List.elem l ["malg", "ret", "hmap"]
@@ -389,7 +392,11 @@ reachedFrom concerned r g =
       { r2 | order = d :: r2.order }
 
 provedRegion : List IR.Def
-             -> OrdMap.OrdMap String IR.Def -> Int -> List String -> List IR.Def -> (List Simplify.Item, Int)
+             -> OrdMap.OrdMap String IR.Def
+             -> Int
+             -> List String
+             -> List IR.Def
+             -> (List Simplify.Item, Int)
 provedRegion defs all s1 roots region =
   let sg = Simplify.safeGlobals defs in
   let n =
@@ -409,7 +416,7 @@ provedRegion defs all s1 roots region =
   let byId : OrdMap.OrdMap Int IR.Def =
     OrdMap.fromList (List.map (\(k : Keyed) -> (k.id, k.def)) keyed)
   in
-  let whole : OrdMap.OrdMap Int Proved.Term =
+  let whole : OrdMap.OrdMap Int Proved.Noted =
     OrdMap.fromList
       (List.mapMaybe
          (\(k : Keyed) -> maybeMap (\t -> (k.id, t)) (Fragment.termOf n [] 0 k.def.body))
@@ -425,12 +432,12 @@ provedRegion defs all s1 roots region =
   let fused : Fused =
     List.foldl
       (\(f : Fused) g -> case OrdMap.lookup g whole of
-         Nothing -> f
-         Just t ->
-           let t2 = fusedIn known t in
-           { made = OrdMap.insert g t2 f.made
-           , found = seek known [] (f.found.next + perRoot) t2 f.found
-           })
+       Nothing -> f
+       Just t ->
+         let t2 = fusedIn known t in
+         { made = OrdMap.insert g t2 f.made
+         , found = seek known [] [] (f.found.next + perRoot) t2 f.found
+         })
       { made = OrdMap.empty, found = foundWithin spendable }
       rooted
   in
@@ -448,13 +455,15 @@ provedRegion defs all s1 roots region =
           (List.map fst (OrdMap.toList found.copies))
     }
   in
-  let copies : Int -> Proved.Maybe_ Proved.Copy =
-    \h -> maybe None (\c -> Some c) (OrdMap.lookup h found.copies) in
-  let replacedIn : Proved.Term -> Proved.Term =
-    Proved.replaced ~(Proved.ready (defsIn known) copies) (picked known found) fuel
+  let copies : Int -> Proved.Maybe_ Proved.NCopy = \h ->
+      maybe None (\c -> Some c) (OrdMap.lookup h found.copies)
   in
-  let written : (List IR.Def, Int) -> (Int, Proved.Term) -> (List IR.Def, Int) =
-    \(acc, s2) (g, t) ->
+  let replacedIn : Proved.Noted -> Proved.Noted =
+    Proved.nreplaced (Proved.nready (defsIn known) copies) (picked known found) fuel
+  in
+  let written : (List IR.Def, Int)
+    -> (Int, Proved.Noted)
+    -> (List IR.Def, Int) = \(acc, s2) (g, t) ->
       let (e, s3) = Fragment.exprOf n2 [] s2 t in
       let name = Fragment.globalText n2 g in
       (IR.mkDef name (maybe name (\(d : IR.Def) -> d.name) (OrdMap.lookup g byId)) e :: acc, s3)
@@ -462,7 +471,7 @@ provedRegion defs all s1 roots region =
   let (copied, s2) =
     List.foldl
       (\acc (h, t) -> case OrdMap.lookup h found.copies of
-       Just c -> written acc (h, Proved.copied c (replacedIn t))
+       Just c -> written acc (h, Proved.ncopied c (replacedIn t))
        Nothing -> acc)
       (Nil, s1)
       (OrdMap.toList found.made)
@@ -498,27 +507,26 @@ provedItems entry s items =
   in
   let roots = List.keepIf (\(d : IR.Def) -> handled builders d.body) defs in
   if List.null roots then (items, s)
-  else
-    let all : OrdMap.OrdMap String IR.Def =
-      OrdMap.fromList (List.map (\(d : IR.Def) -> (d.key, d)) defs)
-    in
-    let concerned : OrdMap.OrdMap String IR.Def =
-      List.foldl
-        (\m (d : IR.Def) ->
-           if continued d.body
-              || isSmall d.body
-              || recordBody d.body
-              || List.any (\g -> OrdMap.member g m) (IR.globalsIn d.body)
-           then OrdMap.insert d.key d m
-           else m)
-        OrdMap.empty
-        defs
-    in
-    let region =
-      List.reverse
-        (List.foldl
-           (\r (d : IR.Def) -> reachedFrom concerned r d.key)
-           { seen = OrdMap.empty, order = Nil }
-           roots).order
-    in
-    provedRegion defs all s1 (List.map (\(d : IR.Def) -> d.key) roots) region
+  else let all : OrdMap.OrdMap String IR.Def =
+         OrdMap.fromList (List.map (\(d : IR.Def) -> (d.key, d)) defs)
+       in
+       let concerned : OrdMap.OrdMap String IR.Def =
+         List.foldl
+           (\m (d : IR.Def) ->
+              if continued d.body
+                 || isSmall d.body
+                 || recordBody d.body
+                 || List.any (\g -> OrdMap.member g m) (IR.globalsIn d.body)
+              then OrdMap.insert d.key d m
+              else m)
+           OrdMap.empty
+           defs
+       in
+       let region =
+         List.reverse
+           (List.foldl
+              (\r (d : IR.Def) -> reachedFrom concerned r d.key)
+              { seen = OrdMap.empty, order = Nil }
+              roots).order
+       in
+       provedRegion defs all s1 (List.map (\(d : IR.Def) -> d.key) roots) region

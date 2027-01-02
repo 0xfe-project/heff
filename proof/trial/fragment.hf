@@ -10,8 +10,11 @@ import string as String
 
 data Thing
   = TGlobal String
-  | TTag String Int (List IR.FieldTy)
-  | TLabel String (List String) IR.FieldTy
+  | TTag String Int
+  | TLabel String
+  | TField IR.FieldTy
+  | TShape (List String) IR.FieldTy
+  | TTypes (List IR.FieldTy)
   | TLiteral IR.Expr
   | TCall Prim
   | TForeign String
@@ -22,7 +25,7 @@ data Thing
 type Names =
   { ids : OrdMap.OrdMap String Int
   , things : OrdMap.OrdMap Int Thing
-  , arities : OrdMap.OrdMap String Int
+  , params : OrdMap.OrdMap String (List Int)
   , steady : IR.Expr -> Bool
   , bodyOf : String -> Maybe IR.Expr
   }
@@ -43,32 +46,50 @@ tagKey t k = "t:" ^ debug k ^ t
 literalKey : IR.Expr -> String
 literalKey e = "k:" ^ Spec.keyIn [] e
 
+typesKey : List IR.FieldTy -> String
+typesKey ts = "y:" ^ String.join "," (List.map IR.fieldTyName ts)
+
+fieldKey : IR.FieldTy -> String
+fieldKey ty = "f:" ^ IR.fieldTyName ty
+
+shapeKey : List String -> IR.FieldTy -> String
+shapeKey sh ty = "s:" ^ IR.fieldTyName ty ^ ":" ^ String.join "," sh
+
+marked : String -> Int
+marked x = if IR.isCont x then 1 else 0
+
+paramsOf : IR.Expr -> List Int
+paramsOf (ELam xs b) = List.map marked xs ++ paramsOf b
+paramsOf _ = []
+
 thingsIn : List IR.Expr -> List (String, Thing) -> List (String, Thing)
 thingsIn [] acc = acc
 thingsIn (e :: rest) acc = thingsIn (IR.partsOnto e rest) (ofExpr e)
   where
   ofCond : IR.Cond -> List (String, Thing) -> List (String, Thing)
   ofCond (CRel p _ _) more = ("r:" ^ Spec.keyIn [] (EPrim p), TRelation p) :: more
-  ofCond CTrue more = (tagKey "True" 0, TTag "True" 0 []) :: more
-  ofCond CFalse more = (tagKey "False" 0, TTag "False" 0 []) :: more
+  ofCond CTrue more = (tagKey "True" 0, TTag "True" 0) :: more
+  ofCond CFalse more = (tagKey "False" 0, TTag "False" 0) :: more
   ofCond (CNot c) more = ofCond c more
-  ofCond (CIf a b c) more =
-    (tagKey "True" 0, TTag "True" 0 []) :: ofCond a (ofCond b (ofCond c more))
+  ofCond (CIf a b c) more = (tagKey "True" 0, TTag "True" 0) :: ofCond a (ofCond b (ofCond c more))
   ofCond _ more = more
   ofExpr : IR.Expr -> List (String, Thing)
   ofExpr (EGlobal g) = ("g:" ^ g, TGlobal g) :: acc
-  ofExpr (ETag t args ts) = (tagKey t (List.length args), TTag t (List.length args) ts) :: acc
+  ofExpr (ETag t args ts) =
+    (tagKey t (List.length args), TTag t (List.length args)) :: (typesKey ts, TTypes ts) :: acc
   ofExpr (EMatch _ arms) =
     List.map
       (\a ->
          ( tagKey (IR.armTag a) (List.length (IR.armVars a))
-         , TTag (IR.armTag a) (List.length (IR.armVars a)) []
+         , TTag (IR.armTag a) (List.length (IR.armVars a))
          ))
       arms
     ++ acc
   ofExpr (ERecord fs ts) =
-    List.map (\((l, _), ty) -> ("l:" ^ l, TLabel l [] ty)) (List.zip fs ts) ++ acc
-  ofExpr (EProj _ l sh ty) = ("l:" ^ l, TLabel l sh ty) :: acc
+    List.map (\(l, _) -> ("l:" ^ l, TLabel l)) fs
+    ++ List.map (\ty -> (fieldKey ty, TField ty)) ts
+    ++ acc
+  ofExpr (EProj _ l sh ty) = ("l:" ^ l, TLabel l) :: (shapeKey sh ty, TShape sh ty) :: acc
   ofExpr (ECall g _) = ("c:" ^ g, TForeign g) :: acc
   ofExpr (EPrimCall p _) = ("p:" ^ Spec.keyIn [] (EPrim p), TCall p) :: acc
   ofExpr (EBool c) = ofCond c acc
@@ -82,25 +103,9 @@ thingsIn (e :: rest) acc = thingsIn (IR.partsOnto e rest) (ofExpr e)
   ofExpr (EFloat32 x) = (literalKey (EFloat32 x), TLiteral (EFloat32 x)) :: acc
   ofExpr _ = acc
 
-agreedTy : IR.FieldTy -> IR.FieldTy -> IR.FieldTy
-agreedTy a b = if IR.fieldTyName a == IR.fieldTyName b then a else FtAny
-
-agreed : Thing -> Thing -> Thing
-agreed (TLabel l xs a) (TLabel _ ys b) =
-  TLabel
-    l
-    (if List.null ys || xs == ys then xs else if List.null xs then ys else ["?"])
-    (agreedTy a b)
-agreed (TTag t n xs) (TTag _ m ys) =
-  TTag t n (if List.null ys then xs else if List.null xs then ys else List.zipWith agreedTy xs ys)
-agreed a _ = a
-
 named : Names -> (String, Thing) -> Names
 named n (k, t) = case OrdMap.lookup k n.ids of
-  Just i ->
-    { n
-    | things = OrdMap.insert i (maybe t (\u -> agreed u t) (OrdMap.lookup i n.things)) n.things
-    }
+  Just _ -> n
   Nothing ->
     let i = OrdMap.size n.ids in
     { n | ids = OrdMap.insert k i n.ids, things = OrdMap.insert i t n.things }
@@ -113,76 +118,75 @@ namesOf steady primitives bodyOf defs =
        named
        { ids = OrdMap.empty
        , things = OrdMap.empty
-       , arities =
+       , params =
            OrdMap.fromList
-             (List.map
-                (\(d : IR.Def) -> (d.key, List.length (fst (Simplify.flattenLambdas d.body))))
-                defs)
+             (List.map (\(d : IR.Def) -> (d.key, paramsOf d.body)) defs)
        , steady = steady
        , bodyOf = bodyOf
        }
        (("not", TNot)
         :: ("stop", TGlobal "?")
+        :: (fieldKey FtAny, TField FtAny)
         :: ("abandon", TStop)
-        :: (tagKey "True" 0, TTag "True" 0 [])
+        :: (tagKey "True" 0, TTag "True" 0)
         :: List.map (\q -> (literalKey (EPrim q), TLiteral (EPrim q))) primitives
-        ++ List.map (\i -> ("l:" ^ place i, TLabel (place i) [] FtAny)) (List.range 0 60)))
+           ++ List.map (\i -> ("l:" ^ place i, TLabel (place i))) (List.range 0 60)))
     (List.concatMap (\(d : IR.Def) -> ("g:" ^ d.key, TGlobal d.key) :: thingsIn [d.body] []) defs)
 
 idOf : Names -> String -> Int
 idOf n k = fromMaybe (0 - 1) (OrdMap.lookup k n.ids)
 
-type Scope = List (String, Int -> Proved.Term)
+type Scope = List (String, Int -> Proved.Noted)
 
-local : Int -> Int -> Proved.Term
-local l d = Var_ (d - l - 1)
+local : Int -> Int -> Proved.Noted
+local l d = Nvar (d - l - 1)
 
 inScope : List String -> Int -> Scope -> Scope
 inScope [] _ sc = sc
 inScope (x :: xs) d sc = inScope xs (d + 1) ((x, local d) :: sc)
 
-chain : List (Int, Proved.Term) -> Proved.Term
-chain [] = Bare
-chain ((l, a) :: rest) = Field_ l a (chain rest)
+chain : List (Int, Int, Proved.Noted) -> Proved.Noted
+chain [] = Nbare
+chain ((l, x, a) :: rest) = Nfield l x a (chain rest)
 
-applied : Proved.Term -> List Proved.Term -> Proved.Term
+applied : Proved.Noted -> List Proved.Noted -> Proved.Noted
 applied f [] = f
-applied f (a :: args) = applied (App_ f a) args
+applied f (a :: args) = applied (Napp f a) args
 
-lams : Int -> Proved.Term -> Proved.Term
-lams n b = if n <= 0 then b else Lam_ (lams (n - 1) b)
+lams : List Int -> Proved.Noted -> Proved.Noted
+lams [] b = b
+lams (x :: xs) b = Proved.closing x (lams xs b)
 
-shifted : Int -> Proved.Term -> Proved.Term
-shifted n t = if n == 0 then t else shifted (n - 1) (Proved.weak t)
-
-partly : Int -> Proved.Term -> List Proved.Term -> Proved.Term
+partly : List Int -> Proved.Noted -> List Proved.Noted -> Proved.Noted
+partly [] f args = applied f args
 partly lacking f args =
-  if lacking <= 0 then applied f args
-  else lams
-      lacking
-      (applied
-         (shifted lacking f)
-         (List.map (shifted lacking) args
-          ++ List.map (\i -> Var_ (lacking - 1 - i)) (List.range 0 (lacking - 1))))
+  let n = List.length lacking in
+  lams
+    lacking
+    (applied
+       (Proved.lifted n 0 f)
+       (List.map (Proved.lifted n 0) args
+        ++ List.map (\i -> Nvar (n - 1 - i)) (List.range 0 (n - 1))))
 
-inOrder : Bool -> Int -> Proved.Term -> List Proved.Term -> Proved.Term
+inOrder : Bool -> List Int -> Proved.Noted -> List Proved.Noted -> Proved.Noted
 inOrder steady lacking f args =
-  if List.all Proved.done args then partly lacking f args
-  else if steady || Proved.done f then given f args []
-  else Bind_ f (inOrder True lacking (Var_ 0) (List.map Proved.weak args))
+  if List.all Proved.nfinished args then partly lacking f args
+  else if steady || Proved.nfinished f then given f args []
+  else Nbind 0 f (inOrder True lacking (Nvar 0) (List.map Proved.nweak args))
   where
-  given : Proved.Term -> List Proved.Term -> List Proved.Term -> Proved.Term
+  given : Proved.Noted -> List Proved.Noted -> List Proved.Noted -> Proved.Noted
   given g [] out = partly lacking g (List.reverse out)
   given g (a :: rest) out =
-    if Proved.done a then given g rest (a :: out)
-    else Bind_
+    if Proved.nfinished a then given g rest (a :: out)
+    else Nbind
+        0
         a
-        (given (Proved.weak g) (List.map Proved.weak rest) (Var_ 0 :: List.map Proved.weak out))
+        (given (Proved.nweak g) (List.map Proved.nweak rest) (Nvar 0 :: List.map Proved.nweak out))
 
-takes : Names -> IR.Expr -> Int
-takes n (EGlobal g) = fromMaybe 0 (OrdMap.lookup g n.arities)
-takes n (EPrim p) = primArity p
-takes n _ = 0
+takes : Names -> IR.Expr -> List Int
+takes n (EGlobal g) = fromMaybe [] (OrdMap.lookup g n.params)
+takes n (EPrim p) = List.replicate (primArity p) 0
+takes n _ = []
 
 asPrimitive : Names -> IR.Expr -> IR.Expr
 asPrimitive n (EGlobal g) = case n.bodyOf g of
@@ -207,117 +211,113 @@ gathered n (EApp g before) args =
        Nothing -> (h0, all0)
      _ -> (h0, all0))
   in
-  if List.length all < takes n h then (h, all ++ args) else (EApp h all, args)
+  if List.length all < List.length (takes n h) then (h, all ++ args) else (EApp h all, args)
 gathered n f args = (asPrimitive n f, args)
 
 mutual
-  termOf : Names -> Scope -> Int -> IR.Expr -> Maybe Proved.Term
+  termOf : Names -> Scope -> Int -> IR.Expr -> Maybe Proved.Noted
   termOf n sc d (EVar x) = maybeMap (\f -> f d) (List.lookup x sc)
-  termOf n sc d (EGlobal g) = Just (Glob (idOf n ("g:" ^ g)))
-  termOf n sc d (EInt i) = Just (Lit (idOf n (literalKey (EInt i))))
-  termOf n sc d (EStr s) = Just (Lit (idOf n (literalKey (EStr s))))
-  termOf n sc d (EPrim p) = Just (Lit (idOf n (literalKey (EPrim p))))
-  termOf n sc d (EFloat x) = Just (Lit (idOf n (literalKey (EFloat x))))
-  termOf n sc d (EBytes s) = Just (Lit (idOf n (literalKey (EBytes s))))
-  termOf n sc d (EFixed w i) = Just (Lit (idOf n (literalKey (EFixed w i))))
-  termOf n sc d (EFloat32 x) = Just (Lit (idOf n (literalKey (EFloat32 x))))
-  termOf n sc d (ECall g args) = maybeMap (Native (idOf n ("c:" ^ g))) (packed n sc d args)
+  termOf n sc d (EGlobal g) = Just (Nglob (idOf n ("g:" ^ g)))
+  termOf n sc d (EInt i) = Just (Nlit (idOf n (literalKey (EInt i))))
+  termOf n sc d (EStr s) = Just (Nlit (idOf n (literalKey (EStr s))))
+  termOf n sc d (EPrim p) = Just (Nlit (idOf n (literalKey (EPrim p))))
+  termOf n sc d (EFloat x) = Just (Nlit (idOf n (literalKey (EFloat x))))
+  termOf n sc d (EBytes s) = Just (Nlit (idOf n (literalKey (EBytes s))))
+  termOf n sc d (EFixed w i) = Just (Nlit (idOf n (literalKey (EFixed w i))))
+  termOf n sc d (EFloat32 x) = Just (Nlit (idOf n (literalKey (EFloat32 x))))
+  termOf n sc d (ECall g args) = maybeMap (Nnative (idOf n ("c:" ^ g))) (packed n sc d args)
   termOf n sc d (ELam xs b) =
-    maybeMap (lams (List.length xs)) (termOf n (inScope xs d sc) (d + List.length xs) b)
+    maybeMap (lams (List.map marked xs)) (termOf n (inScope xs d sc) (d + List.length xs) b)
   termOf n sc d (EApp f args) =
     let (h, all) = gathered n f args in
     do
     h2 <- termOf n sc d h
     all2 <- termsOf n sc d all
-    pure (inOrder (n.steady h) (takes n h - List.length all) h2 all2)
+    pure (inOrder (n.steady h) (List.drop (List.length all) (takes n h)) h2 all2)
   termOf n sc d (ELet x a b) = do
     a2 <- termOf n sc d a
     b2 <- termOf n (inScope [x] d sc) (d + 1) b
-    pure (Bind_ a2 b2)
-  termOf n sc d (ERecord fs _) = do
+    pure (Nbind (marked x) a2 b2)
+  termOf n sc d (ERecord fs ts) = do
     args <- termsOf n sc d (List.map snd fs)
-    pure (chain (List.zip (List.map (\f -> idOf n ("l:" ^ fst f)) fs) args))
-  termOf n sc d (EProj e l _ _) = maybeMap (Proj (idOf n ("l:" ^ l))) (termOf n sc d e)
-  termOf n sc d (ETag t args _) =
-    maybeMap (Tag_ (idOf n (tagKey t (List.length args)))) (packed n sc d args)
+    pure
+        (chain
+           (List.zipWith
+              (\((l, _), ty) a -> (idOf n ("l:" ^ l), idOf n (fieldKey ty), a))
+              (List.zip fs ts)
+              args))
+  termOf n sc d (EProj e l sh ty) =
+    maybeMap (Nproj (idOf n ("l:" ^ l)) (idOf n (shapeKey sh ty))) (termOf n sc d e)
+  termOf n sc d (ETag t args ts) =
+    maybeMap
+      (Ntag (idOf n (tagKey t (List.length args))) (idOf n (typesKey ts)))
+      (packed n sc d args)
   termOf n sc d (EPrimCall p args) =
-    maybeMap (Native (idOf n ("p:" ^ Spec.keyIn [] (EPrim p)))) (packed n sc d args)
+    maybeMap (Nnative (idOf n ("p:" ^ Spec.keyIn [] (EPrim p)))) (packed n sc d args)
   termOf n sc d (EMatch s arms) = do
     s2 <- termOf n sc d s
     arms2 <- armsOf n sc (d + 1) arms
-    pure (Bind_ s2 arms2)
+    pure (Nbind 0 s2 arms2)
   termOf n sc d (EBool c) = condOf n sc d c
-  termOf n sc d EAbandon = Just (Native (idOf n "abandon") Bare)
+  termOf n sc d EAbandon = Just (Nnative (idOf n "abandon") Nbare)
   termOf n sc d _ = Nothing
 
-  termsOf : Names -> Scope -> Int -> List IR.Expr -> Maybe (List Proved.Term)
+  termsOf : Names -> Scope -> Int -> List IR.Expr -> Maybe (List Proved.Noted)
   termsOf n sc d [] = Just []
   termsOf n sc d (e :: es) = do
     t <- termOf n sc d e
     ts <- termsOf n sc d es
     pure (t :: ts)
 
-  packed : Names -> Scope -> Int -> List IR.Expr -> Maybe Proved.Term
+  packed : Names -> Scope -> Int -> List IR.Expr -> Maybe Proved.Noted
   packed n sc d args =
     maybeMap
-      (\ts -> chain (List.map (\(i, t) -> (idOf n ("l:" ^ place i), t)) (List.indexed ts)))
+      (\ts -> chain (List.map (\(i, t) -> (idOf n ("l:" ^ place i), 0, t)) (List.indexed ts)))
       (termsOf n sc d args)
 
-  armsOf : Names -> Scope -> Int -> List IR.Arm -> Maybe Proved.Term
-  armsOf n sc d [] = Just (Glob (idOf n "stop"))
+  armsOf : Names -> Scope -> Int -> List IR.Arm -> Maybe Proved.Noted
+  armsOf n sc d [] = Just (Nglob (idOf n "stop"))
   armsOf n sc d (MkArm t xs b :: rest) =
     if t == IR.defaultTag || (List.null xs && List.null rest) then termOf n sc d b
     else do
       let fields : Scope =
         List.map
-          (\(i, x) -> (x, \at -> Proj (idOf n ("l:" ^ place i)) (Var_ (at - d - 1))))
+          (\(i, x) -> (x, \at -> Nproj (idOf n ("l:" ^ place i)) 0 (Nvar (at - d - 1))))
           (List.indexed xs)
       b2 <- termOf n (fields ++ sc) (d + 1) b
       more <- armsOf n sc d rest
-      pure (Branch (idOf n (tagKey t (List.length xs))) (Var_ 0) b2 more)
+      pure (Nbranch (idOf n (tagKey t (List.length xs))) 0 (Nvar 0) b2 more)
 
-  condOf : Names -> Scope -> Int -> IR.Cond -> Maybe Proved.Term
-  condOf n sc d CTrue = Just (Tag_ (idOf n (tagKey "True" 0)) Bare)
-  condOf n sc d CFalse = Just (Tag_ (idOf n (tagKey "False" 0)) Bare)
+  condOf : Names -> Scope -> Int -> IR.Cond -> Maybe Proved.Noted
+  condOf n sc d CTrue = Just (Ntag (idOf n (tagKey "True" 0)) 0 Nbare)
+  condOf n sc d CFalse = Just (Ntag (idOf n (tagKey "False" 0)) 0 Nbare)
   condOf n sc d (CRel p a b) =
-    maybeMap (Native (idOf n ("r:" ^ Spec.keyIn [] (EPrim p)))) (packed n sc d [a, b])
+    maybeMap (Nnative (idOf n ("r:" ^ Spec.keyIn [] (EPrim p)))) (packed n sc d [a, b])
   condOf n sc d (CTest e) = termOf n sc d e
   condOf n sc d (CNot c) =
-    maybeMap (\t -> Native (idOf n "not") (chain [(idOf n ("l:" ^ place 0), t)])) (condOf n sc d c)
+    maybeMap
+      (\t -> Nnative (idOf n "not") (chain [(idOf n ("l:" ^ place 0), 0, t)]))
+      (condOf n sc d c)
   condOf n sc d (CIf a b c) = do
     a2 <- condOf n sc d a
     b2 <- condOf n sc d b
     c2 <- condOf n sc d c
-    pure (Branch (idOf n (tagKey "True" 0)) a2 (Proved.weak b2) c2)
+    pure (Nbranch (idOf n (tagKey "True" 0)) 0 a2 (Proved.nweak b2) c2)
 
 data Slot = SName String | SFields (List String)
 
-textOf : Proved.Term -> String
-textOf (Var_ n) = "v" ^ debug n
-textOf (Glob g) = "g" ^ debug g
-textOf (Lit k) = "k" ^ debug k
-textOf (Lam_ b) = "(\\" ^ textOf b ^ ")"
-textOf (App_ f a) = "(" ^ textOf f ^ " " ^ textOf a ^ ")"
-textOf (Bind_ a b) = "[" ^ textOf a ^ ";" ^ textOf b ^ "]"
-textOf Bare = "."
-textOf (Field_ l a r) = "{" ^ debug l ^ "=" ^ textOf a ^ "," ^ textOf r ^ "}"
-textOf (Proj l r) = textOf r ^ "." ^ debug l
-textOf (Tag_ t r) = "t" ^ debug t ^ textOf r
-textOf (Branch t s y n) = "<" ^ debug t ^ textOf s ^ "?" ^ textOf y ^ ":" ^ textOf n ^ ">"
-textOf (Native p r) = "p" ^ debug p ^ textOf r
-
-spine : Proved.Term -> List Proved.Term -> (Proved.Term, List Proved.Term)
-spine (App_ f a) args = spine f (a :: args)
+spine : Proved.Noted -> List Proved.Noted -> (Proved.Noted, List Proved.Noted)
+spine (Napp f a) args = spine f (a :: args)
 spine f args = (f, args)
 
-fieldsIn : Proved.Term -> Maybe (List (Int, Proved.Term))
-fieldsIn Bare = Just []
-fieldsIn (Field_ l a r) = maybeMap (\rest -> (l, a) :: rest) (fieldsIn r)
+fieldsIn : Proved.Noted -> Maybe (List (Int, Int, Proved.Noted))
+fieldsIn Nbare = Just []
+fieldsIn (Nfield l x a r) = maybeMap (\rest -> (l, x, a) :: rest) (fieldsIn r)
 fieldsIn _ = Nothing
 
 labelText : Names -> Int -> String
 labelText n l = case OrdMap.lookup l n.things of
-  Just (TLabel x _ _) -> x
+  Just (TLabel x) -> x
   _ -> "?"
 
 nameAt : Int -> List Slot -> Slot
@@ -325,6 +325,9 @@ nameAt i env = fromMaybe (SName "?name") (List.index i env)
 
 anys : {a : Type} -> List a -> List IR.FieldTy
 anys = IR.anyTys
+
+freshMarked : Int -> Int -> (String, Int)
+freshMarked x s = IR.fresh (if x == 1 then IR.contName "s" else "s") s
 
 freshMany : Int -> Int -> (List String, Int)
 freshMany k s =
@@ -335,76 +338,76 @@ freshMany k s =
 
 arityOf : Names -> Int -> Int
 arityOf n t = case OrdMap.lookup t n.things of
-  Just (TTag _ k _) -> k
+  Just (TTag _ k) -> k
   _ -> 0
 
 tagText : Names -> Int -> String
 tagText n t = case OrdMap.lookup t n.things of
-  Just (TTag x _ _) -> x
+  Just (TTag x _) -> x
   _ -> "?"
 
-labelTy : Names -> Int -> IR.FieldTy
-labelTy n l = case OrdMap.lookup l n.things of
-  Just (TLabel _ _ ty) -> ty
+fieldTy : Names -> Int -> IR.FieldTy
+fieldTy n x = case OrdMap.lookup x n.things of
+  Just (TField ty) -> ty
   _ -> FtAny
 
-labelShape : Names -> Int -> List String
-labelShape n l = case OrdMap.lookup l n.things of
-  Just (TLabel _ sh _) -> if sh == ["?"] then [] else sh
-  _ -> []
+shapeOf : Names -> Int -> (List String, IR.FieldTy)
+shapeOf n x = case OrdMap.lookup x n.things of
+  Just (TShape sh ty) -> (sh, ty)
+  _ -> ([], FtAny)
 
 tagTys : Names -> Int -> List IR.Expr -> List IR.FieldTy
-tagTys n t args = case OrdMap.lookup t n.things of
-  Just (TTag _ _ ts) -> if List.length ts == List.length args then ts else anys args
+tagTys n x args = case OrdMap.lookup x n.things of
+  Just (TTypes ts) -> if List.length ts == List.length args then ts else anys args
   _ -> anys args
 
-isStop : Names -> Proved.Term -> Bool
-isStop n (Glob p) = p == idOf n "stop"
-isStop n (App_ f _) = isStop n f
-isStop n (Bind_ a _) = isStop n a
-isStop n (Proj _ r) = isStop n r
-isStop n (Branch _ s _ _) = isStop n s
+isStop : Names -> Proved.Noted -> Bool
+isStop n (Nglob p) = p == idOf n "stop"
+isStop n (Napp f _) = isStop n f
+isStop n (Nbind _ a _) = isStop n a
+isStop n (Nproj _ _ r) = isStop n r
+isStop n (Nbranch _ _ s _ _) = isStop n s
 isStop n _ = False
 
 mutual
-  exprOf : Names -> List Slot -> Int -> Proved.Term -> (IR.Expr, Int)
-  exprOf n env s (Var_ i) = case nameAt i env of
+  exprOf : Names -> List Slot -> Int -> Proved.Noted -> (IR.Expr, Int)
+  exprOf n env s (Nvar i) = case nameAt i env of
     SName x -> (EVar x, s)
     SFields xs -> (ERecord (List.map (\(j, x) -> (place j, EVar x)) (List.indexed xs)) (anys xs), s)
-  exprOf n env s (Glob g) = case OrdMap.lookup g n.things of
+  exprOf n env s (Nglob g) = case OrdMap.lookup g n.things of
     Just (TGlobal k) -> (if k == "?" then EAbandon else EGlobal k, s)
     _ -> (EAbandon, s)
-  exprOf n env s (Lit k) = case OrdMap.lookup k n.things of
+  exprOf n env s (Nlit k) = case OrdMap.lookup k n.things of
     Just (TLiteral e) -> (e, s)
     _ -> (EAbandon, s)
-  exprOf n env s (Lam_ b) = lamOf n env s [] (Lam_ b)
-  exprOf n env s (App_ f a) =
+  exprOf n env s (Nlam x k b) = lamOf n env s [] (Nlam x k b)
+  exprOf n env s (Napp f a) =
     let (h, args) = spine f [a] in
     let (h2, s2) = exprOf n env s h in
     let (args2, s3) = exprsOf n env s2 args in
     (EApp h2 args2, s3)
-  exprOf n env s (Bind_ a b) =
+  exprOf n env s (Nbind m a b) =
     let (a2, s2) = exprOf n env s a in
-    let (x, s3) = IR.fresh "s" s2 in
+    let (x, s3) = freshMarked m s2 in
     let (b2, s4) = exprOf n (SName x :: env) s3 b in
     (ELet x a2 b2, s4)
-  exprOf n env s Bare = (ERecord [] [], s)
-  exprOf n env s (Field_ l a r) = case fieldsIn (Field_ l a r) of
+  exprOf n env s Nbare = (ERecord [] [], s)
+  exprOf n env s (Nfield l x a r) = case fieldsIn (Nfield l x a r) of
     Just fs ->
-      let (es, s2) = exprsOf n env s (List.map snd fs) in
+      let (es, s2) = exprsOf n env s (List.map (\(_, _, v) -> v) fs) in
       ( ERecord
-        (List.zip (List.map (\f -> labelText n (fst f)) fs) es)
-        (List.map (\f -> labelTy n (fst f)) fs)
+        (List.zip (List.map (\(j, _, _) -> labelText n j) fs) es)
+        (List.map (\(_, y, _) -> fieldTy n y) fs)
       , s2
       )
     Nothing -> (EAbandon, s)
-  exprOf n env s (Proj l r) =
+  exprOf n env s (Nproj l x r) =
     let whole : (IR.Expr, Int) =
       (let (e, s2) = exprOf n env s r in
-       (EProj e (labelText n l) (labelShape n l) (labelTy n l), s2))
+       (EProj e (labelText n l) (fst (shapeOf n x)) (snd (shapeOf n x)), s2))
     in
     case r of
-    Var_ i -> case nameAt i env of
+    Nvar i -> case nameAt i env of
       SFields xs ->
         ( EVar
           (fromMaybe
@@ -414,10 +417,10 @@ mutual
         )
       _ -> whole
     _ -> whole
-  exprOf n env s (Tag_ t r) =
+  exprOf n env s (Ntag t x r) =
     let (args, around, s2) = argsOf n env s (arityOf n t) r in
-    (around (ETag (tagText n t) args (tagTys n t args)), s2)
-  exprOf n env s (Native p r) =
+    (around (ETag (tagText n t) args (tagTys n x args)), s2)
+  exprOf n env s (Nnative p r) =
     let count : Int = maybe 0 List.length (fieldsIn r) in
     let (args, around, s2) = argsOf n env s count r in
     ( around (case (OrdMap.lookup p n.things, args) of
@@ -428,19 +431,21 @@ mutual
         _ -> EAbandon)
     , s2
     )
-  exprOf n env s (Branch t x y m) =
+  exprOf n env s (Nbranch t z x y m) =
     let (x2, s2) = exprOf n env s x in
-    let (arms, s3) = armsIn n env s2 [] (if Proved.done x then textOf x else "") (Branch t x y m) in
+    let (arms, s3) =
+      armsIn n env s2 [] (if Proved.nfinished x then Just x else Nothing) (Nbranch t z x y m)
+    in
     (EMatch x2 arms, s3)
 
   argsOf : Names
          -> List Slot
          -> Int
          -> Int
-         -> Proved.Term
+         -> Proved.Noted
          -> (List IR.Expr, IR.Expr -> IR.Expr, Int)
   argsOf n env s k r = case fieldsIn r of
-    Just fs -> let (es, s2) = exprsOf n env s (List.map snd fs) in (es, \e -> e, s2)
+    Just fs -> let (es, s2) = exprsOf n env s (List.map (\(_, _, v) -> v) fs) in (es, \e -> e, s2)
     Nothing ->
       let (e, s2) = exprOf n env s r in
       let (x, s3) = IR.fresh "s" s2 in
@@ -449,92 +454,118 @@ mutual
       , s3
       )
 
-  armsIn : Names -> List Slot -> Int -> List Int -> String -> Proved.Term -> (List IR.Arm, Int)
-  armsIn n env s seen on (Branch t x y m) =
-    if textOf x == on && List.elem t seen then armsIn n env s seen on m
-    else if textOf x == on || on == ""
+  armsIn : Names
+         -> List Slot
+         -> Int
+         -> List Int
+         -> Maybe Proved.Noted
+         -> Proved.Noted
+         -> (List IR.Arm, Int)
+  armsIn n env s seen on (Nbranch t z x y m) =
+    let again : Bool = maybe False (\o -> Proved.nequal o x) on in
+    if again && List.elem t seen then armsIn n env s seen on m
+    else if again || maybe True (\_ -> False) on
     then let (xs, s2) = freshMany (arityOf n t) s in
          let (y2, s3) = exprOf n (SFields xs :: env) s2 y in
          let more : (List IR.Arm, Int) =
            if t == idOf n (tagKey "True" 0) then otherwise n env s3 m
-           else if on == "" then defaulted n env s3 m
+           else if not again then defaulted n env s3 m
            else armsIn n env s3 (t :: seen) on m
          in
          let (rest, s4) = more in
          (MkArm (tagText n t) xs y2 :: rest, s4)
-    else defaulted n env s (Branch t x y m)
+    else defaulted n env s (Nbranch t z x y m)
   armsIn n env s seen on m = defaulted n env s m
 
-  defaulted : Names -> List Slot -> Int -> Proved.Term -> (List IR.Arm, Int)
+  defaulted : Names -> List Slot -> Int -> Proved.Noted -> (List IR.Arm, Int)
   defaulted n env s m =
     if isStop n m then ([], s)
     else let (e, s2) = exprOf n env s m in ([MkArm IR.defaultTag [] e], s2)
 
-  otherwise : Names -> List Slot -> Int -> Proved.Term -> (List IR.Arm, Int)
+  otherwise : Names -> List Slot -> Int -> Proved.Noted -> (List IR.Arm, Int)
   otherwise n env s m =
     if isStop n m then ([], s)
     else let (e, s2) = exprOf n env s m in ([MkArm "False" [] e], s2)
 
-  exprsOf : Names -> List Slot -> Int -> List Proved.Term -> (List IR.Expr, Int)
+  exprsOf : Names -> List Slot -> Int -> List Proved.Noted -> (List IR.Expr, Int)
   exprsOf n env s [] = ([], s)
   exprsOf n env s (t :: ts) =
     let (e, s2) = exprOf n env s t in
     let (es, s3) = exprsOf n env s2 ts in
     (e :: es, s3)
 
-  lamOf : Names -> List Slot -> Int -> List String -> Proved.Term -> (IR.Expr, Int)
-  lamOf n env s xs (Lam_ b) =
-    let (x, s2) = IR.fresh "s" s in
+  lamOf : Names -> List Slot -> Int -> List String -> Proved.Noted -> (IR.Expr, Int)
+  lamOf n env s xs (Nlam m _ b) =
+    let (x, s2) = freshMarked m s in
     lamOf n (SName x :: env) s2 (x :: xs) b
   lamOf n env s xs b = let (e, s2) = exprOf n env s b in (ELam (List.reverse xs) e, s2)
 
-freeIn : Int -> Proved.Term -> OrdMap.OrdMap Int Unit -> OrdMap.OrdMap Int Unit
+freeIn : Int -> Proved.Noted -> OrdMap.OrdMap Int Unit -> OrdMap.OrdMap Int Unit
 freeIn d t acc = case t of
-  Var_ i -> if i < d then acc else OrdMap.insert (i - d) MkUnit acc
-  Lam_ b -> freeIn (d + 1) b acc
-  App_ g a -> freeIn d a (freeIn d g acc)
-  Bind_ a b -> freeIn (d + 1) b (freeIn d a acc)
-  Field_ _ a r -> freeIn d r (freeIn d a acc)
-  Proj _ r -> freeIn d r acc
-  Tag_ _ r -> freeIn d r acc
-  Branch _ s y n -> freeIn d n (freeIn (d + 1) y (freeIn d s acc))
-  Native _ r -> freeIn d r acc
+  Nvar i -> if i < d then acc else OrdMap.insert (i - d) MkUnit acc
+  Nlam _ k b -> if k <= d then acc else freeIn (d + 1) b acc
+  Napp g a -> freeIn d a (freeIn d g acc)
+  Nbind _ a b -> freeIn (d + 1) b (freeIn d a acc)
+  Nfield _ _ a r -> freeIn d r (freeIn d a acc)
+  Nproj _ _ r -> freeIn d r acc
+  Ntag _ _ r -> freeIn d r acc
+  Nbranch _ _ s y n -> freeIn d n (freeIn (d + 1) y (freeIn d s acc))
+  Nnative _ r -> freeIn d r acc
   _ -> acc
 
-globalsOnto : Proved.Term -> OrdMap.OrdMap Int Unit -> OrdMap.OrdMap Int Unit
+globalsOnto : Proved.Noted -> OrdMap.OrdMap Int Unit -> OrdMap.OrdMap Int Unit
 globalsOnto t acc = case t of
-  Glob g -> OrdMap.insert g MkUnit acc
-  Lam_ b -> globalsOnto b acc
-  App_ g a -> globalsOnto a (globalsOnto g acc)
-  Bind_ a b -> globalsOnto b (globalsOnto a acc)
-  Field_ _ a r -> globalsOnto r (globalsOnto a acc)
-  Proj _ r -> globalsOnto r acc
-  Tag_ _ r -> globalsOnto r acc
-  Branch _ s y n -> globalsOnto n (globalsOnto y (globalsOnto s acc))
-  Native _ r -> globalsOnto r acc
+  Nglob g -> OrdMap.insert g MkUnit acc
+  Nlam _ _ b -> globalsOnto b acc
+  Napp g a -> globalsOnto a (globalsOnto g acc)
+  Nbind _ a b -> globalsOnto b (globalsOnto a acc)
+  Nfield _ _ a r -> globalsOnto r (globalsOnto a acc)
+  Nproj _ _ r -> globalsOnto r acc
+  Ntag _ _ r -> globalsOnto r acc
+  Nbranch _ _ s y n -> globalsOnto n (globalsOnto y (globalsOnto s acc))
+  Nnative _ r -> globalsOnto r acc
   _ -> acc
 
-stopped : Proved.Term -> Bool
+mixed : Int -> Int -> Int
+mixed a b = (a * 1000003 + b + 7) % 2305843009213
+
+hashOnto : (Int -> Int) -> Int -> Proved.Noted -> Int -> Int
+hashOnto at d t h = case t of
+  Nvar i -> mixed (mixed h 1) (if i < d then i else d + at (i - d))
+  Nglob g -> mixed (mixed h 2) g
+  Nlit k -> mixed (mixed h 3) k
+  Nlam _ _ b -> hashOnto at (d + 1) b (mixed h 4)
+  Napp f a -> hashOnto at d a (hashOnto at d f (mixed h 5))
+  Nbind _ a b -> hashOnto at (d + 1) b (hashOnto at d a (mixed h 6))
+  Nbare -> mixed h 7
+  Nfield l _ a r -> hashOnto at d r (hashOnto at d a (mixed (mixed h 8) l))
+  Nproj l _ r -> hashOnto at d r (mixed (mixed h 9) l)
+  Ntag l _ r -> hashOnto at d r (mixed (mixed h 10) l)
+  Nbranch l _ s y n ->
+    hashOnto at d n (hashOnto at (d + 1) y (hashOnto at d s (mixed (mixed h 11) l)))
+  Nnative l r -> hashOnto at d r (mixed (mixed h 12) l)
+
+stopped : Proved.Noted -> Bool
 stopped t = case t of
-  Glob g -> g == 1
-  App_ f _ -> stopped f
-  Bind_ a _ -> stopped a
-  Proj _ r -> stopped r
-  Branch _ s _ _ -> stopped s
+  Nglob g -> g == 1
+  Napp f _ -> stopped f
+  Nbind _ a _ -> stopped a
+  Nproj _ _ r -> stopped r
+  Nbranch _ _ s _ _ -> stopped s
   _ -> False
 
-sizeOf : Proved.Term -> Int -> Int
+sizeOf : Proved.Noted -> Int -> Int
 sizeOf t n =
   if stopped t then n
   else case t of
-    Lam_ b -> sizeOf b (n + 1)
-    App_ g a -> sizeOf g (sizeOf a (n + 1))
-    Bind_ a b -> sizeOf a (sizeOf b (n + 1))
-    Field_ _ a r -> sizeOf a (sizeOf r (n + 1))
-    Proj _ r -> sizeOf r (n + 1)
-    Tag_ _ r -> sizeOf r (n + 1)
-    Branch _ s y m -> sizeOf s (sizeOf y (sizeOf m (n + 1)))
-    Native _ r -> sizeOf r (n + 1)
+    Nlam _ _ b -> sizeOf b (n + 1)
+    Napp g a -> sizeOf g (sizeOf a (n + 1))
+    Nbind _ a b -> sizeOf a (sizeOf b (n + 1))
+    Nfield _ _ a r -> sizeOf a (sizeOf r (n + 1))
+    Nproj _ _ r -> sizeOf r (n + 1)
+    Ntag _ _ r -> sizeOf r (n + 1)
+    Nbranch _ _ s y m -> sizeOf s (sizeOf y (sizeOf m (n + 1)))
+    Nnative _ r -> sizeOf r (n + 1)
     _ -> n + 1
 
 globalText : Names -> Int -> String
