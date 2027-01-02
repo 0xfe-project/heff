@@ -231,8 +231,9 @@ build = do
 `heff build` makes every step that needs no program before it checks the
 modules, and `heff test`, `heff bench` and `heff run`, started at the
 project's root, make the same steps first. What the steps say then goes
-to the error stream. `heff check` and editors run no step: they read the
-module as it was last written.
+to the error stream. A step that itself runs `heff run`, `heff test` or
+`heff bench` in the project makes none of them again. `heff check` and
+editors run no step: they read the module as it was last written.
 
 ### When a step runs again
 
