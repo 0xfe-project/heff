@@ -71,7 +71,9 @@
 -- A computation is started between a `Begin` and an `End` of its group,
 -- in the world's own course, not held by an operation: a handler between
 -- the scheduler and the world -- a state -- sees what it does as it sees
--- any other operation, and keeps it.
+-- any other operation, and keeps it.  A handler that schedules, which
+-- has an operation of the world in hand and no computation, starts it by
+-- `begun` and `ended`.
 
 module std.reactor
   ( Group
@@ -82,7 +84,11 @@ module std.reactor
   , reactor
   , open
   , start
+  , begun
+  , ended
+  , none
   , finished
+  , finishedWithin
   , close
   , openWithin
   , pending
@@ -92,6 +98,7 @@ module std.reactor
   )
 
 import co
+import std.duration as Duration
 
 -- | A group of computations started, each of which comes to a `t`.
 data Group t = MkGroup Int
@@ -123,6 +130,7 @@ data ReactorF (m : Type -> Type) x
   | Begin Int (Bool -> x)
   | End Int (Ending x)
   | Finish Int Bool (Finished x)
+  | FinishWithin Int Int (Finished x)
   | Close Int x
   | Within Int (Int -> x)
   | Wake Int x
@@ -141,6 +149,7 @@ reactor =
       Begin i k -> Begin i (\b -> g (k b))
       End i b -> End i (\r use -> b r (\t v k -> use t v (\w -> g (k w))))
       Finish i w f -> Finish i w (\r use -> f r (\t k -> use t (\l -> g (k l))))
+      FinishWithin i ms f -> FinishWithin i ms (\r use -> f r (\t k -> use t (\l -> g (k l))))
       Close i x -> Close i (g x)
       Within i k -> Within i (\j -> g (k j))
       Wake i x -> Wake i (g x)
@@ -152,6 +161,7 @@ reactor =
       Begin i k -> Begin i k
       End i b -> End i b
       Finish i w f -> Finish i w f
+      FinishWithin i ms f -> FinishWithin i ms f
       Close i x -> Close i x
       Within i k -> Within i k
       Wake i x -> Wake i x
@@ -182,6 +192,23 @@ open =
        val)
     (\i -> pure (MkGroup i))
 
+-- | `start`'s beginning, for a handler: `True`, and what comes after it,
+-- | up to its `ended`, is what is started; then `False`, where that
+-- | waits, or abandoned.
+begun : {e : HFunctor} -> {{rx : reactor <: e}} -> {t : Type} -> Group t -> Co e Bool
+begun (MkGroup i) = op (rx (Begin i (\b -> b))) val
+
+-- | ... and its end: `Just` the value, and the start goes on from here.
+-- | Once what was started has waited, nothing after this is run, the
+-- | value one of the group's finished.
+ended : {e : HFunctor} -> {{rx : reactor <: e}} -> {t : Type} -> Group t -> t -> Co e (Maybe t)
+ended (MkGroup i) v = op (rx (End i (endingWith v (\r -> r)))) val
+
+-- | No group: an operation between its `begun` and its `ended` waits
+-- | where it is, whatever group is being started in around.
+none : {t : Type} -> Group t
+none = MkGroup 0
+
 -- | `c` started in the group: run until it is done, `Just` its value;
 -- | or until an operation of it would wait, `Nothing`, its value to be
 -- | one of the group's `finished`.  Begun (`True`), `c` is run, and
@@ -194,13 +221,7 @@ start : {e : HFunctor}
       -> Group t
       -> (c : Co e t)
       -> Co e (Maybe t)
-start (MkGroup i) c =
-  bind
-    (op (rx (Begin i (\b -> b))) val)
-    (\trying ->
-       if trying
-       then bind c (\v -> op (rx (End i (endingWith v (\r -> r)))) val)
-       else pure Nothing)
+start g c = bind (begun g) (\trying -> if trying then bind c (ended g) else pure Nothing)
 
 -- | The group's computations finished since it was last asked, in the
 -- | order they were: where `wait`, waiting for one at least, while any
@@ -213,6 +234,22 @@ finished : {e : HFunctor}
          -> (wait : Bool)
          -> Co e (List t)
 finished (MkGroup i) wait = op (rx (Finish i wait (finishedWith (\l -> l)))) val
+
+-- | As `finished g True`, waiting no longer than `d`.
+finishedWithin : {e : HFunctor}
+               -> {{rx : reactor <: e}}
+               -> {t : Type}
+               -> Group t
+               -> Duration.Duration
+               -> Co e (List t)
+finishedWithin (MkGroup i) d =
+  op
+    (rx
+       (FinishWithin
+          i
+          ((Duration.totalNanoseconds d + 999999) / 1000000)
+          (finishedWith (\l -> l))))
+    val
 
 -- | The group closed: what of it is pending let go of, undone -- a
 -- | socket being connected closed, a request let go of -- and what of it

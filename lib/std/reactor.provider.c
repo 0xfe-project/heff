@@ -14,8 +14,10 @@
 // run of a `Begin`'s, gives back the value alone, one of the group's
 // finished.  Where the group was opened with what a failure is
 // finished as, each of these runs is under `heff_try`, and one that
-// abandons is finished so, its start told it waits; one that fails
-// otherwise -- panics, or fails in the runtime -- ends the program.
+// abandons is finished so, its start told it waits; where it was not,
+// an abandon goes on past the `Begin`, which no longer starts in the
+// group.  One that fails otherwise -- panics, or fails in the runtime --
+// ends the program.
 //
 // An `End` and a `Finished` are each a function given what to do with
 // what they hold, their types erased: `rx_open` takes it -- an end's
@@ -46,6 +48,103 @@ static void rx_open(V b, int n) {
   heff_drop(heff_answer(b, heff_clo(rx_open_fn, n, 0, NULL)));
 }
 
+// (`failed` given why, in the abandon's own words)
+static V rx_failed(V self, V *a) {
+  V f = heff_dup(heff_env(self)[0]);
+  heff_drop(self);
+  size_t len;
+  char *why = heff_bytes(a[0], &len);
+  const char *words = heff_abandon_words(why);
+  V said = heff_str_text(words ? words : strcmp(why, "heff:abandon") == 0 ? "abandoned" : why);
+  free(why);
+  heff_drop(a[0]);
+  return heff_tail(f, 1, &said);
+}
+
+#define RX_LONGEST_MS ((int64_t)1000 * 3600 * 24 * 365)
+
+// (the group's finished, waited for `ms` at most)
+#ifdef _WIN32
+// (no other thread wakes this one's reactor there: back soon, for its
+// caller to look again)
+#define RX_UNWOKEN_MS 10
+
+static V rx_finished_within(int64_t g, int64_t ms) {
+  int64_t until = heff_now_ms() + (ms < RX_UNWOKEN_MS ? ms : RX_UNWOKEN_MS);
+  for (;;) {
+    V l = heff_reactor_finished(g, 0);
+    if (l != NTAG(TAG_Nil) || heff_reactor_pending(g) == 0 || heff_now_ms() >= until) return l;
+    Sleep(1);
+  }
+}
+#else
+// (the limit, a wait of the group's own, which wakes it and finishes as
+// none of its computations)
+typedef struct { HeffWait w; int *on; } RxLimit;
+
+static int rx_limit_step(HeffWait *w) {
+  (void)w;
+  return HEFF_STEP_WAIT;
+}
+
+static void rx_limit_cancel(HeffWait *w) { free(w); }
+
+static V rx_limit_passed(HeffWait *w) {
+  *((RxLimit *)w)->on = 0;
+  free(w);
+  heff_woken = 1;
+  return NTAG(TAG_MkUnit);
+}
+
+static V rx_unfinished(V self, V *a) {
+  heff_drop(self);
+  heff_drop(a[0]);
+  return HEFF_PENDING;
+}
+
+static V rx_finished_within(int64_t g, int64_t ms) {
+  int on = 1;
+  RxLimit *l = heff_alloc(sizeof *l);
+  memset(l, 0, sizeof *l);
+  l->w.fd = -1;
+  l->w.until = heff_now_ms() + (ms > 0 ? ms : 0);
+  l->w.step = rx_limit_step; l->w.answer = rx_limit_passed; l->w.cancel = rx_limit_cancel;
+  l->w.outlives = 1;
+  l->on = &on;
+  int64_t up = heff_group;
+  heff_group = g;
+  heff_outside(&l->w, heff_clo(heff_kept, 1, 0, NULL), heff_clo(rx_unfinished, 1, 0, NULL));
+  heff_group = up;
+  V r = heff_reactor_finished(g, 1);
+  if (on) {
+    heff_wait_unlink(&l->w);
+    heff_drop(l->w.f);
+    heff_drop(l->w.k);
+    free(l);
+  }
+  return r;
+}
+#endif
+
+// (with the thread's last group, the room its reactor kept: a thread
+// that ends after it leaves none)
+static void rx_closed(int64_t g) {
+  heff_reactor_close(g);
+  if (heff_ngroups) return;
+  free(heff_groups_open);
+  free(heff_finished);
+  heff_groups_open = NULL;
+  heff_finished = NULL;
+  heff_capgroups = heff_capfinished = heff_nfinished = 0;
+#ifndef _WIN32
+  free(heff_polled);
+  free(heff_polled_waits);
+  heff_polled = NULL;
+  heff_polled_waits = NULL;
+  heff_cappolled = 0;
+#endif
+}
+
 static V heff_provider_reactor(V p, V k) {
   switch (heff_tag_of(p)) {
   // (a group opened, with what an abandon of a step in it is finished
@@ -55,7 +154,7 @@ static V heff_provider_reactor(V p, V k) {
     V failed = 0;
     if (heff_tag_of(failing) == TAG_Just) {
       rx_open(heff_dup(heff_field(failing, 0)), 1);
-      failed = rx_held[0];
+      failed = heff_clo(rx_failed, 1, 1, &rx_held[0]);
     }
     V f = heff_dup(heff_field(p, 1));
     heff_drop(p);
@@ -71,9 +170,13 @@ static V heff_provider_reactor(V p, V k) {
     rx_trying = g;
     V x = heff_answer(heff_dup(f), NTAG(TAG_True));
     V r;
-    int failed = heff_group_step(g, heff_dup(k), x, &r);
+    int failed = 0;
+    const char *why = NULL;
+    if (heff_group_failed(g)) failed = heff_group_step(g, heff_dup(k), x, &r);
+    else why = heff_try(heff_dup(k), x, &r);
     heff_group = up;
     rx_trying = upTrying;
+    if (why) heff_fail_again(why);
     // (abandoned, where the group says what that is: finished so, and
     // the start told it waits)
     if (failed) {
@@ -123,6 +226,17 @@ static V heff_provider_reactor(V p, V k) {
     V x = heff_answer(f, heff_reactor_finished(g, wait));
     return heff_tail(k, 1, &x);
   }
+  case TAG_FinishWithin: {
+    int64_t g = INT_OF(heff_field(p, 0));
+    V ms = heff_field(p, 1);
+    int64_t most = IS_INT(ms) && INT_OF(ms) < RX_LONGEST_MS ? INT_OF(ms) : RX_LONGEST_MS;
+    V b = heff_dup(heff_field(p, 2));
+    heff_drop(p);
+    rx_open(b, 1);
+    V f = rx_held[0];
+    V x = heff_answer(f, rx_finished_within(g, most));
+    return heff_tail(k, 1, &x);
+  }
   case TAG_Within: {
     int64_t g = INT_OF(heff_field(p, 0));
     V f = heff_dup(heff_field(p, 1));
@@ -170,7 +284,7 @@ static V heff_provider_reactor(V p, V k) {
     int64_t g = INT_OF(heff_field(p, 0));
     V x = heff_dup(heff_field(p, 1));
     heff_drop(p);
-    heff_reactor_close(g);
+    rx_closed(g);
     return heff_tail(k, 1, &x);
   }
   default:

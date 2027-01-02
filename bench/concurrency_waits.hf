@@ -1,0 +1,204 @@
+-- Tasks waiting on sockets: `n` connections to a listener of the
+-- program's own, a task at each end.  Once every task waits to read, a
+-- byte goes to one end of each, and then back and forth `rounds` times.
+-- `main N ROUNDS`; `main N 0` holds them all waiting for a second, for
+-- their threads and memory to be looked at.
+
+module bench.concurrency_waits
+
+import co
+import custodian as Custodian
+import exception
+import resource
+import std.duration as Duration
+import std.io
+import std.net as Net
+import std.process
+import std.reactor as Reactor
+import std.thread as Thread
+import bytes as Bytes
+import task as Task
+
+data Gate = Shut Int | Awaited Int (Task.Waker Unit)
+
+passedBy : {e w : HFunctor}
+         -> {{ts : Task.task w <: e}}
+         -> {{th : Thread.thread <: e}}
+         -> Thread.Atomic Gate
+         -> Co e Unit
+passedBy gate = do
+  was <- Thread.get gate
+  case was of
+    Shut n -> do
+      ok <- Thread.cas gate was (Shut (n - 1))
+      if ok then pure () else passedBy gate
+    Awaited n waker -> do
+      ok <- Thread.cas gate was (Awaited (n - 1) waker)
+      if not ok then passedBy gate
+      else if n > 1 then pure ()
+      else do
+        _ <- Task.wake waker ()
+        pure ()
+
+lodged : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic Gate
+       -> Task.Waker Unit
+       -> Co e Unit
+lodged gate waker = do
+  was <- Thread.get gate
+  case was of
+    Shut n ->
+      if n == 0
+      then do
+        _ <- Task.wake waker ()
+        pure ()
+      else do
+        ok <- Thread.cas gate was (Awaited n waker)
+        if ok then pure () else lodged gate waker
+    Awaited n other -> pure ()
+
+gatheredAt : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Thread.Atomic Gate
+           -> Co e Unit
+gatheredAt gate = Task.park (lodged gate)
+
+lengthRead : Either Net.NetError Bytes -> Int
+lengthRead (Left err) = 0
+lengthRead (Right b) = Bytes.length b
+
+echoed : {e : HFunctor}
+       -> {s : Type}
+       -> {{nt : Net.net <: e}}
+       -> With s Net.TcpStream
+       -> Int
+       -> Int
+       -> Co e Int
+echoed c 0 heard = pure heard
+echoed c n heard = do
+  r <- Net.read c 1
+  _ <- Net.write c b["x"]
+  echoed c (n - 1) (heard + lengthRead r)
+
+type Run =
+  { address : Net.Address
+  , rounds : Int
+  , n : Int
+  , greeted : Thread.Atomic Gate
+  , done : Thread.Atomic Gate
+  , heard : Thread.Atomic Int
+  }
+
+together : Int
+together = 64
+
+client : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> {{cu : Custodian.custodian <: w}}
+       -> Run
+       -> Int
+       -> Co (Task.task w <+> Thread.thread <+> w) Unit
+client run i = do
+  heard <- Either.run Net.NetError do
+    with Net.withConnection run.address as c do
+      _ <- Net.read c 1
+      if i + together > run.n then pure () else Task.spawn (client run (i + together))
+      passedBy run.greeted
+      echoed c run.rounds 0
+  case heard of
+    Left err -> do
+      Task.sleep (Duration.milliseconds 100)
+      client run i
+    Right n -> do
+      _ <- Thread.fetchAdd run.heard n
+      passedBy run.done
+
+server : {w : HFunctor}
+       -> {s : Type}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> Run
+       -> With s Net.TcpStream
+       -> Co (Task.task w <+> Thread.thread <+> w) Unit
+server run c = do
+  _ <- Net.write c b["x"]
+  heard <- echoed c (max 0 (run.rounds - 1)) 0
+  _ <- Net.read c 1
+  passedBy run.done
+
+served : {w : HFunctor}
+       -> {s : Type}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> Run
+       -> With s Net.TcpListener
+       -> Int
+       -> List (With s Net.TcpStream)
+       -> Co (Task.task w <+> Thread.thread <+> w) (List (With s Net.TcpStream))
+served run l 0 streams = pure streams
+served run l n streams = do
+  r <- Net.accepted l
+  case r of
+    Left err -> pure streams
+    Right c -> do
+      Task.spawn (server run c)
+      served run l (n - 1) (c :: streams)
+
+talked : {w : HFunctor}
+       -> {s : Type}
+       -> {{th : Thread.thread <: w}}
+       -> {{rx : Reactor.reactor <: w}}
+       -> {{nt : Net.net <: w}}
+       -> {{cu : Custodian.custodian <: w}}
+       -> With s Net.TcpListener
+       -> Net.Address
+       -> Int
+       -> Int
+       -> Co w (Maybe Int)
+talked l address n rounds = do
+  greeted <- Thread.newAtomic (Shut n)
+  done <- Thread.newAtomic (Shut (n + n))
+  heard <- Thread.newAtomic 0
+  let run : Run =
+    { address = address, rounds = rounds, n = n, greeted = greeted, done = done, heard = heard }
+  with _ := Task.waiting do
+    for i in List.range 1 (min n together) do
+      Task.spawn (client run i)
+    streams <- served run l n []
+    gatheredAt greeted
+    if rounds == 0 then Task.sleep (Duration.seconds 1)
+    else do
+      for c in streams do
+        _ <- Net.write c b["x"]
+        pure ()
+      gatheredAt done
+    Thread.get heard
+
+sized : List Int -> (Int, Int)
+sized [n, rounds] = (n, rounds)
+sized _ = (5000, 10)
+
+main : Co
+       (Thread.thread
+        <+> Reactor.reactor
+        <+> Net.net
+        <+> Custodian.custodian
+        <+> stdio
+        <+> process)
+       Unit
+main = do
+  given <- args
+  let (n, rounds) = sized (List.mapMaybe parseInt given)
+  r <-
+    Net.withListener { host = "127.0.0.1", port = 0 } n (\l -> do
+      at <- Net.local l
+      case at of
+        Left err -> pure Nothing
+        Right address -> talked l address n rounds)
+  let heard = Either.fold (\err -> Nothing) (\k -> k) r
+  print (debug heard)
+  if heard == Just (n * rounds) then pure () else exit 1

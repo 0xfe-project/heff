@@ -195,6 +195,39 @@ to do, and comes to `Nothing` where every task is parked. A task that
 computes for long without one of these operations keeps its core; let the
 others in with `Task.yield`.
 
+Under `Task.tasks`, a task that reads a socket or sleeps by std.time
+keeps its core too. Under `Task.waiting` it parks, and ten thousand of
+them wait on as many threads as there are cores:
+
+```haskell
+import co
+import std.duration as Duration
+import std.io
+import std.reactor as Reactor
+import std.thread as Thread
+import std.time as Time
+import task as Task
+
+main : Co (Thread.thread <+> Reactor.reactor <+> Time.time <+> stdio) Unit
+main = do
+  r <-
+    with _ := Task.waiting do
+      for i in List.range 1 10000 do
+        Task.spawn (Time.sleep (Duration.seconds 1))
+      Time.sleep (Duration.seconds 1)
+  print (debug r)
+```
+
+- What waits so is what std.reactor lists. Any other operation, and one
+  that holds a computation (`Thread.tried`), runs where it is and keeps
+  its core while it waits, as does a wait within it.
+- After a wait a task may go on on another thread, so it holds no mutex
+  of std.thread across one.
+- At the end of the run, what its tasks still wait for is let go of.
+- It asks for `Reactor.reactor`, which neither a page nor
+  std.thread.simulated has: there, use `Task.tasks`. A task starts no
+  group of std.reactor's of its own; it spawns tasks.
+
 ## Signals
 
 In frp a program is made of signals, values that change with time. A

@@ -1,0 +1,245 @@
+-- An HTTP server of a greeting, and what asks it: `main boc PORT`, by
+-- std.http.server; `main tasks PORT`, a task a connection, each reading
+-- a request and writing its response, the protocol std.http.wire's;
+-- `main load PORT N EACH`, `n` connections kept, `each` requests asked
+-- on every one, one after another, and then `/stop`, which ends the
+-- server.
+
+module bench.http
+
+import boc as BOC
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import resource
+import std.duration as Duration
+import std.http.handler as Handler
+import std.http.server as Server
+import std.http.wire as Wire
+import std.io
+import std.net as Net
+import std.process
+import std.reactor as Reactor
+import std.thread as Thread
+import std.time as Time
+import task as Task
+
+World : HFunctor
+World =
+  BOC.boc
+  <+> Thread.thread
+  <+> Reactor.reactor
+  <+> Net.net
+  <+> Time.time
+  <+> Custodian.custodian
+  <+> stdio
+  <+> process
+
+greeting : Handler.Request -> Handler.Response
+greeting r = Handler.plain 200 ("hello, " ^ r.target ^ "\n")
+
+at : Int -> Net.Address
+at port = { host = "127.0.0.1", port = port }
+
+-- By tasks
+--------------------------------------------------------------------------------
+
+type Stop = Thread.Atomic (Maybe (Task.Waker Unit))
+
+stopped : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Stop
+        -> Co e Unit
+stopped stop = do
+  waiting <- Thread.get stop
+  case waiting of
+    Nothing -> pure ()
+    Just waker -> do
+      _ <- Task.wake waker ()
+      pure ()
+
+connection : {w : HFunctor}
+           -> {s : Type}
+           -> {{th : Thread.thread <: w}}
+           -> {{nt : Net.net <: w}}
+           -> Stop
+           -> Net.Address
+           -> With s Net.TcpStream
+           -> Bytes
+           -> Co (Task.task w <+> Thread.thread <+> w) Unit
+connection stop peer c had = case Wire.requestIn peer had of
+  Left wanted -> do
+    r <- Net.read c Wire.readSize
+    case r of
+      Left err -> closed
+      Right b -> if Bytes.length b == 0 then closed else connection stop peer c (Bytes.append had b)
+  Right (Refused status) -> do
+    _ <- Net.write c (Wire.responseBytes "close" True (Handler.plain status (Wire.reason status)))
+    closed
+  Right Ended -> closed
+  Right (Asked r rest) -> do
+    let kept = Wire.keptAlive r
+    _ <- Net.write c (Wire.responseBytes (Wire.connectionWord r (not kept)) True (greeting r))
+    if r.target == "/stop" then stopped stop else pure ()
+    if kept then connection stop peer c rest else closed
+  where
+  closed : Co (Task.task w <+> Thread.thread <+> w) Unit
+  closed = do
+    _ <- Net.close c
+    pure ()
+
+accepting : {w : HFunctor}
+          -> {s : Type}
+          -> {{th : Thread.thread <: w}}
+          -> {{nt : Net.net <: w}}
+          -> Stop
+          -> With s Net.TcpListener
+          -> Co (Task.task w <+> Thread.thread <+> w) Unit
+accepting stop l = do
+  r <- Net.accepted l
+  case r of
+    Left err -> Task.sleep (Duration.milliseconds 10)
+    Right c -> Task.spawn (connection stop (at 0) c Bytes.empty)
+  accepting stop l
+
+servedByTasks : {s : Type} -> With s Net.TcpListener -> Co World Unit
+servedByTasks l = do
+  stop <- Thread.newAtomic (Nothing : Maybe (Task.Waker Unit))
+  _ <-
+    with _ := Task.waiting do
+      Task.spawn (accepting stop l)
+      Task.park (\waker -> Thread.set stop (Just waker))
+  pure ()
+
+-- By boc
+--------------------------------------------------------------------------------
+
+greeted : {s : Type}
+        -> With s Net.TcpListener
+        -> Handler.Request
+        -> Server.Responder World Empty
+        -> Co (exception Empty <+> World) Unit
+greeted l r respond = do
+  respond (Whole (greeting r))
+  if r.target == "/stop"
+  then do
+    _ <- Net.closeListener l
+    pure ()
+  else pure ()
+
+servedByBoc : {s : Type} -> With s Net.TcpListener -> Co World Unit
+servedByBoc l = Server.serve Empty l (greeted l)
+
+-- Asking
+--------------------------------------------------------------------------------
+
+request : String -> Bytes
+request target = Bytes.fromString ("GET " ^ target ^ " HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+isWhole : Bytes -> Bool
+isWhole b = Bytes.asString (Bytes.slice (Bytes.length b - 1) (Bytes.length b) b) == "\n"
+
+answer : {e : HFunctor}
+       -> {s : Type}
+       -> {{nt : Net.net <: e}}
+       -> With s Net.TcpStream
+       -> Co e Bool
+answer c = do
+  r <- Net.read c 4096
+  case r of
+    Left err -> pure False
+    Right b ->
+      if Bytes.length b == 0 then pure False
+      else if isWhole b then pure True
+      else answer c
+
+asking : {e : HFunctor}
+       -> {s : Type}
+       -> {{nt : Net.net <: e}}
+       -> With s Net.TcpStream
+       -> Int
+       -> Int
+       -> Co e Int
+asking c 0 answered = pure answered
+asking c n answered = do
+  _ <- Net.write c (request "/")
+  whole <- answer c
+  if whole then asking c (n - 1) (answered + 1) else pure answered
+
+asked : {e : HFunctor}
+      -> {{nt : Net.net <: e}}
+      -> {{cu : Custodian.custodian <: e}}
+      -> Int
+      -> Int
+      -> Co e Int
+asked port each = do
+  r <- Either.run Net.NetError do
+    with Net.withConnection (at port) as c do
+      asking c each 0
+  pure (Either.fold (\err -> 0) (\n -> n) r)
+
+type Count = { left : Thread.Atomic Int, answered : Thread.Atomic Int, done : Stop }
+
+client : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> {{cu : Custodian.custodian <: w}}
+       -> Count
+       -> Int
+       -> Int
+       -> Co (Task.task w <+> Thread.thread <+> w) Unit
+client count port each = do
+  n <- asked port each
+  _ <- Thread.fetchAdd count.answered n
+  before <- Thread.fetchAdd count.left (0 - 1)
+  if before == 1 then stopped count.done else pure ()
+
+loaded : Int -> Int -> Int -> Co World (Maybe Int)
+loaded port n each = do
+  left <- Thread.newAtomic n
+  answered <- Thread.newAtomic 0
+  done <- Thread.newAtomic (Nothing : Maybe (Task.Waker Unit))
+  let count : Count = { left = left, answered = answered, done = done }
+  with _ := Task.waiting do
+    Task.park (\waker -> do
+      Thread.set done (Just waker)
+      for i in List.range 1 n do
+        Task.spawn (client count port each))
+    Thread.get answered
+
+asksAndStops : Int -> Int -> Int -> Co World Unit
+asksAndStops port n each = do
+  before <- Time.monotonic
+  answered <- loaded port n each
+  after <- Time.monotonic
+  _ <- Either.run Net.NetError do
+    with Net.withConnection (at port) as c do
+      _ <- Net.write c (request "/stop")
+      answer c
+  let ms = Duration.totalNanoseconds (after - before) / 1000000
+  let all = fromMaybe 0 answered
+  print (show all ^ " answers, " ^ show (all * 1000 / max 1 ms) ^ " a second")
+  if all == n * each then pure () else exit 1
+
+serving : Int -> ({s : Type} -> With s Net.TcpListener -> Co World Unit) -> Co World Unit
+serving port serve = do
+  r <- Net.withListener (at port) 1024 serve
+  case r of
+    Left err -> do
+      printErr (show err)
+      exit 1
+    Right u -> pure ()
+
+numbered : String -> Int
+numbered text = fromMaybe 0 (parseInt text)
+
+main : Co World Unit
+main = do
+  given <- args
+  case given of
+    ["boc", port] -> serving (numbered port) servedByBoc
+    ["tasks", port] -> serving (numbered port) servedByTasks
+    ["load", port, n, each] -> asksAndStops (numbered port) (numbered n) (numbered each)
+    _ -> pure ()

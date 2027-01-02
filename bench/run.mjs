@@ -13,7 +13,8 @@
 // The concurrency programs run on 1, 2, 4, 8 and all cores, or those of
 // `--cores 1,all`, as the program is told the machine has them: the
 // threads of its schedulers are as many, and the system puts them where
-// it likes.  The objects they make are counted in another build, run once.
+// it likes; the servers of `http`, too.  The objects they make are
+// counted in another build, run once.
 //
 //   node bench/run.mjs [--runs N] [--cores LIST] [--heff FILE] [NAME...]
 import { spawnSync } from "node:child_process";
@@ -78,6 +79,7 @@ const variants = {
   concurrency_handoff: [{ args: ["send"] }, { args: ["select"] }, { args: ["locks"], systemThreads: true }],
   concurrency_fanout: [{ args: ["0"] }, { args: ["1"] }, { args: ["10"] }, { args: ["100"] }],
   concurrency_sockets: [{ args: [], systemThreads: true }],
+  concurrency_waits: [{ args: ["5000", "0"] }, { args: ["200", "100"] }],
   concurrency_tasks: [{ args: ["handoff"] }, { args: ["named"] }, { args: ["fanout"] }, { args: ["groups"] }, { args: ["fanout1"] }, { args: ["fanout10"] }, { args: ["yield"] }, { args: ["sleep"] }],
 };
 
@@ -101,11 +103,32 @@ const concurrently = (name, cOut, bin) => {
     }
 };
 
+// (bench/http.hf: each server on each number of cores, asked by the same
+// program, run apart from it on every core, 64 connections of 5,000
+// requests each: the best of the runs)
+const servers = (name, cOut, bin) => {
+  const z = spawnSync("zig", ["cc", "-O2", "-w", `-DPROGRAM="${cOut}"`, join("bench", "host.c"), "-o", bin, "-lm"], { cwd: root, encoding: "utf8" });
+  if (z.status !== 0) { console.log(`${name.padEnd(40)} did not compile to C\n${z.stderr}`); return; }
+  let port = 20000 + (process.pid % 20000);
+  const [n, each] = ["64", "5000"];
+  for (const way of ["boc", "tasks"])
+    for (const cores of coreCounts) {
+      const asked = Array.from({ length: runs }, () => {
+        const at = String(port++);
+        const line = `"$1" ${way} ${at} & server=$!; sleep 0.3; BENCH_CORES=${machineCores} "$1" load ${at} ${n} ${each}; wait $server`;
+        const r = spawnSync("sh", ["-c", line, "sh", bin], { encoding: "utf8", env: { ...process.env, BENCH_CORES: String(cores) } });
+        return Number((r.stdout.match(/(\d+) a second/) || [])[1]);
+      });
+      console.log(`${[name, way, `${cores} core${cores === 1 ? "" : "s"}`].join(" ").padEnd(40)} ${Math.max(...asked)} requests a second`);
+    }
+};
+
 for (const f of readdirSync(join(root, "bench")).filter((f) => f.endsWith(".hf")).sort()) {
   const name = basename(f, ".hf");
   if (!wanted(name)) continue;
   const cOut = join(work, name + ".c"), bin = join(work, name);
   const cc = spawnSync(heff, ["compile", join("bench", f), cOut, "--name", "main", "--backend=c"], { cwd: root, encoding: "utf8" });
+  if (cc.status === 0 && name === "http") { servers(name, cOut, bin); continue; }
   if (cc.status === 0 && name.startsWith("concurrency_")) { concurrently(name, cOut, bin); continue; }
   const z = cc.status === 0 ? spawnSync("zig", ["cc", "-O2", "-w", cOut, "-o", bin, "-lm"], { encoding: "utf8" }) : cc;
   if (z.status !== 0) { console.log(`${name.padEnd(40)} did not compile to C\n${z.stdout}${z.stderr}`); continue; }

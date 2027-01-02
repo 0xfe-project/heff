@@ -32,6 +32,7 @@
 -- --- | ---
 -- `with _ := tasks do ss` | `ss` and the tasks spawned in it run; `Just` what `ss` came to, or `Nothing` where every task is parked and no timer is left
 -- `with _ := listening do ss` | the same where a thread outside may wake one: all parked is no end, and the `with` comes to what `ss` came to
+-- `with _ := waiting do ss` | as `tasks`, and a task that waits on the world (a socket, std.time's sleep, a process) parks meanwhile; no end while one does
 -- `scheduled c` | as `tasks`, of a computation `c`
 -- `spawn c` | `c` is a task of its own; this one goes on
 -- `yield` | the other tasks' turns, then this one's again
@@ -55,6 +56,14 @@
 -- it, and what it woke last waits for it, unless another worker is idle.
 -- So does one that waits by std.thread, for a mutex or a condition.
 --
+-- `waiting` asks for `Reactor.reactor` too, and has each operation done
+-- in a group of its worker's (std.reactor, which lists what waits
+-- there).  A task goes on on any worker after a wait, as after a park:
+-- no mutex of std.thread is held across one.  An operation that holds a
+-- computation, or that std.reactor does not list, runs where it is, as
+-- under `tasks`.  What still waits at the end of the run is let go of.
+-- A task of `waiting` starts no group of std.reactor's itself.
+--
 -- A `park` in a computation that another effect's operation holds
 -- abandons: no task could stop there.
 
@@ -72,16 +81,21 @@ module task
   , tasks
   , Listening
   , listening
+  , Waiting
+  , waiting
   , scheduled
   , instanceBinderTasks
   , instanceHolderTasks
   , instanceBinderListening
   , instanceHolderListening
+  , instanceBinderWaiting
+  , instanceHolderWaiting
   )
 
 import co
 import std.duration as Duration
 import std.ordmap as OrdMap
+import std.reactor as Reactor
 import std.thread as Thread
 
 -- What is kept
@@ -99,6 +113,12 @@ data Ringing here a = MkRinging (Thread.Atomic (State here a)) a
 
 data Alarm here = MkAlarm (Some (Ringing here))
 
+data End = Went | Fell String
+
+type Desk = { all : Reactor.Group End, first : Reactor.Group End }
+
+type Asking here = { look : Thread.Work (here, Maybe Int), rouse : Thread.Work (Reactor.Group End) }
+
 type WorkerOf here =
   { number : Int
   , slot : Thread.Atomic (Maybe (Turn here))
@@ -110,6 +130,11 @@ type WorkerOf here =
   , condition : Thread.Condition
   , called : Thread.Atomic Bool
   , over : Thread.Atomic Bool
+  , desk : Maybe Desk
+  , trying : Thread.Atomic Int
+  , pending : Thread.Atomic Bool
+  , mainPending : Thread.Atomic Bool
+  , inside : Thread.Atomic Bool
   }
 
 type PoolOf here =
@@ -119,6 +144,9 @@ type PoolOf here =
   , searching : Thread.Atomic Int
   , watch : Thread.Atomic (Maybe (Int, Int))
   , listens : Bool
+  , asking : Maybe (Asking here)
+  , holding : Thread.Atomic Int
+  , fell : Thread.Atomic (Maybe String)
   }
 
 data Here
@@ -160,7 +188,9 @@ wakingThen g (MkWaking waker v k) = MkWaking waker v (\b -> g (k b))
 delayingThen : {x y a : Type} -> (x -> y) -> Delaying x a -> Delaying y a
 delayingThen g (MkDelaying ns waker v x) = MkDelaying ns waker v (g x)
 
-data Host (w : HFunctor) = MkHost (Thread.thread <: w)
+data Waits (w : HFunctor) = Unwaited | Waited (Reactor.reactor <: w)
+
+data Host (w : HFunctor) = MkHost (Thread.thread <: w) (Waits w)
 
 data TaskF (w : HFunctor) (m : Type -> Type) x
   = Hosted (Host w -> x)
@@ -209,12 +239,20 @@ nanoseconds = do
   t <- Thread.elapsed
   pure (Duration.totalNanoseconds t)
 
-called : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Unit
-called worker = do
+roused : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Asking Here -> Worker -> Co w Unit
+roused asking worker = do
+  inside <- Thread.get worker.inside
+  case worker.desk of
+    Just desk -> if inside then Thread.perform asking.rouse desk.all else pure ()
+    Nothing -> pure ()
+
+called : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+called pool worker = do
   Thread.lock worker.mutex
   Thread.set worker.called True
   Thread.unlock worker.mutex
   Thread.signal worker.condition
+  maybe (pure ()) (\asking -> roused asking worker) pool.asking
 
 nudged : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
 nudged pool = do
@@ -229,7 +267,7 @@ nudged pool = do
         if ok
         then do
           _ <- Thread.fetchAdd pool.searching 1
-          called worker
+          called pool worker
         else nudged pool
 
 pushed : {w : HFunctor}
@@ -556,6 +594,35 @@ leftSleep pool self = do
     pure ()
   else slept self
 
+longest : Int
+longest = 1000000000 * 3600 * 24 * 365
+
+lookedInside : {w : HFunctor}
+             -> {{th : Thread.thread <: w}}
+             -> Pool
+             -> Worker
+             -> Maybe Int
+             -> Co w Unit
+lookedInside pool self limit =
+  maybe
+    (pure ())
+    (\(asking : Asking Here) -> Thread.perform asking.look (Working pool self [], limit))
+    pool.asking
+
+sleptInside : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
+sleptInside pool self ns = do
+  Thread.set self.inside True
+  before <- Thread.get self.called
+  if before then pure () else lookedInside pool self (Just ns)
+  Thread.set self.inside False
+  called <- Thread.get self.called
+  if called then Thread.set self.called False else leftSleep pool self
+
+rested : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
+rested pool self = do
+  pending <- Thread.get self.pending
+  if pending then sleptInside pool self longest else slept self
+
 watchLeft : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
 watchLeft pool self = do
   watch <- Thread.get pool.watch
@@ -574,17 +641,22 @@ watchTaken pool self at = do
     if ok then pure True else watchTaken pool self at
   else pure False
 
-sleptUntil : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
-sleptUntil pool self at = do
-  now <- nanoseconds
+sleptFor : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
+sleptFor pool self ns = do
   Thread.lock self.mutex
   before <- Thread.get self.called
-  if before || at <= now then pure ()
-  else Thread.waitFor self.condition self.mutex (Duration.nanoseconds (at - now))
+  if before || ns <= 0 then pure ()
+  else Thread.waitFor self.condition self.mutex (Duration.nanoseconds ns)
   called <- Thread.get self.called
   Thread.set self.called False
   Thread.unlock self.mutex
   if called then pure () else leftSleep pool self
+
+sleptUntil : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
+sleptUntil pool self at = do
+  now <- nanoseconds
+  pending <- Thread.get self.pending
+  if pending then sleptInside pool self (max 0 (at - now)) else sleptFor pool self (at - now)
 
 watched : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Int -> Co w Unit
 watched pool self at = do
@@ -593,19 +665,19 @@ watched pool self at = do
   then do
     sleptUntil pool self at
     watchLeft pool self
-  else slept self
+  else rested pool self
 
-allWoken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> List Worker -> Co w Unit
-allWoken [] = pure ()
-allWoken (worker :: workers) = do
-  called worker
-  allWoken workers
+allWoken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> List Worker -> Co w Unit
+allWoken pool [] = pure ()
+allWoken pool (worker :: workers) = do
+  called pool worker
+  allWoken pool workers
 
 sleepersWoken : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
 sleepersWoken pool = do
   sleepers <- Thread.get pool.asleep
   ok <- Thread.cas pool.asleep sleepers []
-  if ok then allWoken sleepers else sleepersWoken pool
+  if ok then allWoken pool sleepers else sleepersWoken pool
 
 ended : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Co w Unit
 ended pool = do
@@ -621,14 +693,15 @@ isStuck pool sleepers =
 sleptLast : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
 sleptLast pool self = do
   sleepers <- Thread.get pool.asleep
+  holding <- Thread.get pool.holding
   seen <- looked pool
   case seen of
     Queued -> leftSleep pool self
     Rings at -> watched pool self at
     Quiet -> do
-      stuck <- isStuck pool sleepers
+      stuck <- if holding > 0 then pure False else isStuck pool sleepers
       if stuck then ended pool else pure ()
-      slept self
+      rested pool self
 
 idled : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Co w Unit
 idled pool self = do
@@ -636,7 +709,7 @@ idled pool self = do
   searching <- Thread.fetchAdd pool.searching (0 - 1)
   over <- Thread.get self.over
   if over then pure ()
-  else if searching > 1 then slept self
+  else if searching > 1 then rested pool self
   else sleptLast pool self
 
 searchersMost : Int
@@ -677,8 +750,24 @@ lookedAround (Apart pool) = pure ()
 lookedAround (Working pool self others) = do
   rungAt (Working pool self others) self
   brought (Working pool self others)
+  pending <- Thread.get self.pending
+  if pending then lookedInside pool self Nothing else pure ()
   line <- hasLine self
   if line then spilled (Working pool self others) else pure ()
+  if line && pending then nudged pool else pure ()
+
+finishedTaken : {w : HFunctor}
+              -> {{th : Thread.thread <: w}}
+              -> Pool
+              -> Worker
+              -> Co w (Maybe (Turn Here))
+finishedTaken pool self = do
+  pending <- Thread.get self.pending
+  if pending
+  then do
+    lookedInside pool self Nothing
+    lineTaken pool self
+  else pure Nothing
 
 taken : {w : HFunctor}
       -> {{th : Thread.thread <: w}}
@@ -688,7 +777,8 @@ taken : {w : HFunctor}
       -> Int
       -> Co w Found
 taken pool self others turns = do
-  own <- lineTaken pool self
+  line <- lineTaken pool self
+  own <- maybe (finishedTaken pool self) (\turn -> pure line) line
   case own of
     Just turn -> pure (Turned turn turns)
     Nothing -> do
@@ -696,10 +786,14 @@ taken pool self others turns = do
       if searching >= searchersMost then idled pool self else pure ()
       searched pool self others rounds
 
-performed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Turn Here -> Here -> Co w Unit
+performed : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Turn Here -> Here -> Co w Bool
 performed (MkTurn turn) here =
-  turn (Co w Unit) (\a o -> case o of
-    MkReady work v -> Thread.perform work (v, here))
+  turn (Co w Bool) (\a o -> case o of
+    MkReady work v ->
+      op
+        (th
+           (Sharing (Perform (\r use -> use (a, Here) (MkPerforming work (v, here) (\u -> True))))))
+        val)
 
 looped : {w : HFunctor}
        -> {{th : Thread.thread <: w}}
@@ -718,14 +812,14 @@ looped here pool self others turns = do
   if over then pure ()
   else case held of
     Just turn -> do
-      performed turn here
+      _ <- performed turn here
       looped here pool self others (turns - 1)
     Nothing -> do
       found <- taken pool self others (turns - 1)
       case found of
         Stopped -> pure ()
         Turned turn left -> do
-          performed turn here
+          _ <- performed turn here
           looped here pool self others left
 
 -- Going on
@@ -943,6 +1037,128 @@ passed hd k q here fuel =
          (hd.malg (w.hmap (taskedFunctor hd.M) (answerFunctor hd) (\m -> alone hd here m) q))
          (\x -> k x here fuel))
 
+begunIn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Worker -> Co w Int
+begunIn self = do
+  before <- Thread.fetchAdd self.trying 1
+  pure (before + 1)
+
+haltedIn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> Worker -> Bool -> Co w Unit
+haltedIn pool self mine = do
+  _ <- Thread.fetchAdd self.trying 1
+  pending <- Thread.get self.pending
+  if pending then pure ()
+  else do
+    Thread.set self.pending True
+    _ <- Thread.fetchAdd pool.holding 1
+    pure ()
+  if mine
+  then do
+    Thread.set self.main False
+    Thread.set self.mainPending True
+  else pure ()
+
+finishedIn : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> Worker
+           -> Bool
+           -> Turn Here
+           -> Co w Unit
+finishedIn self mine turn = do
+  _ <- pushed self.back turn
+  if mine then Thread.set self.mainPending False else pure ()
+
+aside : {w : HFunctor}
+      -> {a : Type}
+      -> {{th : Thread.thread <: w}}
+      -> {{rx : Reactor.reactor <: w}}
+      -> (hd : Handler w)
+      -> Here
+      -> Tasked hd.M a
+      -> hd.M a
+aside hd here m =
+  did
+    hd
+    (Reactor.begun (Reactor.none : Reactor.Group Unit))
+    (\trying ->
+       hd.bind
+         (alone hd here m)
+         (\x -> did hd (Reactor.ended (Reactor.none : Reactor.Group Unit) MkUnit) (\u -> hd.ret x)))
+
+wentOnFrom : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> {{rx : Reactor.reactor <: w}}
+           -> (hd : Handler w)
+           -> Bool
+           -> Reactor.Group End
+           -> Worker
+           -> Int
+           -> Go hd.M
+           -> Go hd.M
+wentOnFrom hd mine group self serial go here fuel =
+  did
+    hd
+    (Thread.cas self.trying serial (serial + 1))
+    (\atOnce ->
+       if atOnce then did hd (Reactor.ended group Went) (\r -> goingOn hd mine go here fuel)
+       else hd.bind
+           (turnMade hd (resumed hd mine go))
+           (\turn ->
+              did
+                hd
+                (finishedIn self mine turn)
+                (\u -> did hd (Reactor.ended group Went) (\r -> hd.ret MkUnit))))
+
+startedIn : {w : HFunctor}
+          -> {x : Type}
+          -> {{th : Thread.thread <: w}}
+          -> {{rx : Reactor.reactor <: w}}
+          -> (hd : Handler w)
+          -> Bool
+          -> (x -> Go hd.M)
+          -> w.f (Tasked hd.M) x
+          -> Pool
+          -> Worker
+          -> Reactor.Group End
+          -> Go hd.M
+startedIn hd mine k q pool self group here fuel =
+  did
+    hd
+    (spilled here)
+    (\u ->
+       did
+         hd
+         (begunIn self)
+         (\serial ->
+            did
+              hd
+              (Reactor.begun group)
+              (\trying ->
+                 if trying
+                 then hd.bind
+                     (hd.malg
+                        (w.hmap (taskedFunctor hd.M) (answerFunctor hd) (\m -> aside hd here m) q))
+                     (\x -> wentOnFrom hd mine group self serial (k x) here fuel)
+                 else handle hd (haltedIn pool self mine))))
+
+groupOf : Bool -> Desk -> Reactor.Group End
+groupOf mine desk = if mine then desk.first else desk.all
+
+waitedBy : {w : HFunctor}
+         -> {x : Type}
+         -> {{th : Thread.thread <: w}}
+         -> (hd : Handler w)
+         -> Bool
+         -> Waits w
+         -> (x -> Go hd.M)
+         -> w.f (Tasked hd.M) x
+         -> Go hd.M
+waitedBy hd mine Unwaited k q = passed hd k q
+waitedBy hd mine (Waited rx) k q = \here fuel -> case here of
+  Apart pool -> passed hd k q here fuel
+  Working pool self others -> case self.desk of
+    Nothing -> passed hd k q here fuel
+    Just desk -> startedIn (rx := rx) hd mine k q pool self (groupOf mine desk) here fuel
+
 atOnce : {w : HFunctor}
        -> {x : Type}
        -> {{th : Thread.thread <: w}}
@@ -1009,14 +1225,15 @@ tasking : {w : HFunctor}
         -> {{th : Thread.thread <: w}}
         -> (hd : Handler w)
         -> Bool
+        -> Waits w
         -> Handler (task w <+> Thread.thread <+> w)
-tasking hd mine =
+tasking hd mine waits =
   { M = Tasked hd.M
   , ret = \x k -> k x
   , bind = \m f k -> m (\x -> f x k)
   , malg = \p k -> case p of
       InL (InL q) -> case q of
-        Hosted g -> k (g (MkHost th))
+        Hosted g -> k (g (MkHost th waits))
         Spawn c x -> spawnedBy hd mine k c x
         Yield x -> \here fuel -> yieldedBy hd mine (k x) here fuel
         NewWaker s -> s (Go hd.M) (\a o -> madeBy hd k o)
@@ -1024,7 +1241,7 @@ tasking hd mine =
         Wake s -> s (Go hd.M) (\a o -> wokenBy hd mine k o)
         WakeAfter s -> s (Go hd.M) (\a o -> delayedBy hd mine k o)
       InL (InR q) -> threadedBy hd k q
-      InR q -> passed hd k q
+      InR q -> waitedBy hd mine waits k q
   }
 
 -- What a task does
@@ -1039,9 +1256,10 @@ startedBy hd m = turnMade hd (\here fuel -> m (\u here fuel -> hd.ret MkUnit) he
 
 turnOf : {w : HFunctor}
        -> {{th : Thread.thread <: w}}
+       -> Waits w
        -> Co (task w <+> Thread.thread <+> w) Unit
        -> Co w (Turn Here)
-turnOf c = \hd r k -> hd.bind (startedBy hd (handle (tasking hd False) c)) k
+turnOf waits c = \hd r k -> hd.bind (startedBy hd (handle (tasking hd False waits) c)) k
 
 -- | A task of its own; it is given nothing back to wait for.
 spawn : {e w : HFunctor}
@@ -1051,7 +1269,7 @@ spawn : {e w : HFunctor}
 spawn c =
   op
     (ts (Hosted (\h -> h))) (\h -> case h of
-      MkHost th -> op (ts (Spawn (turnOf (th := th) c) MkUnit)) val)
+      MkHost th waits -> op (ts (Spawn (turnOf (th := th) waits c) MkUnit)) val)
 
 -- | The other tasks' turns, then this one's again.
 yield : {e w : HFunctor} -> {{ts : task w <: e}} -> Co e Unit
@@ -1109,25 +1327,25 @@ sleep d = park (\waker -> wakeAfter d waker MkUnit)
 -- Running them
 --------------------------------------------------------------------------------
 
-data Outcome a = Unanswered | Answered a | Failed String
-
 isMain : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Bool
 isMain (Apart pool) = pure False
 isMain (Working pool self others) = Thread.get self.main
 
-failedFirst : {w : HFunctor}
-            -> {a : Type}
-            -> {{th : Thread.thread <: w}}
-            -> Thread.Atomic (Outcome a)
-            -> String
-            -> Co w Unit
-failedFirst out why = do
-  was <- Thread.get out
-  case was of
-    Failed first -> pure ()
-    _ -> do
-      ok <- Thread.cas out was (Failed why)
-      if ok then pure () else failedFirst out why
+fellFirst : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> String -> Co w Unit
+fellFirst pool why = do
+  before <- Thread.get pool.fell
+  case before of
+    Just first -> pure ()
+    Nothing -> do
+      ok <- Thread.cas pool.fell before (Just why)
+      if ok then pure () else fellFirst pool why
+
+fellEach : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Pool -> List End -> Co w Unit
+fellEach pool [] = pure ()
+fellEach pool (Went :: ends) = fellEach pool ends
+fellEach pool (Fell why :: ends) = do
+  fellFirst pool why
+  fellEach pool ends
 
 wentOn : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Here -> Co w Unit
 wentOn (Apart pool) = pure ()
@@ -1140,11 +1358,11 @@ searchedFrom (Working pool self others) = do
   case found of
     Stopped -> pure ()
     Turned turn turns -> do
-      performed turn (Working pool self others)
+      _ <- performed turn (Working pool self others)
       wentOn (Working pool self others)
 
 type Works a =
-  { first : Thread.Work (Thread.Atomic (Outcome a), Here)
+  { first : Thread.Work (Thread.Atomic (Maybe a), Here)
   , search : Thread.Work Here
   , again : Thread.Work Here
   }
@@ -1152,45 +1370,86 @@ type Works a =
 worked : {w : HFunctor}
        -> {a : Type}
        -> {{th : Thread.thread <: w}}
-       -> Thread.Atomic (Outcome a)
        -> Works a
        -> Here
        -> Co w Unit
        -> Co w Unit
-worked out works here work = do
+worked works here work = do
   r <- Thread.tried work
   case r of
     Right u -> pure ()
     Left why -> do
       main <- isMain here
-      failedFirst out why
-      if main then ended (poolOf here)
-      else worked out works here (Thread.perform works.again here)
+      fellFirst (poolOf here) why
+      if main then ended (poolOf here) else worked works here (Thread.perform works.again here)
 
 answeredWith : {w : HFunctor}
              -> {a : Type}
              -> {{th : Thread.thread <: w}}
-             -> Thread.Atomic (Outcome a)
+             -> Thread.Atomic (Maybe a)
              -> Pool
              -> a
              -> Co w Unit
 answeredWith out pool v = do
-  _ <- Thread.cas out Unanswered (Answered v)
+  Thread.set out (Just v)
   ended pool
 
-workersSpawned : {e w : HFunctor}
-               -> {s a : Type}
-               -> {{sc : Thread.scoped w <: e}}
-               -> {{th : Thread.thread <: w}}
-               -> Thread.Scope s w
-               -> Thread.Atomic (Outcome a)
-               -> Works a
-               -> List Here
-               -> Co e Unit
-workersSpawned s out works [] = pure ()
-workersSpawned s out works (here :: heres) = do
-  _ <- Thread.spawn s (worked out works here (Thread.perform works.search here))
-  workersSpawned s out works heres
+mainFell : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> {{rx : Reactor.reactor <: w}}
+         -> Pool
+         -> Worker
+         -> Desk
+         -> Co w Unit
+mainFell pool self desk = do
+  mainPending <- Thread.get self.mainPending
+  left <- if mainPending then Reactor.pending desk.first else pure 1
+  if left > 0 then pure ()
+  else do
+    Thread.set self.mainPending False
+    ended pool
+
+lookedAt : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> {{rx : Reactor.reactor <: w}}
+         -> Pool
+         -> Worker
+         -> Desk
+         -> Maybe Int
+         -> Co w Unit
+lookedAt pool self desk limit = do
+  ends <-
+    maybe
+      (Reactor.finished desk.all False)
+      (\ns -> Reactor.finishedWithin desk.all (Duration.nanoseconds ns))
+      limit
+  fellEach pool ends
+  mainFell pool self desk
+  left <- Reactor.pending desk.all
+  if left > 0 then pure ()
+  else do
+    Thread.set self.pending False
+    _ <- Thread.fetchAdd pool.holding (0 - 1)
+    pure ()
+
+lookedFrom : {w : HFunctor}
+           -> {{th : Thread.thread <: w}}
+           -> {{rx : Reactor.reactor <: w}}
+           -> (Here, Maybe Int)
+           -> Co w Unit
+lookedFrom (Working pool self others, limit) =
+  maybe (pure ()) (\desk -> lookedAt pool self desk limit) self.desk
+lookedFrom _ = pure ()
+
+askingOf : {w : HFunctor}
+         -> {{th : Thread.thread <: w}}
+         -> Waits w
+         -> Co w (Maybe (Asking Here))
+askingOf Unwaited = pure Nothing
+askingOf (Waited rx) = do
+  look <- Thread.prepare (lookedFrom (rx := rx))
+  rouse <- Thread.prepare (\(group : Reactor.Group End) -> Reactor.wake (rx := rx) group)
+  pure (Just { look = look, rouse = rouse })
 
 workerMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Co w Worker
 workerMade number = do
@@ -1203,6 +1462,10 @@ workerMade number = do
   condition <- Thread.newCondition
   called <- Thread.newAtomic False
   over <- Thread.newAtomic False
+  trying <- Thread.newAtomic 0
+  pending <- Thread.newAtomic False
+  mainPending <- Thread.newAtomic False
+  inside <- Thread.newAtomic False
   pure
       { number = number
       , slot = slot
@@ -1214,16 +1477,24 @@ workerMade number = do
       , condition = condition
       , called = called
       , over = over
+      , desk = Nothing
+      , trying = trying
+      , pending = pending
+      , mainPending = mainPending
+      , inside = inside
       }
 
-poolMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Bool -> Co w Pool
-poolMade listens = do
+poolMade : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Waits w -> Bool -> Co w Pool
+poolMade waits listens = do
   n <- Thread.cores
   workers <- traverse (m := Co w) workerMade (List.range 1 n)
   outside <- Thread.newAtomic ([] : List (Turn Here))
   asleep <- Thread.newAtomic ([] : List Worker)
   searching <- Thread.newAtomic (n - 1)
   watch <- Thread.newAtomic (Nothing : Maybe (Int, Int))
+  asking <- askingOf waits
+  holding <- Thread.newAtomic 0
+  fell <- Thread.newAtomic (Nothing : Maybe String)
   pure
       { workers = workers
       , outside = outside
@@ -1231,6 +1502,9 @@ poolMade listens = do
       , searching = searching
       , watch = watch
       , listens = listens
+      , asking = asking
+      , holding = holding
+      , fell = fell
       }
 
 ownCopy : Pool -> Pool
@@ -1241,6 +1515,9 @@ ownCopy pool =
   , searching = pool.searching
   , watch = pool.watch
   , listens = pool.listens
+  , asking = pool.asking
+  , holding = pool.holding
+  , fell = pool.fell
   }
 
 hereOf : Pool -> Worker -> Here
@@ -1252,6 +1529,42 @@ hereOf pool self =
        (List.keepIf (\(worker : Worker) -> worker.number > self.number) pool.workers)
        (List.keepIf (\(worker : Worker) -> worker.number < self.number) pool.workers))
 
+seated : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> Waits w
+       -> Pool
+       -> Worker
+       -> (Here -> Co w Unit)
+       -> Co w Unit
+seated Unwaited pool self work = work (hereOf pool self)
+seated (Waited rx) pool self work = do
+  all <- Reactor.open (rx := rx) (failed := Just Fell)
+  first <- Reactor.openWithin (rx := rx) all
+  work (hereOf pool { self | desk = Just { all = all, first = first } })
+  Reactor.close (rx := rx) all
+
+workersSpawned : {e w : HFunctor}
+               -> {s a : Type}
+               -> {{sc : Thread.scoped w <: e}}
+               -> {{th : Thread.thread <: w}}
+               -> Thread.Scope s w
+               -> Waits w
+               -> Works a
+               -> Pool
+               -> List Worker
+               -> Co e Unit
+workersSpawned s waits works pool [] = pure ()
+workersSpawned s waits works pool (worker :: workers) = do
+  _ <-
+    Thread.spawn
+      s
+      (seated
+         waits
+         pool
+         worker
+         (\here -> worked works here (Thread.perform works.search here)))
+  workersSpawned s waits works pool workers
+
 emptied : {w : HFunctor} -> {{th : Thread.thread <: w}} -> List Worker -> Co w Unit
 emptied [] = pure ()
 emptied (worker :: workers) = do
@@ -1261,35 +1574,40 @@ emptied (worker :: workers) = do
   Thread.set worker.alarms OrdMap.empty
   emptied workers
 
-outcome : {w : HFunctor} -> {a : Type} -> Outcome a -> Co w (Maybe a)
-outcome (Answered v) = pure (Just v)
-outcome Unanswered = pure Nothing
-outcome (Failed why) = later (\u -> abandonWith why)
+outcome : {w : HFunctor} -> {a : Type} -> Maybe String -> Maybe a -> Co w (Maybe a)
+outcome (Just why) r = later (\u -> abandonWith why)
+outcome Nothing r = pure r
 
 poolRun : {w : HFunctor}
         -> {a : Type}
         -> {{th : Thread.thread <: w}}
+        -> Waits w
         -> Bool
         -> Works a
         -> Co w (Maybe a)
-poolRun listens works = do
-  pool <- poolMade listens
-  out <- Thread.newAtomic (Unanswered : Outcome a)
-  let heres = List.map (hereOf pool) pool.workers
+poolRun waits listens works = do
+  pool <- poolMade waits listens
+  out <- Thread.newAtomic (Nothing : Maybe a)
   with s := Thread.scope do
-    workersSpawned s out works (List.drop 1 heres)
-    for here in List.take 1 heres do
-      worked out works here (Thread.perform works.first (out, here))
+    workersSpawned s waits works pool (List.drop 1 pool.workers)
+    for worker in List.take 1 pool.workers do
+      lift
+          (seated
+             waits
+             pool
+             worker
+             (\here -> worked works here (Thread.perform works.first (out, here))))
   Thread.set pool.outside []
   emptied pool.workers
+  why <- Thread.get pool.fell
   r <- Thread.get out
-  outcome r
+  outcome why r
 
 mainDone : {w : HFunctor}
          -> {a : Type}
          -> {{th : Thread.thread <: w}}
          -> (hd : Handler w)
-         -> Thread.Atomic (Outcome a)
+         -> Thread.Atomic (Maybe a)
          -> a
          -> Go hd.M
 mainDone hd out v here fuel = handle hd (answeredWith out (poolOf here) v)
@@ -1298,10 +1616,11 @@ run : {w : HFunctor}
     -> {a : Type}
     -> {{th : Thread.thread <: w}}
     -> (hd : Handler w)
+    -> Waits w
     -> Bool
     -> Tasked hd.M a
     -> hd.M (Maybe a)
-run hd listens m =
+run hd waits listens m =
   hd.bind
     (kept
        hd
@@ -1316,7 +1635,19 @@ run hd listens m =
             hd.bind
               (kept hd (\here -> handle hd (wentOn here)))
               (\again ->
-                 handle hd (poolRun listens { first = first, search = search, again = again }))))
+                 handle
+                   hd
+                   (poolRun waits listens { first = first, search = search, again = again }))))
+
+scheduledBy : {w : HFunctor}
+            -> {a : Type}
+            -> {{th : Thread.thread <: w}}
+            -> Waits w
+            -> Bool
+            -> Co (task w <+> Thread.thread <+> w) a
+            -> Co w (Maybe a)
+scheduledBy waits listens c = \hd r k ->
+    hd.bind (run hd waits listens (handle (tasking hd True waits) c)) k
 
 -- | `c` and the tasks it spawns, run: what `c` came to, or `Nothing` where
 -- | every task is parked for ever.
@@ -1325,14 +1656,7 @@ scheduled : {w : HFunctor}
           -> {{th : Thread.thread <: w}}
           -> Co (task w <+> Thread.thread <+> w) a
           -> Co w (Maybe a)
-scheduled c = \hd r k -> hd.bind (run hd False (handle (tasking hd True) c)) k
-
-scheduledListening : {w : HFunctor}
-                   -> {a : Type}
-                   -> {{th : Thread.thread <: w}}
-                   -> Co (task w <+> Thread.thread <+> w) a
-                   -> Co w (Maybe a)
-scheduledListening c = \hd r k -> hd.bind (run hd True (handle (tasking hd True) c)) k
+scheduled c = scheduledBy Unwaited False c
 
 -- | What `with _ := tasks do ...` opens.
 data Tasks = OpenTasks
@@ -1380,8 +1704,36 @@ instance instanceHolderListening : {e : HFunctor}
                                    (\r -> r)
 instanceHolderListening =
   { held = \c written body -> do
-      r <- scheduledListening (bind (body (s := Unit) MkUnit) (\p -> pure (fst p)))
+      r <- scheduledBy Unwaited True (bind (body (s := Unit) MkUnit) (\p -> pure (fst p)))
       case r of
         Just v -> pure v
         Nothing -> later (\u -> abandonWith "task: a run fed from outside, ended by no one")
+  }
+
+-- | What `with _ := waiting do ...` opens.
+data Waiting = OpenWaiting
+
+-- | ... where a task that waits on the world parks.
+waiting : Waiting
+waiting = OpenWaiting
+
+instance instanceBinderWaiting : Binder Waiting
+instanceBinderWaiting =
+  { Contents = \w s -> Unit
+  , World = \w -> task w <+> Thread.thread <+> w
+  , Result = \r -> Maybe r
+  }
+
+instance instanceHolderWaiting : {e : HFunctor}
+                               -> {{th : Thread.thread <: e}}
+                               -> {{rx : Reactor.reactor <: e}}
+                               -> Holder
+                                 e
+                                 Waiting
+                                 (\s -> Unit)
+                                 (\w -> task w <+> Thread.thread <+> w)
+                                 (\r -> Maybe r)
+instanceHolderWaiting =
+  { held = \c written body ->
+        scheduledBy (Waited rx) False (bind (body (s := Unit) MkUnit) (\p -> pure (fst p)))
   }

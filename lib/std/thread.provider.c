@@ -426,12 +426,16 @@ V heff_threadSignal(V cd) {
 V heff_threadPrepare(V f) { return heff_carried_fn(f); }
 
 static V th_performed(V self, V *a) {
-  V *e = heff_env(self);
-  V g = heff_dup(e[0]), k = heff_dup(e[1]);
-  heff_drop(self);
-  V x = heff_answer(g, a[0]);
-  return heff_tail(k, 1, &x);
+  (void)self;
+  V x = heff_answer(a[0], a[2]);
+  return heff_tail(a[1], 1, &x);
 }
+
+// (what comes after a `Perform`, given its `g` and `k` first: a function
+// of one argument given `MkUnit` is a thunk to the runtime, forced where
+// it is and not called last, where another holds it too -- an operation
+// pending in the computation performed does)
+static Clo th_performed_clo = {{0x80000000u, K_CLO, 0}, th_performed, 3, 0};
 
 static V heff_provider_thread(V p, V k) {
   V x;
@@ -466,7 +470,7 @@ static V heff_provider_thread(V p, V k) {
     V f = heff_dup(heff_field(o, 0)), i = heff_tget_v(o, 1);
     V e[2] = { heff_dup(heff_field(o, 2)), k };
     heff_drop(o);
-    V then = heff_clo(th_performed, 1, 2, e);
+    V then = heff_apply((V)&th_performed_clo, 2, e);
     return heff_tail(heff_answer(f, i), 1, &then);
   }
   case TAG_Join: {

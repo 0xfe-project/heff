@@ -1,0 +1,393 @@
+-- Tasks that wait on the world, each in its worker's reactor.
+
+module test.node.waits
+
+import bytes as Bytes
+import co
+import custodian as Custodian
+import exception
+import resource
+import state as State
+import std.duration as Duration
+import std.io
+import std.net as Net
+import std.process
+import std.reactor as Reactor
+import std.thread as Thread
+import std.time as Time
+import task as Task
+
+World : HFunctor
+World =
+  Thread.thread
+  <+> Reactor.reactor
+  <+> Net.net
+  <+> Time.time
+  <+> process
+  <+> Custodian.custodian
+  <+> stdio
+
+data Latch = Open Int | Awaited Int (Task.Waker Unit)
+
+arrived : {e w : HFunctor}
+        -> {{ts : Task.task w <: e}}
+        -> {{th : Thread.thread <: e}}
+        -> Thread.Atomic Latch
+        -> Co e Unit
+arrived latch = do
+  was <- Thread.get latch
+  case was of
+    Open n -> do
+      ok <- Thread.cas latch was (Open (n - 1))
+      if ok then pure () else arrived latch
+    Awaited n waker -> do
+      ok <- Thread.cas latch was (Awaited (n - 1) waker)
+      if ok
+      then if n == 1
+        then do
+          _ <- Task.wake waker ()
+          pure ()
+        else pure ()
+      else arrived latch
+
+lodged : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> Thread.Atomic Latch
+       -> Task.Waker Unit
+       -> Co e Unit
+lodged latch waker = do
+  was <- Thread.get latch
+  case was of
+    Open 0 -> do
+      _ <- Task.wake waker ()
+      pure ()
+    Open n -> do
+      ok <- Thread.cas latch was (Awaited n waker)
+      if ok then pure () else lodged latch waker
+    Awaited n other -> pure ()
+
+allArrived : {e w : HFunctor}
+           -> {{ts : Task.task w <: e}}
+           -> {{th : Thread.thread <: e}}
+           -> Thread.Atomic Latch
+           -> Co e Unit
+allArrived latch = Task.park (lodged latch)
+
+open : {e : HFunctor} -> {{th : Thread.thread <: e}} -> Int -> Co e (Thread.Atomic Latch)
+open n = Thread.newAtomic (Open n)
+
+times : {e : HFunctor} -> Int -> Co e Unit -> Co e Unit
+times 0 c = pure ()
+times n c = do
+  c
+  times (n - 1) c
+
+ms : Int -> Duration.Duration
+ms = Duration.milliseconds
+
+napped : {e w : HFunctor}
+       -> {{ts : Task.task w <: e}}
+       -> {{th : Thread.thread <: e}}
+       -> {{tm : Time.time <: e}}
+       -> Int
+       -> Thread.Atomic Latch
+       -> Co e Unit
+napped n latch = do
+  Time.sleep (ms n)
+  arrived latch
+
+slept : Co World (Maybe Bool)
+slept = do
+  latch <- open 1000
+  before <- Time.monotonic
+  with _ := Task.waiting do
+    times 1000 (Task.spawn (napped 100 latch))
+    allArrived latch
+    after <- Time.monotonic
+    pure (after - before < ms 20000)
+
+-- Sockets
+--------------------------------------------------------------------------------
+
+echoed : {e : HFunctor} -> {s : Type} -> {{nt : Net.net <: e}} -> With s Net.TcpStream -> Co e Unit
+echoed c = do
+  r <- Net.read c 100
+  case r of
+    Right b ->
+      if Bytes.length b == 0
+      then do
+        _ <- Net.close c
+        pure ()
+      else do
+        _ <- Net.write c b
+        echoed c
+    Left err -> pure ()
+
+accepting : {w : HFunctor}
+          -> {s : Type}
+          -> {{th : Thread.thread <: w}}
+          -> {{nt : Net.net <: w}}
+          -> With s Net.TcpListener
+          -> Co (Task.task w <+> Thread.thread <+> w) Unit
+accepting l = do
+  r <- Net.accepted l
+  case r of
+    Left err -> pure ()
+    Right c -> do
+      Task.spawn (echoed c)
+      accepting l
+
+exchanged : {e : HFunctor}
+          -> {s : Type}
+          -> {{nt : Net.net <: e}}
+          -> With s Net.TcpStream
+          -> Int
+          -> Int
+          -> Co e Int
+exchanged c 0 heard = pure heard
+exchanged c n heard = do
+  _ <- Net.write c b["abc"]
+  r <- Net.read c 3
+  exchanged c (n - 1) (heard + Either.fold (\err -> 0) Bytes.length r)
+
+asking : {w : HFunctor}
+       -> {{th : Thread.thread <: w}}
+       -> {{nt : Net.net <: w}}
+       -> {{cu : Custodian.custodian <: w}}
+       -> Net.Address
+       -> Int
+       -> Thread.Atomic Int
+       -> Thread.Atomic Latch
+       -> Co (Task.task w <+> Thread.thread <+> w) Unit
+asking address rounds total latch = do
+  heard <- Either.run Net.NetError do
+    with Net.withConnection address as c do
+      exchanged c rounds 0
+  _ <- Thread.fetchAdd total (Either.fold (\err -> 0) (\n -> n) heard)
+  arrived latch
+
+served : {s : Type} -> Int -> Int -> With s Net.TcpListener -> Co World (Maybe Int)
+served clients rounds l = do
+  address <- Net.local l
+  total <- Thread.newAtomic 0
+  latch <- open clients
+  with _ := Task.waiting do
+    Task.spawn (accepting l)
+    times
+        clients
+        (Task.spawn
+           (asking
+              (Either.fold (\err -> { host = "", port = 0 }) (\a -> a) address)
+              rounds
+              total
+              latch))
+    allArrived latch
+    Thread.get total
+
+talked : Int -> Int -> Co World String
+talked clients rounds = do
+  r <- Net.withListener { host = "127.0.0.1", port = 0 } 128 (served clients rounds)
+  pure (Either.fold show debug r)
+
+-- Operations that abandon, and those another effect handles
+--------------------------------------------------------------------------------
+
+data BreakF (m : Type -> Type) x = Break Int String x
+
+-- | `Break n why`: after `n` milliseconds, or at once, abandons as `why`.
+breaks : HFunctor
+breaks =
+  { f = BreakF
+  , hfmap = \m g p -> case p of
+      Break n why x -> Break n why (g x)
+  , hmap = \m n nt p -> case p of
+      Break n why x -> Break n why x
+  }
+
+broken : {e : HFunctor} -> {{br : breaks <: e}} -> Int -> String -> Co e Unit
+broken n why = op (br (Break n why MkUnit)) val
+
+breaking : {a : Type} -> (hd : Handler World) -> BreakF hd.M a -> hd.M a
+breaking hd (Break n why x) =
+  hd.bind (handle hd (Time.sleep (ms n))) (\u -> handle hd (later (\u -> abandonWith why)))
+
+breakable : {a : Type} -> Co (breaks <+> World) a -> Co World a
+breakable c = within breaks World breaking c
+
+endedAs : {a : Type} -> {{shows : Debug a}} -> Co (breaks <+> World) a -> Co World String
+endedAs c = do
+  r <- Thread.tried (breakable c)
+  pure (debug r)
+
+fallen : Int -> Co (breaks <+> World) (Maybe Int)
+fallen n = do
+  with _ := Task.waiting do
+    Task.spawn (broken n "a task's")
+    Time.sleep (ms 20)
+    pure 1
+
+mainFallen : Int -> Co (breaks <+> World) (Maybe Int)
+mainFallen n = do
+  with _ := Task.waiting do
+    Task.spawn (Task.park (\(waker : Task.Waker Unit) -> pure ()))
+    Task.spawn (Time.sleep (Duration.seconds 3600))
+    Time.sleep (ms 1)
+    broken n "the first's"
+    pure 1
+
+triedWithin : Co (breaks <+> World) (Maybe (List String))
+triedWithin = do
+  with _ := Task.waiting do
+    Time.sleep (ms 1)
+    now <- Thread.tried (broken 0 "at once")
+    later <- Thread.tried (broken 1 "after a wait")
+    held <- Thread.tried (Time.sleep (ms 1))
+    Time.sleep (ms 1)
+    pure [debug now, debug later, debug held]
+
+-- How runs end
+--------------------------------------------------------------------------------
+
+allParked : Co World (Maybe Int)
+allParked = do
+  with _ := Task.waiting do
+    Task.spawn (Time.sleep (ms 5))
+    Time.sleep (ms 1)
+    Task.park (\waker -> pure ())
+
+leftBehind : Co World (Maybe Bool)
+leftBehind = do
+  before <- Time.monotonic
+  r <-
+    with _ := Task.waiting do
+      times 50 (Task.spawn (Time.sleep (Duration.seconds 3600)))
+      Time.sleep (ms 5)
+  after <- Time.monotonic
+  pure (Just (r == Just () && after - before < Duration.seconds 60))
+
+yieldedUntil : {e w : HFunctor}
+             -> {{ts : Task.task w <: e}}
+             -> {{th : Thread.thread <: e}}
+             -> Thread.Atomic Latch
+             -> Co e Unit
+yieldedUntil latch = do
+  state <- Thread.get latch
+  case state of
+    Open 0 -> pure ()
+    _ -> do
+      Task.yield
+      yieldedUntil latch
+
+workedUntil : {e : HFunctor}
+            -> {{th : Thread.thread <: e}}
+            -> {{tm : Time.time <: e}}
+            -> Thread.Atomic Latch
+            -> Co e Unit
+workedUntil latch = do
+  _ <- Time.monotonic
+  state <- Thread.get latch
+  case state of
+    Open 0 -> pure ()
+    _ -> workedUntil latch
+
+meanwhile : Co World (Maybe Unit)
+meanwhile = do
+  latch <- open 4
+  with _ := Task.waiting do
+    times 2 (Task.spawn (napped 2 latch))
+    Task.spawn (do
+      Task.sleep (ms 3)
+      arrived latch)
+    Task.spawn (napped 0 latch)
+    times 20 (Task.spawn (workedUntil latch))
+    yieldedUntil latch
+
+wakenOnce : Thread.Atomic (Maybe (Task.Waker Int)) -> Co World Unit
+wakenOnce lent = do
+  Time.sleep (ms 2)
+  waker <- Thread.get lent
+  case waker of
+    Just waker -> do
+      _ <- Task.wakeOutside waker 7
+      pure ()
+    Nothing -> wakenOnce lent
+
+wokenOutside : Co World (Maybe Int)
+wokenOutside = do
+  lent <- Thread.newAtomic (Nothing : Maybe (Task.Waker Int))
+  with s := Thread.scope do
+    _ <- Thread.spawn s (wakenOnce lent)
+    with _ := Task.waiting do
+      Task.spawn (Time.sleep (Duration.seconds 3600))
+      Task.park (\waker -> Thread.set lent (Just waker))
+
+counted : {e : HFunctor} -> {{st : State.state Int <: e}} -> Co e Unit
+counted = do
+  n <- State.get
+  State.put (n + 1)
+
+underState : Co World (Maybe Int)
+underState = do
+  with _ := Task.waiting do
+    (x, last) <- Pair.run 0 do
+      times 100 (do
+        counted
+        Time.sleep (ms 0))
+      Time.sleep (ms 1)
+      counted
+      State.get
+    pure x
+
+line : String -> String -> Co World Unit
+line what how = print (what ^ ": " ^ how)
+
+main : Co World Unit
+main = do
+  r <- slept
+  line "1000 asleep together" (debug r)
+  r <- talked 100 20
+  line "300 bytes each of 20 ways by 100" r
+  r <- endedAs (fallen 0)
+  line "an operation of a task fell at once" r
+  r <- endedAs (fallen 1)
+  line "... after a wait" r
+  r <- endedAs (mainFallen 0)
+  line "one of the first fell at once" r
+  r <- endedAs (mainFallen 1)
+  line "... after a wait" r
+  r <- endedAs triedWithin
+  line "tried in a task" r
+  r <- allParked
+  line "every task parked" (debug r)
+  r <- leftBehind
+  line "waits left behind" (debug r)
+  r <- meanwhile
+  line "waits while others work" (debug r)
+  r <- wokenOutside
+  line "woken from outside" (debug r)
+  r <- underState
+  line "under a state" (debug r)
+
+repeatedly : Int -> Co World String
+repeatedly 0 = pure "each time"
+repeatedly n = do
+  bytes <- talked 8 5
+  parked <- allParked
+  worked <- meanwhile
+  woken <- wokenOutside
+  if bytes == "Just (120)" && parked == Nothing && worked == Just () && woken == Just 7
+  then repeatedly (n - 1)
+  else pure (bytes ^ " " ^ debug (parked, worked, woken))
+
+repeated : Co World Unit
+repeated = do
+  r <- repeatedly 50
+  print r
+
+rounds : Co World Unit
+rounds = do
+  arguments <- args
+  n <- pure (maybe 0 (\text -> fromMaybe 0 (parseInt text)) (List.head arguments))
+  r <- talked 1 n
+  print r
