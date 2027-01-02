@@ -1,2 +1,2 @@
 package fusion
-cute 0.5.0
+cute 0.7.4
