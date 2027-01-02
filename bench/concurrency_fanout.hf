@@ -1,0 +1,72 @@
+-- Work fanned out on cml's threads, one thread an item, of about `us`
+-- microseconds each on an Apple M4 (0: a thread that does almost
+-- nothing); the last done says so.  `main US N`.
+
+module bench.concurrency_fanout
+
+import cml as CML
+import co
+import std.io
+import std.process
+import std.thread as Thread
+
+stepsEachMicrosecond : Int
+stepsEachMicrosecond = 500
+
+stirred : Int -> Int -> Int
+stirred 0 x = x
+stirred steps x = stirred (steps - 1) ((x * 1103515245 + 12345) % 2147483648)
+
+item : {e w : HFunctor}
+     -> {{cm : CML.cml w <: e}}
+     -> {{th : Thread.thread <: e}}
+     -> Thread.Atomic Int
+     -> Thread.Atomic Int
+     -> CML.IVar Unit
+     -> Int
+     -> Int
+     -> Co e Unit
+item left total done steps k = do
+  worked <- later (\u -> stirred steps k)
+  _ <- Thread.fetchAdd total (worked % 2)
+  before <- Thread.fetchAdd left (0 - 1)
+  if before == 1 then CML.putIVar done () else pure ()
+
+spawnedItems : {e w : HFunctor}
+             -> {{cm : CML.cml w <: e}}
+             -> {{th : Thread.thread <: w}}
+             -> Thread.Atomic Int
+             -> Thread.Atomic Int
+             -> CML.IVar Unit
+             -> Int
+             -> Int
+             -> Co e Unit
+spawnedItems left total done steps 0 = pure ()
+spawnedItems left total done steps k = do
+  CML.spawn (item left total done steps k)
+  spawnedItems left total done steps (k - 1)
+
+fannedOut : {w : HFunctor} -> {{th : Thread.thread <: w}} -> Int -> Int -> Co w (Maybe Int)
+fannedOut us n = do
+  left <- Thread.newAtomic n
+  total <- Thread.newAtomic 0
+  with _ := CML.threads do
+    done <- CML.newIVar
+    spawnedItems left total done (us * stepsEachMicrosecond) n
+    CML.readIVar done
+    Thread.get total
+
+itemsOf : Int -> Int
+itemsOf us = if us < 10 then 200000 else if us < 100 then 50000 else 10000
+
+sized : List Int -> (Int, Int)
+sized [us, n] = (us, n)
+sized [us] = (us, itemsOf us)
+sized _ = (0, itemsOf 0)
+
+main : Co (Thread.thread <+> stdio <+> process) Unit
+main = do
+  given <- args
+  let (us, n) = sized (List.mapMaybe parseInt given)
+  r <- fannedOut us n
+  print (debug r)
