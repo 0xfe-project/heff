@@ -809,7 +809,8 @@ armsOnto Nothing arms rest = IR.pushArms arms rest
 
 -- | the worklist, in the order it computes, on the way to `x`'s one
 -- | occurrence: whether a variable of `ys` is used before it (`seen`,
--- | those used so far) and not after it
+-- | those used so far) and not after it.  A function bound holds what it
+-- | reads, which is used where the function is
 lastUseInWorklist : List String -> String -> List String -> List IR.Expr -> Bool
 lastUseInWorklist ys x seen [] = False
 lastUseInWorklist ys x seen (EVar y :: rest) =
@@ -817,6 +818,13 @@ lastUseInWorklist ys x seen (EVar y :: rest) =
   else lastUseInWorklist ys x (if List.elem y ys then y :: seen else seen) rest
 lastUseInWorklist ys x seen (EMatch sc arms :: rest) =
   lastUseInWorklist ys x seen (sc :: armsOnto (armWith x arms) arms rest)
+lastUseInWorklist ys x seen (ELet f (ELam zs c) b :: rest) =
+  if occursIn x c then lastUseInWorklist ys x seen (c :: b :: rest)
+  else lastUseInWorklist
+      (if List.any (\y -> occursIn y c) ys then f :: ys else ys)
+      x
+      seen
+      (b :: rest)
 lastUseInWorklist ys x seen (e :: rest) = lastUseInWorklist ys x seen (IR.partsOnto e rest)
 
 -- | `a`, bound to `x` and used once in `b`, put there would read a
@@ -1220,10 +1228,16 @@ fieldless : IR.Expr -> Bool
 fieldless (ETag _ [] _) = True
 fieldless _ = False
 
-sharedAt : List String -> List IR.Expr -> Maybe IR.Expr
-sharedAt bound [] = Nothing
-sharedAt bound (e :: es) =
-  if tellsApart e && not (fieldless e) && alikeIn bound (e :: es) then Just e else Nothing
+unpinnedVariable : OrdMap.OrdMap String Int -> IR.Expr -> Bool
+unpinnedVariable tickets (EVar x) = not (OrdMap.member x tickets)
+unpinnedVariable tickets _ = False
+
+sharedAt : OrdMap.OrdMap String Int -> List String -> List IR.Expr -> Maybe IR.Expr
+sharedAt tickets bound [] = Nothing
+sharedAt tickets bound (e :: es) =
+  if (tellsApart e || unpinnedVariable tickets e) && not (fieldless e) && alikeIn bound (e :: es)
+  then Just e
+  else Nothing
 
 keptOf : {a : Type} -> List (Maybe IR.Expr) -> List a -> List a
 keptOf (Just _ :: ms) (x :: xs) = keptOf ms xs
@@ -1236,10 +1250,14 @@ callsKeeping x ms (EApp (EVar y) argv) =
   else EApp (EVar y) (List.map (callsKeeping x ms) argv)
 callsKeeping x ms e = IR.mapParts (\_ p -> callsKeeping x ms p) e
 
-sharedGiven : String -> IR.Expr -> List (List IR.Expr) -> Maybe (List (Maybe IR.Expr))
-sharedGiven x m calls =
+sharedGiven : OrdMap.OrdMap String Int
+            -> String
+            -> IR.Expr
+            -> List (List IR.Expr)
+            -> Maybe (List (Maybe IR.Expr))
+sharedGiven tickets x m calls =
   let bound = bindersIn m Nil in
-  let ms = List.map (sharedAt bound) (columnsOf calls) in
+  let ms = List.map (sharedAt tickets bound) (columnsOf calls) in
   if List.length calls == occCountOf x m
      && List.any isJust ms
      && List.any (\c -> not (isJust c)) ms
@@ -1251,19 +1269,61 @@ sharedLets (y :: ys) (Just e :: ms) = (y, e) :: sharedLets ys ms
 sharedLets (_ :: ys) (Nothing :: ms) = sharedLets ys ms
 sharedLets _ _ = Nil
 
+-- | a parameter for each: a continuation's (`IR.contName`) where it is one
+freshParams : List Bool -> M (List String)
+freshParams conts = traverseS (\c -> freshName (if c then IR.contName "p" else "p")) conts
+
+contParams : Int -> Maybe IR.Expr -> List Bool
+contParams given (Just (ELam xs _)) = List.map IR.isCont (List.drop given xs)
+contParams given _ = Nil
+
+mutual
+  contsAt : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
+  contsAt all n (ELam ys _) = List.map IR.isCont ys
+  contsAt all n (EApp (EGlobal g) argv) = case OrdMap.lookup g all of
+    Just (ELam xs b) ->
+      if List.length xs > List.length argv then contParams (List.length argv) (Just (ELam xs b))
+      else if n == 0 then Nil
+      else List.drop (List.length argv - List.length xs) (contsOut all (n - 1) b)
+    _ -> Nil
+  contsAt all n e = Nil
+
+  -- | which of the parameters its ways out take are continuations
+  contsOut : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
+  contsOut all n b = List.foldl eitherEach Nil (List.map (contsAt all n) (IR.waysList b))
+
+  eitherEach : List Bool -> List Bool -> List Bool
+  eitherEach (a :: as1) (b :: bs) = (a || b) :: eitherEach as1 bs
+  eitherEach [] bs = bs
+  eitherEach as1 [] = as1
+
+firstOf : Int -> List Bool -> List Bool
+firstOf n cs = List.map (\i -> fromMaybe False (List.index (i - 1) cs)) (List.range 1 n)
+
 type Shared = { after : IR.Expr, before : IR.Expr, changed : Bool }
 
 withShared : String -> IR.Expr -> IR.Expr -> M Shared
-withShared x (ELam ys body) m = case sharedGiven x m (callsOf x m Nil) of
-  Just ms -> do
-    zs <- traverseS (\_ -> freshName "a") (List.drop (List.length ys) ms)
-    let shared = sharedLets (List.append ys zs) ms
-    let given = mkApp body (List.map (\z -> EVar z) zs)
-    let kept = List.append (keptOf ms ys) (keptOf (List.drop (List.length ys) ms) zs)
-    pure
-        { after = ELam kept (letsOf shared given), before = callsKeeping x ms m, changed = True }
-  Nothing -> pure { after = ELam ys body, before = m, changed = False }
+withShared x (ELam ys body) m = do
+  s <- get
+  case sharedGiven s.tickets x m (callsOf x m Nil) of
+    Just ms -> do
+      let more = List.drop (List.length ys) ms
+      zs <- freshParams (firstOf (List.length more) (contsOut s.sp.all 0 body))
+      let shared = sharedLets (List.append ys zs) ms
+      let given = mkApp body (List.map (\z -> EVar z) zs)
+      let kept = List.append (keptOf ms ys) (keptOf more zs)
+      pure
+          { after = ELam kept (letsOf shared given), before = callsKeeping x ms m, changed = True }
+    Nothing -> pure { after = ELam ys body, before = m, changed = False }
 withShared x a m = pure { after = a, before = m, changed = False }
+
+-- | a function bound, with the arguments it is given alike at every call
+-- | put in it
+letShared : SK -> String -> IR.Expr -> IR.Expr -> M IR.Expr
+letShared r x a m = do
+  given <- withShared x a m
+  after <- if given.changed then r.simp given.after else pure a
+  pure (ELet x after given.before)
 
 goesOnAfter : IR.Expr -> IR.Expr -> Int -> Bool
 goesOnAfter (ELam ys body) b o = o > 1 && IR.sizeAbove 12 (ELam ys body) && branches b
@@ -1799,7 +1859,7 @@ clauseBudget : List IR.Expr -> Int
 clauseBudget argv = if List.any tagged argv then handedSize else budget
 
 copyBudget : OrdMap.OrdMap String Unit -> Maybe IR.Expr -> List IR.Expr -> Int
-copyBudget kinds (Just b) argv = if handedPast kinds b argv then handedSize else budget
+copyBudget kinds (Just b) argv = if handedPast kinds b argv then handedSize else clauseBudget argv
 copyBudget kinds Nothing argv = budget
 
 tagsGiven : List String
@@ -1929,37 +1989,6 @@ paramsTo xs argv =
     (\m p -> OrdMap.insert (fst p) (snd p) m)
     OrdMap.empty
     (List.zip xs argv)
-
--- | a parameter for each: a continuation's (`IR.contName`) where it is one
-freshParams : List Bool -> M (List String)
-freshParams conts = traverseS (\c -> freshName (if c then IR.contName "p" else "p")) conts
-
-contParams : Int -> Maybe IR.Expr -> List Bool
-contParams given (Just (ELam xs _)) = List.map IR.isCont (List.drop given xs)
-contParams given _ = Nil
-
-mutual
-  contsAt : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
-  contsAt all n (ELam ys _) = List.map IR.isCont ys
-  contsAt all n (EApp (EGlobal g) argv) = case OrdMap.lookup g all of
-    Just (ELam xs b) ->
-      if List.length xs > List.length argv then contParams (List.length argv) (Just (ELam xs b))
-      else if n == 0 then Nil
-      else List.drop (List.length argv - List.length xs) (contsOut all (n - 1) b)
-    _ -> Nil
-  contsAt all n e = Nil
-
-  -- | which of the parameters its ways out take are continuations
-  contsOut : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
-  contsOut all n b = List.foldl eitherEach Nil (List.map (contsAt all n) (IR.waysList b))
-
-  eitherEach : List Bool -> List Bool -> List Bool
-  eitherEach (a :: as1) (b :: bs) = (a || b) :: eitherEach as1 bs
-  eitherEach [] bs = bs
-  eitherEach as1 [] = as1
-
-firstOf : Int -> List Bool -> List Bool
-firstOf n cs = List.map (\i -> fromMaybe False (List.index (i - 1) cs)) (List.range 1 n)
 
 plainKey : String -> List IR.Expr -> String
 plainKey g argv = g ^ "/" ^ debug (List.length argv)
@@ -2168,7 +2197,8 @@ tryOnce orig m = do
   else do
     e <- m
     st <- get
-    if st.inlined == s.inlined && st.supply /= s.supply then put (undoneNow orig st) else pure MkUnit
+    if st.inlined == s.inlined && st.supply /= s.supply then put (undoneNow orig st)
+    else pure MkUnit
     pure e
 
 -- | a copy called, given something to compute with: inlined, if it
@@ -3867,9 +3897,6 @@ followersIn r k f (EApp (EVar y) argv) =
     pure (mkApp (EVar y) argv')
 followersIn r k f e = IR.traversePartsM (mo := instanceMonadM) (\_ q -> followersIn r k f q) e
 
-followedSize : Int
-followedSize = 1600
-
 followerCopied : SK
                -> St
                -> IR.Expr
@@ -3879,11 +3906,11 @@ followerCopied : SK
                -> M IR.Expr
 followerCopied r saved orig k f m = do
   e <- followersIn r k f m
-  if not (IR.sizeAbove (IR.size orig + followedSize) e) then pure e
+  if not (IR.sizeAbove (IR.size orig + handedSize) e) then pure e
   else do
     st <- get
     u <- put (restore saved st)
-    pure orig
+    letShared r k f m
 
 followerSet : SK
             -> IR.Expr
@@ -4059,7 +4086,7 @@ simplifyApply r f argv =
     ELam xs b -> applyLam r xs b argv
     ELet x a b -> do
       b' <- r.applyTo b argv
-      pure (ELet x a b')
+      letShared r x a b'
     ESet xs a b -> do
       b' <- r.applyTo b argv
       pure (ESet xs a b')
