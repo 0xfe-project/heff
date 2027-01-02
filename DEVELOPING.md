@@ -187,6 +187,10 @@ arguments) times the benchmarks of `bench/`.
 and `make fmt-check` names those that are not (the tests' files are
 left as they are, as `.pre-commit-config.yaml` leaves them).
 
+`pre-commit install`, once, sets git's hooks by that file: one holds the
+`.hf` files committed to this layout, the other refuses a message with a
+`Signed-off-by` or `Co-Authored-By` line.
+
 `make aliases` (`heff run scripts/aliases.hf [--check] [FILE...]`)
 gives each `import m as X` the alias its table says, a word that names
 the module (`Driver`, not `Dr`), and every `X.y` of the file with it;
