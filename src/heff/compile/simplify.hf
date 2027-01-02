@@ -1923,16 +1923,36 @@ paramsTo xs argv =
     OrdMap.empty
     (List.zip xs argv)
 
-freshParam : String -> (List String, Int) -> (List String, Int)
-freshParam base (xs, n) = case IR.fresh base n of
-  (x, n2) -> ((x :: xs), n2)
+-- | a parameter for each: a continuation's (`IR.contName`) where it is one
+freshParams : List Bool -> M (List String)
+freshParams conts = traverseS (\c -> freshName (if c then IR.contName "p" else "p")) conts
 
-freshParams : Int -> M (List String)
-freshParams k = \s -> case List.foldl
-    (\acc i -> freshParam "p" acc)
-    (Nil, s.supply)
-    (List.range 1 k) of
-  (xs, n) -> (xs, { s | supply = n })
+contParams : Int -> Maybe IR.Expr -> List Bool
+contParams given (Just (ELam xs _)) = List.map IR.isCont (List.drop given xs)
+contParams given _ = Nil
+
+mutual
+  contsAt : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
+  contsAt all n (ELam ys _) = List.map IR.isCont ys
+  contsAt all n (EApp (EGlobal g) argv) = case OrdMap.lookup g all of
+    Just (ELam xs b) ->
+      if List.length xs > List.length argv then contParams (List.length argv) (Just (ELam xs b))
+      else if n == 0 then Nil
+      else List.drop (List.length argv - List.length xs) (contsOut all (n - 1) b)
+    _ -> Nil
+  contsAt all n e = Nil
+
+  -- | which of the parameters its ways out take are continuations
+  contsOut : OrdMap.OrdMap String IR.Expr -> Int -> IR.Expr -> List Bool
+  contsOut all n b = List.foldl eitherEach Nil (List.map (contsAt all n) (IR.waysList b))
+
+  eitherEach : List Bool -> List Bool -> List Bool
+  eitherEach (a :: as1) (b :: bs) = (a || b) :: eitherEach as1 bs
+  eitherEach [] bs = bs
+  eitherEach as1 [] = as1
+
+firstOf : Int -> List Bool -> List Bool
+firstOf n cs = List.map (\i -> fromMaybe False (List.index (i - 1) cs)) (List.range 1 n)
 
 plainKey : String -> List IR.Expr -> String
 plainKey g argv = g ^ "/" ^ debug (List.length argv)
@@ -1964,8 +1984,8 @@ plainCall r f g argv = do
         pure (IR.subst (paramsTo ps argv) e2)
       else pure (mkApp f argv)
     Nothing -> do
-      ps <- freshParams (List.length argv)
       mb <- known g
+      ps <- freshParams (firstOf (List.length argv) (contParams 0 mb))
       case mb of
         Just b -> do
           e <- r.applyTo b (List.map (\x -> EVar x) ps)
@@ -2296,6 +2316,7 @@ specKey g marks vars argv =
        marks
        (List.take (List.length marks) argv))
   ^ ")"
+  ^ String.join "" (List.map (\v -> if IR.isCont v then "k" else "v") vars)
 
 keepParams : List Bool -> List String -> List String
 keepParams [] xs = xs
@@ -2329,7 +2350,7 @@ shapedTo x s = (x, { s | supply = x.n })
 
 shapeOne : Bool -> IR.Expr -> M Spec.Shaped
 shapeOne m a = \s ->
-    if m then shapedTo (Spec.shapeOf s.supply a) s
+    if m then shapedTo (Spec.shapeOf (\x -> OrdMap.member x s.tickets) s.supply a) s
     else ({ e = a, vars = Nil, holes = Nil, n = s.supply }, s)
 
 shapesOf : List Bool -> List IR.Expr -> M Shapes
@@ -2552,21 +2573,22 @@ raise (ELam xs b) = do
   s <- get
   if lamsOut s.safe s.sp.all b == 0 then pure (ELam xs b)
   else do
-    zs <- freshParams (lamsOut s.safe s.sp.all b)
+    zs <- freshParams (firstOf (lamsOut s.safe s.sp.all b) (contsOut s.sp.all 0 b))
     pure (raiseWith xs b zs)
 raise e = do
   s <- get
   if lamsOut s.safe s.sp.all e == 0 then pure e
   else do
-    zs <- freshParams (lamsOut s.safe s.sp.all e)
+    zs <- freshParams (firstOf (lamsOut s.safe s.sp.all e) (contsOut s.sp.all 0 e))
     pure (ELam zs (IR.waysMap (stripLams zs) e))
 
 merged : (IR.Expr -> Int) -> IR.Expr -> M IR.Expr
 merged more (ELam xs b) = do
+  s <- get
   b2 <- merged more b
   if more b2 == 0 then pure (ELam xs b2)
   else do
-    zs <- freshParams (more b2)
+    zs <- freshParams (firstOf (more b2) (contsOut s.sp.all aroundDepth b2))
     pure (raiseWith xs b2 zs)
 merged more e = IR.traversePartsM (mo := instanceMonadM) (\_ p -> merged more p) e
 
@@ -2576,7 +2598,7 @@ raiseLoop : String -> IR.Expr -> M IR.Expr
 raiseLoop h (ELam xs b) = do
   s <- get
   let n = lamsAround s.safe s.sp.all aroundDepth [Spec.rootOf h] b
-  zs <- freshParams (if n == aroundAgain then 0 else n)
+  zs <- freshParams (firstOf (if n == aroundAgain then 0 else n) (contsOut s.sp.all aroundDepth b))
   let known = OrdMap.insert h (ELam (List.append xs zs) b) s.sp.all
   b2 <- merged (lamsOut s.safe known) b
   pure (if List.null zs then ELam xs b2 else raiseWith xs b2 zs)
@@ -2970,7 +2992,8 @@ putIn _ b _ = pure b
 
 lambdaGiven : List String -> IR.Expr -> Given -> M IR.Expr
 lambdaGiven ys b given = do
-  zs <- freshParams (max 0 (List.length given - List.length ys))
+  s <- get
+  zs <- freshParams (firstOf (List.length given - List.length ys) (contsOut s.sp.all 0 b))
   b2 <-
     putIn
       (List.append ys zs)
@@ -3427,7 +3450,7 @@ etaOne : SK -> IR.Expr -> Int -> M Eta
 etaOne r (EApp h bs) k = do
   saved <- get
   bound <- bindArgs bs
-  ys <- freshParams k
+  ys <- freshParams (firstOf k (contsAt saved.sp.all 0 (EApp h bs)))
   body <- r.applyTo h (List.append (snd bound) (List.map (\y -> EVar y) ys))
   etaKept saved bound (ELam ys body)
 etaOne r e k = pure Nothing
@@ -3578,7 +3601,7 @@ specPast r g xs b argv = do
   s <- get
   if s.sp.off || s.sp.count >= specLimit then pure (mkApp (EGlobal g) argv)
   else do
-    ys <- freshParams (List.length argv - List.length xs)
+    ys <- freshParams (firstOf (List.length argv - List.length xs) Nil)
     pastMarked
         r
         g
@@ -3607,7 +3630,7 @@ takesPast s g xs b argv =
 
 specTaking : SK -> String -> List String -> IR.Expr -> List IR.Expr -> M IR.Expr
 specTaking r g xs b argv = do
-  ys <- freshParams (List.length argv - List.length xs)
+  ys <- freshParams (firstOf (List.length argv - List.length xs) Nil)
   let marks = List.map (\_ -> False) argv
   sh <- shapesOf marks argv
   specShaped

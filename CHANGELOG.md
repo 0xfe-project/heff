@@ -12,12 +12,14 @@
 - `heff test` runs only the tests a change affects: one that passed is shown `(as before)` until a definition it reaches, or a file it read, changes. `--all` runs them all (#217).
 - The first build of a program takes about 0.75 s less: the runtime is compiled once for all programs of the same needs, not in each (#211).
 - A program that uses boc builds for Windows (#221).
+- What a `with` holds is no longer released before the last thing its body does, where the body ends in a throw: `Port.output` closed its file before the last write, which failed with `EBADF` (#224).
 
 ### Library
 
 - std.thread: threads of the system spawned in a scope, with cells, mutexes and conditions, for writing a concurrency library of another kind than boc's (#218).
 - cml: threads that meet at channels, and events chosen among, `CML.select [CML.recvEvent a, CML.after d]`, on every core (#219).
 - frp: signals, values that change with time, for programs such as a page's; `FRP.mapAsync` computes what takes long while the others go on (#220).
+- std.port: `with _ := Port.input (File.open path) do ...` runs a body whose `readStdin` reads the file; `Port.both from to` redirects its output too (#223).
 
 ## 0.9.3
 
