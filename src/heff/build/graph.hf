@@ -116,7 +116,7 @@ stepMade m needs name s = do
       same <- Steps.stands m.st name key s
       if same then pure (Just key)
       else do
-        said <- Steps.made m.st name key s
+        said <- Steps.made m.st m.root name key s
         outputSaid m said
         if said.ok
         then do
@@ -329,7 +329,7 @@ partsThen st cmd next =
 
 -- | the steps a module of the project may be written by, made before
 -- | `next` runs its code: what they say goes to the error stream, the
--- | output being `next`'s
+-- | output being `next`'s.  In one of those steps, none is made again
 prepared : {e : HFunctor}
          -> {{self : Identity.identity <: e}}
          -> {{io : stdio <: e}}
@@ -346,7 +346,9 @@ prepared : {e : HFunctor}
 prepared cmd next = do
   there <- hasBuild
   st <- Commands.styleNow
-  if there
+  root <- Commands.cwdNow
+  making <- Steps.beingMade
+  if there && not (List.elem root making)
   then Describing.described
       st
       (\d ->
@@ -626,6 +628,54 @@ installParts st dir t done parts = case appsAmong parts of
          parts
          (Commands.placeIn st t (Commands.shipIn st t done apps t.shipTo) apps))
 
+-- | the project at `dir` built and put in `home`, its programs in the
+-- | bin/ there; then `done`, given the text of its package.hf
+installedIn : {e : HFunctor}
+            -> {{self : Identity.identity <: e}}
+            -> {{io : stdio <: e}}
+            -> {{sys : process <: e}}
+            -> {{disk : filesystem <: e}}
+            -> {{rep : Report.report <: e}}
+            -> {{prog : Progress.progress <: e}}
+            -> {{rx : Reactor.reactor <: e}}
+            -> {{ex : exception ProcessError <: e}}
+            -> {{cu : Custodian.custodian <: e}}
+            -> Path.Style
+            -> String
+            -> String
+            -> (String -> Commands.Target -> Co e Unit)
+            -> Co e Unit
+installedIn st dir home done = do
+  text <- Files.readFile (HostPath.join st dir "package.hf")
+  there <- Commands.isThere (HostPath.join st dir Describing.file)
+  let target : String -> Commands.Target = \root ->
+      { root = root
+      , bin = HostPath.join st home "bin"
+      , said = "installed"
+      , pages = False
+      , shipTo = Just home
+      , opt = "-O2"
+      }
+  case text of
+    Nothing -> do
+      printErr ("heff install: no package.hf in " ^ dir)
+      exit 1
+    Just src ->
+      if there
+      then do
+        _ <- setWorkingDir (Path.parse dir)
+        partsThen
+            st
+            "install"
+            (installParts st dir (target ".") (done src (target ".")))
+      else Commands.buildProject
+          st
+          "install"
+          (target dir)
+          Nil
+          (noPrograms dir)
+          (done src (target dir))
+
 installCmd : {e : HFunctor}
            -> {{self : Identity.identity <: e}}
            -> {{io : stdio <: e}}
@@ -642,34 +692,10 @@ installCmd dir = do
   st <- Commands.styleNow
   given <- Commands.heffHome
   cwd <- Commands.cwdNow
-  text <- Files.readFile (HostPath.join st dir "package.hf")
   there <- Commands.isThere (HostPath.join st dir Describing.file)
   let home = HostPath.join st cwd given
-  let bin = HostPath.join st home "bin"
-  let target : String -> Commands.Target = \root ->
-      { root = root
-      , bin = bin
-      , said = "installed"
-      , pages = False
-      , shipTo = Just home
-      , opt = "-O2"
-      }
-  let done : Co e Unit = Commands.onPathHint st bin
-  case text of
-    Nothing -> do
-      printErr ("heff install: no package.hf in " ^ dir)
-      exit 1
-    Just _ ->
-      if there
-      then do
-        _ <- setWorkingDir (Path.parse dir)
-        partsThen st "install" (installParts st dir (target ".") done)
-      else Commands.buildProject
-          st
-          "install"
-          (target dir)
-          Nil
-          (noPrograms dir)
-          (if Commands.isHeffPackage text
-           then Commands.sourceSaved st (target dir) home dir done
-           else done)
+  installedIn st dir home (\src t -> do
+    let hint = Commands.onPathHint st t.bin
+    if not there && Commands.isHeffPackage (Just src)
+    then Commands.sourceSaved st t home dir hint
+    else hint)
