@@ -107,7 +107,7 @@ firstCopy : Int
 firstCopy = 100000000
 
 type Found =
-  { copies : OrdMap.OrdMap Int Proved.NCopy
+  { copies : OrdMap.OrdMap Int (Proved.NCopy, Proved.Noted)
   , keys : OrdMap.OrdMap Int Int
   , refused : OrdMap.OrdMap Int Unit
   , made : OrdMap.OrdMap Int Proved.Noted
@@ -247,6 +247,11 @@ defsIn known g = maybe None (\(k : Known) -> Some k.body) (OrdMap.lookup g known
 inlines : OrdMap.OrdMap Int Known -> Int -> Bool
 inlines known g = maybe False (\(k : Known) -> k.inlined) (OrdMap.lookup g known)
 
+wholeOf : Maybe (Proved.NCopy, Proved.Noted) -> Proved.Maybe_ Proved.Noted -> Maybe Proved.Noted
+wholeOf r old = case Proved.nwhole (maybe None (\x -> Some x) r) old of
+  Some t -> Just t
+  None -> Nothing
+
 fusedIn : OrdMap.OrdMap Int Known -> Proved.Noted -> Proved.Noted
 fusedIn known t = Proved.nfuse (\g -> if inlines known g then defsIn known g else None) fuel fuel t
 
@@ -267,14 +272,13 @@ mutual
            let c = a.copy MkUnit in
            let f2 : Found =
              { f
-             | copies = OrdMap.insert h c f.copies
-             , keys = OrdMap.insert a.key h f.keys
+             | keys = OrdMap.insert a.key h f.keys
              , next = h + 1
              }
            in
            case Proved.nready (defsIn known) (\i -> if i == h then Some c else None) h of
-           Some (_, b) ->
-             let made = fusedIn known (Proved.ninstanceOf c b) in
+           Some r ->
+             let made = maybe Nbare (fusedIn known) (wholeOf (Just r) None) in
              let size = sizeIn made in
              if size > madeMost
              then { f | refused = OrdMap.insert a.key MkUnit f.refused, budget = f.budget - size }
@@ -284,7 +288,11 @@ mutual
                  (c.original :: above)
                  most
                  made
-                 { f2 | budget = f2.budget - size, made = OrdMap.insert h made f2.made }
+                 { f2
+                 | budget = f2.budget - size
+                 , copies = OrdMap.insert h r f2.copies
+                 , made = OrdMap.insert h made f2.made
+                 }
            None -> f
     Nothing -> deeper known marks above most t f
 
@@ -324,7 +332,7 @@ realised (Kept _ redo :: rest) s = case redo s of
   (Nothing, s2) -> realised rest s2
 
 originalIn : Found -> Int -> Int
-originalIn f h = maybe h (\(c : Proved.NCopy) -> c.original) (OrdMap.lookup h f.copies)
+originalIn f h = maybe h (\(c, _) -> c.original) (OrdMap.lookup h f.copies)
 
 continued : IR.Expr -> Bool
 continued (EProj _ l _ _) = List.elem l ["malg", "ret", "hmap"]
@@ -363,26 +371,17 @@ headGlobal (EGlobal g) = Just g
 headGlobal (EApp f _) = headGlobal f
 headGlobal _ = Nothing
 
-type Giving = { builders : OrdMap.OrdMap String Unit, runners : OrdMap.OrdMap String Unit }
-
-handled : Giving -> IR.Expr -> Bool
-handled gives (EApp f args) =
-  maybe False (\g -> OrdMap.member g gives.runners || List.any given args) (headGlobal f)
-  || within gives (EApp f args)
+handled : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
+handled builders (EApp f args) =
+  (not (headGlobal f == Nothing) && List.any given args) || within builders (EApp f args)
   where
   given : IR.Expr -> Bool
   given a = case headGlobal a of
-    Just g -> OrdMap.member g gives.builders
+    Just g -> OrdMap.member g builders
     Nothing -> handlerBody a
-  within : Giving -> IR.Expr -> Bool
-  within gives e = not (IR.allParts (\_ p -> not (handled gives p)) e)
-handled gives e = not (IR.allParts (\_ p -> not (handled gives p)) e)
-
-givesThrough : Giving -> IR.Def -> Giving
-givesThrough gives d =
-  if isSmall d.body && handled gives d.body
-  then { gives | runners = OrdMap.insert d.key MkUnit gives.runners }
-  else gives
+  within : OrdMap.OrdMap String Unit -> IR.Expr -> Bool
+  within builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
+handled builders e = not (IR.allParts (\_ p -> not (handled builders p)) e)
 
 type Reached = { seen : OrdMap.OrdMap String Unit, order : List IR.Def }
 
@@ -464,30 +463,30 @@ provedRegion defs all s1 roots region =
           (List.map fst (OrdMap.toList found.copies))
     }
   in
-  let copies : Int -> Proved.Maybe_ Proved.NCopy = \h ->
-      maybe None (\c -> Some c) (OrdMap.lookup h found.copies)
+  let readied : Int -> Proved.Maybe_ (Proved.NCopy, Proved.Noted) = \h ->
+      maybe None (\r -> Some r) (OrdMap.lookup h found.copies)
   in
-  let replacedIn : Proved.Noted -> Proved.Noted =
-    Proved.nreplaced (Proved.nready (defsIn known) copies) (picked known found) fuel
+  let right : Bool =
+    List.all (\g -> Proved.rightDef readied (snd g)) (OrdMap.toList whole)
+    && List.all (\h -> Proved.rightCopy (fst (snd h))) (OrdMap.toList found.copies)
   in
   let written : (List IR.Def, Int)
     -> (Int, Proved.Noted)
     -> (List IR.Def, Int) = \(acc, s2) (g, t) ->
-      let (e, s3) = Fragment.exprOf n2 [] s2 t in
+      let t2 = Proved.nwritten readied (picked known found) fuel (readied g) t in
+      let (e, s3) = Fragment.exprOf n2 [] s2 t2 in
       let name = Fragment.globalText n2 g in
       (IR.mkDef name (maybe name (\(d : IR.Def) -> d.name) (OrdMap.lookup g byId)) e :: acc, s3)
   in
   let (copied, s2) =
     List.foldl
-      (\acc (h, t) -> case OrdMap.lookup h found.copies of
-       Just c -> written acc (h, Proved.ncopied c (replacedIn t))
-       Nothing -> acc)
+      written
       (Nil, s1)
-      (OrdMap.toList found.made)
+      (List.keepIf (\m -> OrdMap.member (fst m) found.copies) (OrdMap.toList found.made))
   in
   let (rewritten, s3) =
     List.foldl
-      (\acc (g, t) -> written acc (g, replacedIn t))
+      written
       (Nil, s2)
       (OrdMap.toList fused.made)
   in
@@ -495,15 +494,16 @@ provedRegion defs all s1 roots region =
     OrdMap.fromList (List.map (\(d : IR.Def) -> (d.key, d)) rewritten)
   in
   let first = List.find (\(d : IR.Def) -> OrdMap.member d.key changed) defs in
-  ( List.concatMap
-    (\(d : IR.Def) ->
-       (if maybe False (\(f : IR.Def) -> f.key == d.key) first
-        then List.map (\c -> Fresh c) copied
-        else Nil)
-       ++ [Fresh (fromMaybe d (OrdMap.lookup d.key changed))])
-    defs
-  , s3
-  )
+  if not right then (List.map (\d -> Fresh d) defs, s1)
+  else ( List.concatMap
+         (\(d : IR.Def) ->
+            (if maybe False (\(f : IR.Def) -> f.key == d.key) first
+             then List.map (\c -> Fresh c) copied
+             else Nil)
+            ++ [Fresh (fromMaybe d (OrdMap.lookup d.key changed))])
+         defs
+       , s3
+       )
 
 ticketMaker : String
 ticketMaker = "pinned"
@@ -517,13 +517,9 @@ provedItems entry s items =
          (\(d : IR.Def) -> if handlerBody d.body then Just (d.key, MkUnit) else Nothing)
          defs)
   in
-  let gives = List.foldl givesThrough { builders = builders, runners = OrdMap.empty } defs in
   let roots =
     List.keepIf
-      (\(d : IR.Def) ->
-         not (d.key == entry)
-         && not (OrdMap.member d.key gives.runners)
-         && handled gives d.body)
+      (\(d : IR.Def) -> not (d.key == entry) && not (isSmall d.body) && handled builders d.body)
       defs
   in
   if List.null roots then (items, s)

@@ -3,7 +3,7 @@ set -e
 tree=$1
 here=$(cd "$(dirname "$0")" && pwd)
 root=$here/../..
-(cd "$here/.." && cute check lib/Specialised.ct)
+(cd "$here/.." && cute check lib/Written.ct && cute check lib/Noted.ct)
 mkdir -p "$tree/.heff/out" "$tree/c"
 cp -R "$root/app" "$root/src" "$root/lib" "$root/package.hf" "$tree/"
 cp "$here"/*.hf "$here/../made/specialised.hf" "$tree/src/heff/compile/"
